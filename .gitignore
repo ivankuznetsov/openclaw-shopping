@@ -2,3 +2,4 @@ node_modules/
 *.sqlite3
 *.sqlite3-*
 .env
+/.hive-state/
