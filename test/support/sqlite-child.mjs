@@ -1,0 +1,191 @@
+import fs from "node:fs";
+import path from "node:path";
+import { createIdGenerator } from "../../src/ids.mjs";
+import { acquireLifecycleLease } from "../../src/lifecycle-lock.mjs";
+import { openStore, runMigrationsWithBackup } from "../../src/store.mjs";
+import { deleteAll, exportStore, importStore } from "../../src/transfer.mjs";
+
+const scenario = process.argv[2];
+const args = JSON.parse(process.argv[3] || "{}");
+const mod = await import("node:sqlite");
+
+function syncBarrier(dir, name) {
+  fs.writeFileSync(path.join(dir, `${name}-ready`), "1");
+  const release = path.join(dir, `${name}-release`);
+  const deadline = Date.now() + 30000;
+  const buf = new Int32Array(new SharedArrayBuffer(4));
+  while (!fs.existsSync(release)) {
+    if (Date.now() > deadline) throw new Error("barrier timeout");
+    Atomics.wait(buf, 0, 0, 10);
+  }
+}
+
+async function asyncHold(readyFile, releaseFile) {
+  if (readyFile) fs.writeFileSync(readyFile, "1");
+  process.stdout.write(`${JSON.stringify({ ready: true })}\n`);
+  const deadline = Date.now() + 30000;
+  while (Date.now() < deadline) {
+    if (releaseFile && fs.existsSync(releaseFile)) return;
+    await new Promise((r) => setTimeout(r, 10));
+  }
+}
+
+function out(obj) {
+  process.stdout.write(`${JSON.stringify(obj)}\n`);
+}
+
+function nowFn() {
+  return () => new Date().toISOString();
+}
+
+try {
+  if (scenario === "probe") {
+    const db = new mod.DatabaseSync(":memory:");
+    const row = db.prepare("SELECT sqlite_version() AS v").get();
+    db.close();
+    out({ ok: true, sqlite_version: row.v });
+  } else if (scenario === "exec") {
+    const db = new mod.DatabaseSync(args.db);
+    if (args.params) db.prepare(args.sql).run(...args.params);
+    else db.exec(args.sql);
+    db.close();
+    out({ ok: true });
+  } else if (scenario === "query") {
+    const db = new mod.DatabaseSync(args.db);
+    const rows = db.prepare(args.sql).all(...(args.params || []));
+    db.close();
+    out({ ok: true, rows });
+  } else if (scenario === "set-user-version") {
+    const db = new mod.DatabaseSync(args.db);
+    if (args.journalMode) db.exec(`PRAGMA journal_mode = ${args.journalMode}`);
+    db.exec(`PRAGMA user_version = ${Number(args.version)}`);
+    db.close();
+    out({ ok: true });
+  } else if (scenario === "insert-reserved") {
+    const db = new mod.DatabaseSync(args.db);
+    const cols = Object.keys(args.row);
+    db.prepare(`INSERT INTO ${args.table}(${cols.join(",")}) VALUES (${cols.map(() => "?").join(",")})`)
+      .run(...cols.map((c) => args.row[c]));
+    db.close();
+    out({ ok: true });
+  } else if (scenario === "hold-busy") {
+    const db = new mod.DatabaseSync(args.db);
+    db.exec("PRAGMA busy_timeout = 5000");
+    db.exec("BEGIN IMMEDIATE");
+    if (args.sql) db.prepare(args.sql).run(...(args.params || []));
+    await asyncHold(args.readyFile, args.releaseFile);
+    try { db.exec("COMMIT"); } catch { /* ignore */ }
+    db.close();
+    out({ ok: true, done: true });
+  } else if (scenario === "hold-store") {
+    const lease = await acquireLifecycleLease(args.db, { mode: "shared", timeoutMs: 5000 });
+    let db = null;
+    try {
+      if (!args.leaseOnly) {
+        db = new mod.DatabaseSync(args.db);
+        db.exec("PRAGMA foreign_keys = ON");
+        db.exec("PRAGMA busy_timeout = 5000");
+        if (args.beginImmediate) {
+          db.exec("BEGIN IMMEDIATE");
+          if (args.sql) db.prepare(args.sql).run(...(args.params || []));
+        }
+      }
+      await asyncHold(args.readyFile, args.releaseFile);
+      if (db && args.beginImmediate) {
+        try { db.exec("COMMIT"); } catch { /* ignore */ }
+      }
+    } finally {
+      if (db) { try { db.close(); } catch { /* ignore */ } }
+      lease.release();
+    }
+    out({ ok: true, done: true });
+  } else if (scenario === "migration-runner") {
+    const now = nowFn();
+    const idgen = createIdGenerator();
+    const lease = await acquireLifecycleLease(args.db, { mode: "shared", timeoutMs: 5000 });
+    let store = null;
+    try {
+      store = await openStore(args.db, { now, idgen, lifecycleLease: lease });
+      const migrations = [
+        {
+          to: 2,
+          up(db) {
+            if (args.failing) {
+              db.exec("CREATE TABLE throwaway_marker(id TEXT)");
+              throw new Error("intentional migration failure");
+            }
+            db.exec("CREATE TABLE throwaway_marker(id TEXT)");
+            db.prepare("INSERT INTO throwaway_marker(id) VALUES ('x')").run();
+          },
+        },
+      ];
+      try {
+        const result = runMigrationsWithBackup(store.db, args.db, { migrations, targetVersion: 2, now, idgen });
+        out({ ok: true, backupPath: result.backupPath, user_version: store.db.prepare("PRAGMA user_version").get().user_version });
+      } catch (e) {
+        out({
+          ok: false,
+          error: e.message,
+          user_version: store.db.prepare("PRAGMA user_version").get().user_version,
+        });
+      }
+    } finally {
+      if (store) store.close();
+      lease.release();
+    }
+  } else if (scenario === "export-paused") {
+    const now = nowFn();
+    const idgen = createIdGenerator();
+    const lease = await acquireLifecycleLease(args.db, { mode: "shared", timeoutMs: 5000 });
+    let store = null;
+    try {
+      store = await openStore(args.db, { now, idgen, lifecycleLease: lease });
+      const ctx = { db: store.db, dbPath: args.db, now, idgen };
+      const doc = exportStore(ctx, {
+        hooks: { afterExportSnapshotEstablished: () => syncBarrier(args.dir, "export") },
+      });
+      fs.writeFileSync(path.join(args.dir, "export-doc.json"), JSON.stringify(doc));
+      out({ ok: true });
+    } finally {
+      if (store) store.close();
+      lease.release();
+    }
+  } else if (scenario === "import-paused") {
+    const now = nowFn();
+    const idgen = createIdGenerator();
+    const lease = await acquireLifecycleLease(args.db, { mode: "shared", timeoutMs: 5000 });
+    let store = null;
+    try {
+      store = await openStore(args.db, { now, idgen, lifecycleLease: lease });
+      const ctx = { db: store.db, dbPath: args.db, now, idgen };
+      const doc = JSON.parse(fs.readFileSync(args.docPath, "utf8"));
+      try {
+        const result = importStore(ctx, doc, {
+          hooks: { beforeImportLock: () => syncBarrier(args.dir, "import") },
+        });
+        out({ ok: true, counts: result.counts });
+      } catch (e) {
+        out({ ok: false, code: e.code || "internal", message: e.message });
+      }
+    } finally {
+      if (store) store.close();
+      lease.release();
+    }
+  } else if (scenario === "delete-paused") {
+    try {
+      const result = await deleteAll(
+        { flag: args.db, confirm: true },
+        { hooks: { afterDeleteExclusiveAcquired: () => syncBarrier(args.dir, "delete") } },
+      );
+      out({ ok: true, result });
+    } catch (e) {
+      out({ ok: false, code: e.code || "internal", message: e.message });
+    }
+  } else {
+    out({ ok: false, error: `unknown scenario ${scenario}` });
+    process.exitCode = 2;
+  }
+} catch (e) {
+  out({ ok: false, code: e.code || "internal", error: e.message });
+  process.exitCode = 1;
+}
