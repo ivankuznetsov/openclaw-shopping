@@ -9,6 +9,9 @@ change.
 - [[architecture]] - system shape, runtime flows, and important modules.
 - [[decisions]] - durable design decisions and tradeoffs.
 - [[dependencies]] - runtime, development, and service dependencies.
+- [[commands]] - wants CLI, flags, references, output and exit codes.
+- [[data-model]] - SQLite schema, item views and reserved entities.
+- [[transfer]] - export, empty-store import and confirmed deletion.
 - [[gaps]] - missing, uncertain, or stale wiki coverage.
 
 ## Update Protocol

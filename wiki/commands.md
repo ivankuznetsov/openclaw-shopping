@@ -1,0 +1,76 @@
+# Command contract
+
+Evidence: `src/cli.mjs`, `src/commands.mjs`, `src/resolve.mjs`,
+`src/validate.mjs`, and `src/errors.mjs` at commit
+`6c0e4b0b521a3308a77f9fb4909352aa82f6b706`.
+
+Commands emit one JSON line to stdout: `{ok:true,data:...}` with optional
+root `warnings`, or `{ok:false,error:{code,message,details?}}`.
+Use `wants help` for the machine-readable catalogue or `wants help item add`
+for a command. `wants --version` reports CLI and schema versions. Global `--db`
+accepts a separate value or `--db=value`, anywhere in arguments, once only.
+
+| Command | Behavior / flags |
+|---|---|
+| `list create <name>` | Trimmed, case-insensitively unique name. |
+| `list list` | Default first, then creation time and ID; total and active counts. |
+| `list rename <ref> --name <name>` | Default list may also be renamed. |
+| `list delete <ref>` | Default cannot be deleted. Nonempty requires `--move-items-to <ref>` or `--archive-items`. |
+| `item add <title>` | Defaults to default list, `need`, `active`, quantity 1, priority `medium`. |
+| `item list` | Active by default; filters `--list`, `--status active\|purchased\|archived\|all`, `--shortlisted`, `--priority`, `--kind`. |
+| `item show <ref>` | Full item view. |
+| `item find <text>` | Searches title/model/variant/recipient/category; all statuses by default, optional `--status` and `--list`. |
+| `item edit <ref>` | Updates supplied fields, including `--title` and list. |
+| `item move <ref> --to <list-ref>` | Returns `moved`; same destination is a no-op. |
+| `item archive <ref>` | Sets archived, preserves purchase details; returns `changed`. |
+| `item reopen <ref>` | Sets active and clears purchase fields; returns `changed`. |
+| `item purchase <ref>` | Records external purchase; `--date`, paired `--price`/`--currency`, optional `--where`. |
+| `item remove <ref>` | Permanently deletes item and cascading child rows. |
+| `info` | Canonical DB path, schema version, default-list ID, list/item/active counts. |
+| `export`, `import`, `delete-all` | See [[transfer]]. |
+
+Add/edit accept `--list`, `--kind specific|need`, `--link`, `--model`,
+`--variant`, `--condition`, `--category`, `--recipient`, `--quantity`, `--notes`,
+`--priority low|medium|high`, and budget amount/currency/kind flags.
+New budgets require `--budget-amount` plus `--budget-currency`; kind is
+`target` (default) or `firm_max`. `--shortlisted` sets the shortlist flag;
+edit also supports `--shortlist` / `--unshortlist`.
+
+Repeated `--must`, `--prefer`, and `--avoid` supply ordered requirements. On edit,
+each supplied kind replaces that whole kind. `--clear-requirements` accepts a
+kind or `all`. Edit supports `--clear-budget` and `--clear-<field>` for the
+optional text fields above. Conflicting clear/set flags are rejected.
+
+`list delete --archive-items` archives only active items, moves every item to
+the default list, then deletes the list; purchased items retain their status.
+A first purchase defaults its date to the current UTC date. Repeating purchase
+without flags preserves an existing purchase date/price/location, though it
+updates the item timestamp. Archive and reopen already in their target status
+leave the record unchanged.
+
+List references use full ULID or trimmed case-insensitive name. Item references
+use full ULID, then case-insensitive exact title, then substring of title/model/
+variant across all statuses. Multiple matches return `ambiguous`, never a
+silent selection, with at most ten candidates and a truncation indicator.
+Item lists/search/candidates sort by high → medium → low priority, then creation
+time and ID. Add can emit `possible_duplicate` for an active item with the same
+trimmed link, or matching case-insensitive title/model in the same list; it
+still inserts the new item.
+
+Names/titles are trimmed, nonempty, at most 500 characters. Optional text fields
+are limited to 5,000 characters. Quantity must be an integer >=1. Amounts are
+nonnegative decimals with at most two fractional digits, normalized to two;
+currencies are uppercased three-letter strings, without a currency registry
+lookup. Dates must be real `YYYY-MM-DD` calendar dates.
+
+| Exit | Error codes |
+|---|---|
+| 0 | Success |
+| 1 | `internal` or unknown internal error |
+| 2 | `invalid_input`, `unknown_command` |
+| 3 | `not_found` |
+| 4 | `ambiguous` |
+| 5 | `name_exists`, `list_not_empty`, `store_not_empty`, `newer_schema`, `default_list`, `output_exists` |
+| 6 | `busy` |
+| 7 | `corrupt_db`, `io_error` |
+| 8 | `confirmation_required` |
