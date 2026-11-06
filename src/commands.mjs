@@ -65,7 +65,11 @@ export function itemStorageForm(db, row) {
 }
 
 function txn(db, fn) {
-  db.exec("BEGIN IMMEDIATE");
+  try {
+    db.exec("BEGIN IMMEDIATE");
+  } catch (e) {
+    throw mapSqliteError(e, "store") || e;
+  }
   try {
     const r = fn();
     db.exec("COMMIT");
