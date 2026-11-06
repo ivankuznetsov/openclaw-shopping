@@ -80,3 +80,16 @@ startup maps SQLite errors too: contention at `BEGIN IMMEDIATE` returns `busy`
 (exit 6) instead of escaping as an internal error. `test/store.test.mjs` adds a
 held-write-lock regression asserting this response, subsequent `quick_check`,
 and a successful write after releasing the lock (not run in this refresh).
+
+## Maintained command documentation
+
+Commit `eff8af8de775fa74735653946710b21e8cae07a8` adds
+`references/cli.md` as the user/agent command reference, covering paths,
+JSON envelopes, flags, errors, lifecycle, reference resolution and transfer.
+It adds documentation rather than changing the CLI contract. Syntax placeholders
+are kept in tables, while executable examples use `sh` fences.
+`references/examples.md` contains seven sequential workflows: specific-product
+capture, a gift with a firm-max budget, requirements for an open-ended need,
+review/shortlist, external purchase, ambiguity followed by exact-title recovery,
+and export/import into a second store selected with a relative `--db` path.
+See [[dependencies]] for the example checks and [[gaps]] for documentation limits.

@@ -11,8 +11,11 @@ assert that the source branch has merged.
 
 The implementation is a local Node.js CLI, `wants`, backed by SQLite. It manages
 lists, item lifecycle, and portable exports. Purchase records describe purchases
-made elsewhere. Research, checkout, monitoring, OpenClaw skill orchestration,
-and Todero sync are not implemented by this commit; related tables are reserved.
+made elsewhere. Research, checkout, monitoring, and Todero sync remain outside
+the implemented CLI; related tables are reserved. Commit
+`eff8af8de775fa74735653946710b21e8cae07a8` adds a declarative OpenClaw skill
+and reference documents over that CLI, not new store operations. See [[skill]]
+for the agent workflow and its unverified live-integration boundary.
 
 ## Modules and flow
 

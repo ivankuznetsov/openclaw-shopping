@@ -41,3 +41,26 @@ but not executed during this documentation refresh; see [[gaps]].
 Deterministic hooks: `OPENCLAW_SHOPPING_NOW` fixes a valid ISO clock value;
 `OPENCLAW_SHOPPING_ID_SEED` seeds generated IDs;
 `OPENCLAW_SHOPPING_FORCE_SQLITE_REEXEC=1` forces the fallback path for tests.
+
+## Skill documentation checks
+
+Commit `eff8af8de775fa74735653946710b21e8cae07a8` adds
+`test/examples.test.mjs` with three tests: a small argument tokenizer,
+documented invocations, and command/error-name coverage in `references/cli.md`.
+The collector scans `SKILL.md` and the three `references/*.md` documents for
+lines starting with `wants ` inside exact `sh` fences. It rejects `<`
+placeholders, recognizes trailing `# exits: N` annotations (otherwise exit 0),
+and passes tokenized arguments directly to the CLI helper, not through a shell.
+Each document gets an isolated temporary directory/store; its commands run in
+order. Checks require the expected exit, JSON with boolean `ok`, empty stderr,
+and at least 15 collected invocations overall. The worked-example import also
+checks that the second store exists and has the same item count (at least five).
+Command/error coverage is a text-presence check, not semantic validation of all
+reference prose. Inline commands, tables and conversational smoke steps are not
+executed by this collector.
+
+The same commit makes `test/support/sqlite-child.mjs` exit successfully when no
+scenario argument is supplied, before its dynamic SQLite import. This handles
+incidental collection by bare `node --test`; explicit scenarios remain intact.
+No dependency or engine change accompanies the commit. These tests were inspected,
+not executed by this refresh.
