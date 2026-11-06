@@ -74,3 +74,9 @@ lookup. Dates must be real `YYYY-MM-DD` calendar dates.
 | 6 | `busy` |
 | 7 | `corrupt_db`, `io_error` |
 | 8 | `confirmation_required` |
+
+As of `30357501178bf4575fb854ba71230d43a872c2bc`, list/item command transaction
+startup maps SQLite errors too: contention at `BEGIN IMMEDIATE` returns `busy`
+(exit 6) instead of escaping as an internal error. `test/store.test.mjs` adds a
+held-write-lock regression asserting this response, subsequent `quick_check`,
+and a successful write after releasing the lock (not run in this refresh).

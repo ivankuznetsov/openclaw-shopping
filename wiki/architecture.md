@@ -3,7 +3,9 @@
 ## Evidence and scope
 
 This page describes source commit `6c0e4b0b521a3308a77f9fb4909352aa82f6b706`
-on `local-shopping-store-cli-and-261105-856c`, inspected with `git show`.
+with transaction-start handling updated by
+`30357501178bf4575fb854ba71230d43a872c2bc`, both on
+`local-shopping-store-cli-and-261105-856c`, inspected with `git show`.
 The refresh worktree is based on the default branch; this coverage does not
 assert that the source branch has merged.
 
@@ -58,5 +60,10 @@ under that lock. A version-zero database with existing user tables is rejected.
 Upgrades from a positive older version first use `VACUUM INTO` to create
 `<db>.backup-v<old>-<timestamp>-<ULID>`; failed migration transactions roll back.
 Only the migration to v1 is shipped here.
+
+List/item command transactions also map failures from `BEGIN IMMEDIATE` through
+`mapSqliteError(e, "store")` before running the transaction body. Lock contention
+therefore produces the structured `busy` error (exit 6); unmapped errors are
+rethrown. Existing body/commit rollback and error mapping remain in place.
 
 See [[commands]], [[data-model]], [[transfer]], and [[dependencies]].
