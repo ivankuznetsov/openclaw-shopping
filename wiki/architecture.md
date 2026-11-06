@@ -17,6 +17,12 @@ the implemented CLI; related tables are reserved. Commit
 and reference documents over that CLI, not new store operations. See [[skill]]
 for the agent workflow and its unverified live-integration boundary.
 
+Commit `26042c18f4914bc9ec6e0fba98332a64fd2c5d87` adds README status and
+branch-authored architecture/decision/dependency notes; it changes no runtime
+code. The README now separates the implemented local foundation from future
+research, price watches, checkout and Todero integration, and documents
+`node bin/wants.mjs ...` as the checkout invocation.
+
 ## Modules and flow
 
 | Module | Responsibility |

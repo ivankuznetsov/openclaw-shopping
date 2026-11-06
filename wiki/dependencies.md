@@ -64,3 +64,21 @@ scenario argument is supplied, before its dynamic SQLite import. This handles
 incidental collection by bare `node --test`; explicit scenarios remain intact.
 No dependency or engine change accompanies the commit. These tests were inspected,
 not executed by this refresh.
+
+## Reported execution and installation status
+
+The documentation-only commit `26042c18f4914bc9ec6e0fba98332a64fd2c5d87`
+reports in `wiki/log.d/20261106T134440Z-local-shopping-store-cli.md`:
+63/63 tests passing with no skips on Linux / Node v26.2.0, without an install
+step; flag-free SQLite probing and child execution; forced re-exec/failure
+coverage; an offline-test pass under `unshare -rn`; and a manual happy-path run.
+These are committed author reports, not test executions reproduced by this
+refresh. Real Node 22.5–22.12, macOS, the full suite under network isolation and
+live OpenClaw smoke remain unverified.
+
+The same commit reports npm/ClawHub publication pending. Skill installer metadata
+is declarative and does not establish package availability. Use the documented
+checkout invocation `node bin/wants.mjs ...` in the meantime; neither CLI nor
+stdlib tests require dependency installation. Current commands require no Todero,
+Hive, Shopify Shop or network-service integration. Future product reuse of Shop
+in the README is outside this local foundation.
