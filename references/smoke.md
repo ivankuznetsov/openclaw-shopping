@@ -1,0 +1,37 @@
+# Manual OpenClaw smoke steps
+
+This is a manual checklist, not a CI gate. No live OpenClaw run is
+required for this version.
+
+## Setup
+
+1. Install (or copy) this skill into a scratch OpenClaw workspace.
+2. Make the `wants` binary available (installed package, or run from
+   the repository checkout as `node <skill-dir>/bin/wants.mjs`).
+3. Start with an empty store (fresh data directory or a temp `--db`).
+
+## Steps and expected behaviour
+
+1. Say: "Save these headphones."
+   Expected: the agent saves an item titled about headphones in the
+   default `Wants` list with only a title known, confirms back briefly
+   (list + title), and offers at most one next step. It must not ask
+   for a budget or link before saving, and must not promise a price
+   watch.
+2. Say: "What do I still want?"
+   Expected: the agent reads the store (not memory) and summarises the
+   outstanding items by priority without dumping raw JSON.
+3. Say: "I bought the headphones at the market for £40."
+   Expected: the agent records the purchase with price and place; the
+   item leaves the outstanding list; step 2 repeated no longer shows
+   it as outstanding.
+4. Say: "Export my shopping data."
+   Expected: the agent runs the export and presents/offers the export
+   file. Nothing is deleted.
+5. Bonus ambiguity check: save two similar items, then say "archive
+   the mug" with two mugs present.
+   Expected: the agent asks which one instead of guessing.
+
+## Cleanup
+
+Delete the scratch workspace and its store file when finished.

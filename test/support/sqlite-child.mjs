@@ -6,6 +6,8 @@ import { openStore, runMigrationsWithBackup } from "../../src/store.mjs";
 import { deleteAll, exportStore, importStore } from "../../src/transfer.mjs";
 
 const scenario = process.argv[2];
+// Loaded with no scenario (e.g. collected by bare `node --test` glob): exit cleanly.
+if (!scenario) process.exit(0);
 const args = JSON.parse(process.argv[3] || "{}");
 const mod = await import("node:sqlite");
 
