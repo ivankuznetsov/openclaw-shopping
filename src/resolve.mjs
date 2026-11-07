@@ -47,6 +47,9 @@ function candidateSummary(db, row) {
 
 export function resolveItemRef(db, ref) {
   const s = String(ref ?? "");
+  if (s.trim() === "") {
+    throw new CliError("invalid_input", "item reference must not be empty");
+  }
   if (isUlid(s)) {
     const row =
       db.prepare("SELECT * FROM items WHERE id = ?").get(s.toUpperCase()) ||

@@ -56,7 +56,14 @@ export function isValidDate(value) {
 }
 
 export function validateQuantity(value) {
-  const n = typeof value === "number" ? value : Number(String(value).trim());
+  let n;
+  if (typeof value === "number") {
+    n = value;
+  } else if (typeof value === "string" && /^\d+$/.test(value.trim())) {
+    n = Number(value.trim());
+  } else {
+    invalid("quantity must be an integer >= 1");
+  }
   if (!Number.isInteger(n) || n < 1) invalid("quantity must be an integer >= 1");
   return n;
 }

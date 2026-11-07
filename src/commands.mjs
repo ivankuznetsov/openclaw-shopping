@@ -6,11 +6,6 @@ import {
 } from "./validate.mjs";
 
 export function requirementsFor(db, itemId) {
-  const rows = db
-    .prepare("SELECT kind, text FROM item_requirements WHERE item_id = ? ORDER BY kind, position")
-    .all(itemId);
-  const out = { must: [], prefer: [], avoid: [] };
-  // rows ordered by kind then position; group preserving position order
   const byKind = { must: [], prefer: [], avoid: [] };
   const ordered = db
     .prepare("SELECT kind, text, position FROM item_requirements WHERE item_id = ? ORDER BY position")
@@ -105,9 +100,8 @@ function parseBudget(flags, existing) {
   const hasCurrency = flags["budget-currency"] !== undefined;
   const hasKind = flags["budget-kind"] !== undefined;
   if (!hasAmount && !hasCurrency && !hasKind) return existing ?? null;
-  if (hasAmount !== hasCurrency && !existing) invalid("budget amount and currency must be given together");
-  const amount = hasAmount ? validateMoney(flags["budget-amount"], "budget amount") : existing.amount;
-  const currency = hasCurrency ? validateCurrency(flags["budget-currency"], "budget currency") : existing.currency;
+  const amount = hasAmount ? validateMoney(flags["budget-amount"], "budget amount") : existing?.amount;
+  const currency = hasCurrency ? validateCurrency(flags["budget-currency"], "budget currency") : existing?.currency;
   if ((amount === undefined) !== (currency === undefined) || !amount || !currency) {
     invalid("budget amount and currency must be given together");
   }
@@ -186,11 +180,15 @@ export function listDelete(ctx, { positionals, flags }) {
   if (count > 0 && flags["move-items-to"] === undefined && !flags["archive-items"]) {
     throw new CliError("list_not_empty", `list is not empty: ${list.name}`, { details: { item_count: count } });
   }
+  // A supplied move target is always validated, even for an empty list.
+  let moveTarget = null;
+  if (flags["move-items-to"] !== undefined) {
+    moveTarget = resolveListRef(ctx.db, flags["move-items-to"]);
+    if (moveTarget.id === list.id) invalid("cannot move items into the list being deleted");
+  }
   txn(ctx.db, () => {
-    if (count > 0 && flags["move-items-to"] !== undefined) {
-      const target = resolveListRef(ctx.db, flags["move-items-to"]);
-      if (target.id === list.id) invalid("cannot move items into the list being deleted");
-      ctx.db.prepare("UPDATE items SET list_id=?, updated_at=? WHERE list_id=?").run(target.id, ctx.now(), list.id);
+    if (count > 0 && moveTarget) {
+      ctx.db.prepare("UPDATE items SET list_id=?, updated_at=? WHERE list_id=?").run(moveTarget.id, ctx.now(), list.id);
     } else if (count > 0 && flags["archive-items"]) {
       const def = getDefaultList(ctx.db);
       ctx.db.prepare("UPDATE items SET status='archived', updated_at=? WHERE list_id=? AND status='active'").run(ctx.now(), list.id);
@@ -233,6 +231,8 @@ export function itemAdd(ctx, { positionals, flags }) {
 
 export function itemList(ctx, { flags }) {
   const status = flags.status !== undefined ? validateEnum(flags.status, ["active", "purchased", "archived", "all"], "status") : "active";
+  const priorityFilter = flags.priority !== undefined ? validateEnum(flags.priority, ["low", "medium", "high"], "priority") : undefined;
+  const kindFilter = flags.kind !== undefined ? validateEnum(flags.kind, ["specific", "need"], "kind") : undefined;
   let rows = ctx.db.prepare("SELECT * FROM items").all();
   if (status !== "all") rows = rows.filter((r) => r.status === status);
   if (flags.list !== undefined) {
@@ -240,8 +240,8 @@ export function itemList(ctx, { flags }) {
     rows = rows.filter((r) => r.list_id === list.id);
   }
   if (flags.shortlisted) rows = rows.filter((r) => r.shortlisted);
-  if (flags.priority !== undefined) rows = rows.filter((r) => r.priority === validateEnum(flags.priority, ["low", "medium", "high"], "priority"));
-  if (flags.kind !== undefined) rows = rows.filter((r) => r.kind === validateEnum(flags.kind, ["specific", "need"], "kind"));
+  if (priorityFilter !== undefined) rows = rows.filter((r) => r.priority === priorityFilter);
+  if (kindFilter !== undefined) rows = rows.filter((r) => r.kind === kindFilter);
   rows.sort(compareItems);
   return { data: { items: rows.map((r) => buildItemView(ctx.db, r)) } };
 }
@@ -253,7 +253,7 @@ export function itemShow(ctx, { positionals }) {
 
 export function itemFind(ctx, { positionals, flags }) {
   const text = String(positionals[0] ?? "");
-  if (!text) invalid("find text must not be empty");
+  if (!text.trim()) invalid("find text must not be empty");
   const status = flags.status !== undefined ? validateEnum(flags.status, ["active", "purchased", "archived", "all"], "status") : undefined;
   let listId;
   if (flags.list !== undefined) listId = resolveListRef(ctx.db, flags.list).id;
@@ -281,7 +281,6 @@ export function itemEdit(ctx, { positionals, flags }) {
   for (const [cf, field] of Object.entries(clearMap)) if (flags[cf]) updates[field] = null;
   if (flags.shortlist) updates.shortlisted = 1;
   if (flags.unshortlist) updates.shortlisted = 0;
-  if (flags.shortlisted !== undefined) updates.shortlisted = flags.shortlisted ? 1 : 0;
   if (flags.list !== undefined) updates.list_id = resolveListRef(ctx.db, flags.list).id;
   let budgetUpdate;
   if (flags["clear-budget"]) budgetUpdate = null;
@@ -363,13 +362,15 @@ export function itemPurchase(ctx, { positionals, flags }) {
   const hasPrice = flags.price !== undefined;
   const hasCurrency = flags.currency !== undefined;
   if (hasPrice !== hasCurrency) invalid("price and currency must be given together");
-  const date = flags.date !== undefined ? validateDate(flags.date, "purchase date") : ctx.now().slice(0, 10);
-  const amount = hasPrice ? validateMoney(flags.price, "price") : (row.status === "purchased" ? row.purchase_amount : null);
-  const currency = hasCurrency ? validateCurrency(flags.currency) : (row.status === "purchased" ? row.purchase_currency : null);
-  // If re-purchasing without price flags, keep prior price; date defaults to given/today.
-  const where = flags.where !== undefined ? optionalText(flags.where, "where") : (row.status === "purchased" && flags.date === undefined && !hasPrice ? row.purchase_where : (flags.where !== undefined ? flags.where : (hasPrice || flags.date !== undefined ? null : row.purchase_where)));
-  // Simpler settled behaviour: omitted where on first purchase = null; on update with no flags at all keep old where (above).
-  const purchaseDate = row.status === "purchased" && flags.date === undefined && !hasPrice && flags.where === undefined ? (row.purchase_date || date) : date;
+  // Omitted date defaults to today (UTC), including repeat purchases.
+  // Omitted price/currency/where preserve any prior purchase record
+  // (purchased, or archived with purchase fields kept).
+  const purchaseDate = flags.date !== undefined ? validateDate(flags.date, "purchase date") : ctx.now().slice(0, 10);
+  const hasPriorPurchase =
+    row.purchase_date !== null || row.purchase_amount !== null || row.purchase_currency !== null || row.purchase_where !== null;
+  const amount = hasPrice ? validateMoney(flags.price, "price") : (hasPriorPurchase ? row.purchase_amount : null);
+  const currency = hasCurrency ? validateCurrency(flags.currency) : (hasPriorPurchase ? row.purchase_currency : null);
+  const where = flags.where !== undefined ? optionalText(flags.where, "where") : (hasPriorPurchase ? row.purchase_where : null);
   txn(ctx.db, () => {
     ctx.db.prepare("UPDATE items SET status='purchased', purchase_date=?, purchase_amount=?, purchase_currency=?, purchase_where=?, updated_at=? WHERE id=?")
       .run(purchaseDate, amount, currency, where ?? null, ctx.now(), row.id);
