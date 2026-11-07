@@ -13,7 +13,8 @@ command reference and `references/examples.md` for worked examples.
 
 If the `wants` binary is not installed globally, run it from a checkout
 of this repository as `node <skill-dir>/bin/wants.mjs ...` with the same
-arguments.
+arguments. Running it from a checkout requires Node >=22.5 (the same
+floor as `engines` in `package.json`).
 
 ## When to use this skill
 

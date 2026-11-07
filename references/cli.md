@@ -84,7 +84,10 @@ with `.00`.
 Item kinds are `specific` (a specific product) and `need` (an
 open-ended need, the default). Priorities are `low`, `medium`
 (default), and `high`. Budget kinds are `firm_max` and `target`
-(default). Timestamps are UTC ISO-8601 strings. IDs are ULIDs.
+(default). Timestamps are UTC ISO-8601 strings. IDs are ULIDs. Names
+and titles are at most 500 characters; free-text fields (notes, link,
+model, and similar) are at most 5000 characters; longer values are
+`invalid_input`.
 
 ## Commands
 
@@ -180,7 +183,8 @@ case-insensitive substring tier across title, model, and variant. One
 row resolves; none gives `not_found`; several give `ambiguous` (exit
 4) with `error.details.candidates` (up to 10, `truncated:true` when
 more) and nothing changes. All statuses participate. Text matching is
-ASCII case-insensitive.
+case-insensitive via Unicode lowercasing (JavaScript `toLowerCase()`),
+the same folding used for list-name uniqueness.
 
 Duplicate policy: `item add` always creates the item and never merges.
 When another active item has the same non-empty link (after trimming),
