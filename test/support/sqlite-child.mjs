@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { itemAdd, itemEdit, itemPurchase } from "../../src/commands.mjs";
 import { createIdGenerator } from "../../src/ids.mjs";
 import { acquireLifecycleLease } from "../../src/lifecycle-lock.mjs";
 import { openStore, runMigrationsWithBackup } from "../../src/store.mjs";
@@ -169,6 +170,57 @@ try {
       } catch (e) {
         out({ ok: false, code: e.code || "internal", message: e.message });
       }
+    } finally {
+      if (store) store.close();
+      lease.release();
+    }
+  } else if (scenario === "partial-merge-race") {
+    // Inject a committed concurrent write in the window between the
+    // command's initial read and its BEGIN IMMEDIATE, then check the
+    // partial (merge/preserve) edit does not restore stale fields.
+    const now = nowFn();
+    const idgen = createIdGenerator();
+    const lease = await acquireLifecycleLease(args.db, { mode: "shared", timeoutMs: 5000 });
+    let store = null;
+    try {
+      store = await openStore(args.db, { now, idgen, lifecycleLease: lease });
+      const real = store.db;
+      const racingDb = (onBegin) => {
+        let fired = false;
+        return new Proxy(real, {
+          get(t, prop) {
+            if (prop === "exec") {
+              return (sql) => {
+                if (sql === "BEGIN IMMEDIATE" && !fired) { fired = true; onBegin(); }
+                return t.exec(sql);
+              };
+            }
+            const v = t[prop];
+            return typeof v === "function" ? v.bind(t) : v;
+          },
+        });
+      };
+      const ctx = { db: real, dbPath: args.db, now, idgen };
+      const added = itemAdd(ctx, {
+        positionals: ["race item"],
+        flags: { "budget-amount": "10", "budget-currency": "GBP", "budget-kind": "target" },
+      });
+      const id = added.data.item.id;
+      const edited = itemEdit(
+        { ...ctx, db: racingDb(() => real.prepare("UPDATE items SET budget_amount='20.00' WHERE id=?").run(id)) },
+        { positionals: [id], flags: { "budget-kind": "firm_max" } },
+      );
+      const added2 = itemAdd(ctx, { positionals: ["race purchase"], flags: {} });
+      const id2 = added2.data.item.id;
+      itemPurchase(ctx, {
+        positionals: [id2],
+        flags: { date: "2026-11-01", price: "10", currency: "GBP", where: "shop-a" },
+      });
+      const repurchased = itemPurchase(
+        { ...ctx, db: racingDb(() => real.prepare("UPDATE items SET purchase_amount='20.00', purchase_currency='EUR' WHERE id=?").run(id2)) },
+        { positionals: [id2], flags: { where: "shop-b" } },
+      );
+      out({ ok: true, budget: edited.data.item.budget, purchase: repurchased.data.item.purchase });
     } finally {
       if (store) store.close();
       lease.release();

@@ -282,18 +282,22 @@ export function itemEdit(ctx, { positionals, flags }) {
   if (flags.shortlist) updates.shortlisted = 1;
   if (flags.unshortlist) updates.shortlisted = 0;
   if (flags.list !== undefined) updates.list_id = resolveListRef(ctx.db, flags.list).id;
-  let budgetUpdate;
-  if (flags["clear-budget"]) budgetUpdate = null;
-  else if (flags["budget-amount"] !== undefined || flags["budget-currency"] !== undefined || flags["budget-kind"] !== undefined) {
-    const existing = row.budget_amount ? { amount: row.budget_amount, currency: row.budget_currency, kind: row.budget_kind } : null;
-    budgetUpdate = parseBudget(flags, existing);
-  }
   const clearReq = flags["clear-requirements"];
   if (clearReq !== undefined) validateEnum(clearReq, ["must", "prefer", "avoid", "all"], "clear-requirements");
   for (const k of ["must", "prefer", "avoid"]) {
     if (flags[k] && flags[k].length && (clearReq === k || clearReq === "all")) invalid(`--${k} and --clear-requirements cannot be combined`);
   }
   txn(ctx.db, () => {
+    // Re-read and merge the current budget inside the write transaction so a
+    // concurrent edit committed since resolveItemRef is not overwritten.
+    let budgetUpdate;
+    if (flags["clear-budget"]) budgetUpdate = null;
+    else if (flags["budget-amount"] !== undefined || flags["budget-currency"] !== undefined || flags["budget-kind"] !== undefined) {
+      const current = ctx.db.prepare("SELECT * FROM items WHERE id=?").get(row.id);
+      if (!current) throw new CliError("not_found", `item not found: ${positionals[0]}`, { details: { candidates: [] } });
+      const existing = current.budget_amount ? { amount: current.budget_amount, currency: current.budget_currency, kind: current.budget_kind } : null;
+      budgetUpdate = parseBudget(flags, existing);
+    }
     if (budgetUpdate !== undefined) {
       updates.budget_amount = budgetUpdate ? budgetUpdate.amount : null;
       updates.budget_currency = budgetUpdate ? budgetUpdate.currency : null;
@@ -366,12 +370,20 @@ export function itemPurchase(ctx, { positionals, flags }) {
   // Omitted price/currency/where preserve any prior purchase record
   // (purchased, or archived with purchase fields kept).
   const purchaseDate = flags.date !== undefined ? validateDate(flags.date, "purchase date") : ctx.now().slice(0, 10);
-  const hasPriorPurchase =
-    row.purchase_date !== null || row.purchase_amount !== null || row.purchase_currency !== null || row.purchase_where !== null;
-  const amount = hasPrice ? validateMoney(flags.price, "price") : (hasPriorPurchase ? row.purchase_amount : null);
-  const currency = hasCurrency ? validateCurrency(flags.currency) : (hasPriorPurchase ? row.purchase_currency : null);
-  const where = flags.where !== undefined ? optionalText(flags.where, "where") : (hasPriorPurchase ? row.purchase_where : null);
+  const suppliedAmount = hasPrice ? validateMoney(flags.price, "price") : undefined;
+  const suppliedCurrency = hasCurrency ? validateCurrency(flags.currency) : undefined;
+  const suppliedWhere = flags.where !== undefined ? optionalText(flags.where, "where") : undefined;
   txn(ctx.db, () => {
+    // Re-read and merge the current purchase record inside the write
+    // transaction so a concurrent purchase committed since resolveItemRef
+    // is not overwritten by stale preserved fields.
+    const current = ctx.db.prepare("SELECT * FROM items WHERE id=?").get(row.id);
+    if (!current) throw new CliError("not_found", `item not found: ${positionals[0]}`, { details: { candidates: [] } });
+    const hasPriorPurchase =
+      current.purchase_date !== null || current.purchase_amount !== null || current.purchase_currency !== null || current.purchase_where !== null;
+    const amount = suppliedAmount !== undefined ? suppliedAmount : (hasPriorPurchase ? current.purchase_amount : null);
+    const currency = suppliedCurrency !== undefined ? suppliedCurrency : (hasPriorPurchase ? current.purchase_currency : null);
+    const where = suppliedWhere !== undefined ? suppliedWhere : (hasPriorPurchase ? current.purchase_where : null);
     ctx.db.prepare("UPDATE items SET status='purchased', purchase_date=?, purchase_amount=?, purchase_currency=?, purchase_where=?, updated_at=? WHERE id=?")
       .run(purchaseDate, amount, currency, where ?? null, ctx.now(), row.id);
   });

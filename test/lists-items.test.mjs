@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import path from "node:path";
 import test from "node:test";
-import { makeTempDir, runCli } from "./helpers.mjs";
+import { makeTempDir, runCli, runSqliteChild } from "./helpers.mjs";
 
 function freshDb() {
   const dir = makeTempDir();
@@ -119,6 +119,18 @@ test("budget edges: pair required, zero allowed, normalization, negatives reject
   assert.equal(half.json.data.item.budget.amount, "70.50");
   assert.equal(runCli(["item", "add", "neg", "--budget-amount", "-5", "--budget-currency", "GBP"], { db }).status, 2);
   assert.equal(runCli(["item", "add", "  "], { db }).status, 2);
+});
+
+test("partial budget/purchase edits do not overwrite a concurrent commit (re-read inside write txn)", () => {
+  const db = freshDb();
+  const r = runSqliteChild("partial-merge-race", { db });
+  assert.equal(r.json?.ok, true, `${r.stdout} ${r.stderr}`);
+  // Kind-only budget edit keeps the concurrently committed amount.
+  assert.deepEqual(r.json.budget, { amount: "20.00", currency: "GBP", kind: "firm_max" });
+  // Where-only repeat purchase keeps the concurrently committed price.
+  assert.equal(r.json.purchase.amount, "20.00");
+  assert.equal(r.json.purchase.currency, "EUR");
+  assert.equal(r.json.purchase.where, "shop-b");
 });
 
 test("ordering and filters: priority then created, purchased excluded by default", () => {
