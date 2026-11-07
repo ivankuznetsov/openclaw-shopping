@@ -81,4 +81,14 @@ List/item command transactions also map failures from `BEGIN IMMEDIATE` through
 therefore produces the structured `busy` error (exit 6); unmapped errors are
 rethrown. Existing body/commit rollback and error mapping remain in place.
 
+At `1569d429e3c8c35dfa527fff5892c0154449ce8a`, partial budget edits and purchase
+updates re-read the item by resolved ID after acquiring `BEGIN IMMEDIATE`.
+Budget merging/validation runs against that current row; purchase input
+validation runs before the transaction, but omitted price/currency/location
+are taken from the current row inside it. This prevents these preserved fields
+from restoring values read before an intervening commit. Both re-read paths
+raise `not_found` with empty candidates if the item has disappeared.
+The budget re-read applies when setting budget flags, not to `--clear-budget`
+or unrelated edits. This is not a general change to all command read timing.
+
 See [[commands]], [[data-model]], [[transfer]], and [[dependencies]].

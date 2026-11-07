@@ -94,3 +94,20 @@ and does not guarantee simultaneous lock contention. This refresh did not run
 it. The commit adds no dedicated regression cases for its new malformed-import
 checks or backup-enumeration error path. Only built-in `node:child_process` is
 added to the test imports; package dependencies are unchanged.
+
+## Partial-merge regression
+
+Commit `1569d429e3c8c35dfa527fff5892c0154449ce8a` adds a
+`lists-items.test.mjs` regression backed by the `partial-merge-race` scenario
+in `test/support/sqlite-child.mjs`. A proxy intercepts the first
+`BEGIN IMMEDIATE` and performs an autocommitted update on the same SQLite
+connection just before beginning the transaction. It deterministically simulates
+a commit between reference resolution and write-lock acquisition; it does not
+launch a competing writer or test lock contention.
+
+The assertions require a kind-only budget edit to retain the injected
+`20.00 GBP` amount with `firm_max`, and a location-only repeat purchase to
+retain injected `20.00 EUR` with the new location `shop-b`. The new test
+does not assert purchase date behavior or deletion between reads. No package,
+runtime dependency or schema change accompanies this commit. The regression
+was inspected, not executed by this refresh.

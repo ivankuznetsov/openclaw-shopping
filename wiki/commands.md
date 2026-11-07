@@ -65,10 +65,22 @@ optional text fields above. Conflicting clear/set flags are rejected.
 
 `list delete --archive-items` archives only active items, moves every item to
 the default list, then deletes the list; purchased items retain their status.
-A first purchase defaults its date to the current UTC date. Repeating purchase
-without flags preserves an existing purchase date/price/location, though it
-updates the item timestamp. Archive and reopen already in their target status
+At source snapshot `1569d429e3c8c35dfa527fff5892c0154449ce8a`, an omitted purchase
+date defaults to the current UTC date, including repeat purchases. Omitted
+price/currency/location preserve prior purchase fields, including those retained
+on archived items; the item timestamp is updated. This corrects the earlier
+wiki claim that a repeat purchase preserves the date. Archive and reopen already in their target status
 leave the record unchanged.
+
+Commit `1569d429e3c8c35dfa527fff5892c0154449ce8a` makes partial budget edits
+merge omitted amount/currency/kind from the row re-read inside the write
+transaction. Purchase likewise preserves omitted price/currency/location from
+that transaction's current row, so intervening commits are retained. Explicit
+price and currency must still be supplied together. If either re-read finds
+the item deleted, the command returns `not_found` (exit 3) with empty candidates.
+Clearing a budget still clears all budget fields. At this source snapshot,
+kind-only input without an existing budget returns `invalid_input` because
+amount and currency are required; it does not dereference a null budget.
 
 List-name uniqueness and item reference/search matching use JavaScript
 `toLowerCase()` (Unicode lowercasing), without full case folding or Unicode
