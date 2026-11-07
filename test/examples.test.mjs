@@ -112,7 +112,7 @@ test("every documented wants invocation runs verbatim with its expected exit", (
       assert.ok(freshList.json.data.items.length >= 5, "imported items visible in second store");
     }
   }
-  assert.ok(total >= 15, `expected >=15 documented invocations, exercised ${total}`);
+  assert.ok(total >= 31, `expected >=31 documented invocations, exercised ${total}`);
 });
 
 test("cli.md documents every help command and every error code", () => {

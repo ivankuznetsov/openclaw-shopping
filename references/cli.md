@@ -73,7 +73,9 @@ Every command that returns an item uses this fixed shape (keys are never
 omitted; absent values are `null`):
 `{id, list_id, list_name, title, kind, status, link, model, variant,
 condition, category, recipient, quantity, notes, priority, shortlisted,
-budget, requirements, purchase, created_at, updated_at}` where
+chosen_candidate_id, budget, requirements, purchase, created_at,
+updated_at}` where `chosen_candidate_id` is the currently chosen
+candidate (see Decisions) or `null`,
 `budget` is `{amount, currency, kind}` or `null`, `requirements` is
 `{must: [], prefer: [], avoid: []}`, and `purchase` is
 `{date, amount, currency, where}` or `null`. Money amounts are canonical
@@ -112,10 +114,20 @@ references resolve as described under "Reference resolution".
 | `item reopen <item-ref>` | Return archived or purchased item to active; always clears purchase fields. |
 | `item purchase <item-ref> [--date YYYY-MM-DD] [--price <decimal> --currency <ISO3>] [--where <text>]` | Record a purchase made elsewhere. |
 | `item remove <item-ref>` | Permanently delete one item; returns its final view. |
+| `item resume <item-ref>` | Resume research: item, chosen candidate, live candidates with staleness, current rejections with reasons. |
+| `candidate add <item-ref> [flags]` | Record a candidate offer (or re-record the same seller/link/variant/condition as a new observation). |
+| `candidate list <item-ref> [--include-archived]` | Candidates for an item, freshest `checked_at` first; archived hidden unless flagged. |
+| `candidate show <candidate-ref>` | Show one candidate by ULID. |
+| `candidate edit <candidate-ref> [flags]` | Patch a candidate (corrections; not a new observation). |
+| `candidate archive <candidate-ref>` | Archive a candidate; decisions and history are kept (idempotent). |
+| `candidate unarchive <candidate-ref>` | Unarchive a candidate (idempotent). |
+| `candidate compare <item-ref>` | Compare live candidates: currency groups, ranking, violations, warnings, exclusions. |
+| `decision add <item-ref> [flags]` | Append an `accepted`/`rejected` decision (offer or product scope). |
+| `decision list <item-ref> [--candidate <candidate-ref>]` | Decision history for an item, newest first. |
 | `export [--out <path>]` | Export the whole store as versioned JSON. |
 | `import <path>` / `import -` | Import an export into an empty store. |
 | `delete-all --confirm-delete-all` | Delete the whole store permanently. |
-| `info` | Canonical `db_path`, `schema_version`, `default_list_id`, and counts. |
+| `info` | Canonical `db_path`, `schema_version`, `default_list_id`, and counts (`lists`, `items`, `active_items`, `candidates`, `decisions`). |
 | `help [command]` | Command catalogue, or one command's flags. |
 | `--version` | `{version, schema_version}`. |
 
@@ -144,6 +156,127 @@ changes via edit; use the lifecycle verbs.
 the "outstanding wants" review. A list's shortlist is
 `item list --list <list> --shortlisted`; the shortlist flag is per item
 within its list and travels with the item when moved.
+
+## Candidates
+
+A candidate is one researched offer for exactly one item. The fixed
+candidate view is `{id, item_id, title, model, variant, condition,
+seller, link, price, delivery, delivered_total, availability, pros,
+cons, unknowns, evidence, notes, checked_at, archived, history,
+created_at, updated_at}`. `price`/`delivery`/`delivered_total` are
+`{amount, currency}` or `null`; `delivered_total` is computed only
+when price and delivery are both known in the same currency (integer
+minor-unit addition, never a conversion). `evidence` is a list of
+`{label, url}`. `history` lists previous price observations
+`{price, delivery, checked_at}` oldest-first. `condition` is one of
+`new`, `used`, `refurbished`, `open-box`, `unknown`; `availability`
+is one of `in_stock`, `out_of_stock`, `unknown`. Candidate references
+are ULIDs only (from `candidate list`/`candidate compare`/`item resume`
+output); anything else is `not_found`.
+
+`candidate add` requires `--seller`, `--link`, `--checked-at` (a full
+ISO-8601 instant with `Z` or an offset, stored canonicalised to `Z`;
+a bare date is refused), and at least one `--evidence` (repeatable,
+`"<label>|<url>"` split on the first `|`, or a bare URL which becomes
+its own label; avoid `|` inside labels). Optional flags: `--title`,
+`--model`, `--variant`, `--condition` (default `unknown`),
+`--price-amount` with `--price-currency`, `--delivery-amount` with
+`--delivery-currency`, `--availability` (default `unknown`),
+`--notes`, and repeatable `--pro`/`--con`/`--unknown`. Amount and
+currency must come as a pair. Unknown delivery is `null`, never `0`.
+Any validation failure is `invalid_input` (exit 2) and writes nothing.
+
+Missing facts surface as material unknowns with fixed texts, computed
+automatically: `price not confirmed`, `delivery cost not confirmed`,
+`availability not confirmed`, `exact model not confirmed`,
+`exact variant not confirmed`, `condition not confirmed`. They are
+appended after your own `--unknown` entries and disappear when the
+fact becomes known.
+
+Identity: re-recording the same item, seller (case-insensitive), link
+(exact after trimming), variant (case-insensitive), and condition
+updates the same candidate (`created:false`) as a new observation: the
+previous price/delivery/`checked_at` move into `history`, and omitted
+price/delivery/availability become unknown again rather than carrying
+forward under the new `checked_at`. A match on an archived candidate
+updates it in place, leaves it archived, and returns an
+`archived_match` warning. Different sellers, or the same link with a
+different variant or condition, are different candidates.
+
+`candidate edit` is a patch for corrections: omitted fields keep their
+stored values and no observation is appended. It accepts the add field
+flags plus `--clear-title`, `--clear-model`, `--clear-variant`,
+`--clear-notes`, `--clear-price`, `--clear-delivery`, and
+`--clear-points pro|con|unknown|all`. Giving any `--pro` replaces the
+whole pro set (likewise `--con`, `--unknown`, `--evidence`
+independently). Seller, link, and `checked_at` can be corrected but
+never cleared, and the merged candidate must still have a seller,
+link, at least one evidence entry, and a valid `checked_at`. An edit
+that would duplicate another candidate's identity is refused. There
+is no per-candidate delete; archive instead.
+
+## Decisions
+
+Decisions are append-only `accepted`/`rejected` rows. `decision add
+<item-ref> --decision accepted|rejected` takes exactly one target:
+`--candidate <candidate-ref>` (offer scope, one seller's offer) or
+`--scope product --model <text> [--variant <text>]` (that model — and
+variant, if given — at any seller, including candidates recorded
+later; matching is case-insensitive exact). `--reason` is mandatory
+for `rejected` and optional for `accepted`. The latest row per scope
+key wins (`current` in `decision list`, ordered by insertion order on
+timestamp ties); a reversal is a new row, and history is never erased.
+
+A candidate is effectively rejected when its current offer decision
+or any matching current product decision is `rejected`. One scope's
+`accepted` never lifts the other scope's rejection: reverse each on
+its own key. A product-scope `accepted` is a neutral reversal of that
+product key only — it never shortlists or chooses anything. An
+offer acceptance for a currently product-rejected candidate is
+refused until the product rejection is reversed.
+
+An offer-scope acceptance also shortlists the item and sets
+`chosen_candidate_id` to the most recent still-current accepted offer
+that is not effectively rejected (recomputed after every decision, so
+product-rejecting the chosen model clears the pointer — without
+unshortlisting — and reversing restores it). Decision writes never
+touch the item's `updated_at`, status, or purchase fields: accepting
+chooses, it never buys. Unshortlisting stays an explicit `item edit`.
+
+## Compare and resume
+
+`candidate compare` returns `{item, sources_checked,
+checked_at_oldest, checked_at_newest, groups, excluded}` as one
+consistent snapshot. `sources_checked` is always present: the
+distinct evidence entries across all non-archived candidates,
+including excluded ones. `groups` are keyed by each candidate's price
+currency (budget currency first, then alphabetical, unpriced last
+under `currency: null`); currencies are never cross-ranked. Within a
+group, compliant candidates rank before violating ones, then by
+delivered total, then price alone (flagged), then freshest
+`checked_at`. Each entry adds `violations` (`variant_mismatch`,
+`variant_unconfirmed`, `condition_mismatch`, `condition_unconfirmed`,
+`avoid_match`), `warnings` (`over_target_budget`,
+`budget_currency_differs`, `price_unknown`, `delivery_unknown`,
+`delivery_currency_differs`, `must_unconfirmed`,
+`checked_at_unknown`), and `stale` (checked more than 7 days before
+now; also true with `checked_at_unknown` for legacy rows). A delivery
+in a different currency than the price yields no total and ranks as
+price-only with `delivery_currency_differs`. `excluded` lists
+over-firm-maximum candidates (`over_firm_budget`) and currently
+rejected ones (`rejected`, `product_rejected`) with reasons; archived
+candidates appear in neither list. Requirement matching is a shallow
+text heuristic: an `avoid` substring match is a violation, an absent
+`must` is only a warning for the agent to judge from evidence.
+
+`item resume` returns `{item, chosen_candidate, live_candidates,
+rejected, sources_checked, checked_at_oldest, checked_at_newest}` —
+one read to resume research. A chosen candidate that is effectively
+rejected is reported as `null` here. `rejected` merges current offer
+rejections (`{scope, candidate, reason, decided_at, needs_rereview}`)
+and product rejections (`candidate: null` with `model`/`variant`);
+`needs_rereview` marks rejections made before the item last changed.
+No new error codes were introduced for any of these commands.
 
 ## Lifecycle
 
@@ -198,10 +331,19 @@ warning.
 
 `export` produces a versioned JSON document
 (`{"format":"openclaw-shopping-export","format_version":1,
-"schema_version":1,"exported_at":...,"data":{...}}`) containing every
-entity: lists, items, and the reserved candidate_offers, decisions,
-watches, order_references, and todero_mappings arrays (normally
-empty; reserved for future features, no commands exist for them).
+"schema_version":2,"exported_at":...,"data":{...}}`) containing every
+entity: lists, items (including `chosen_candidate_id`), candidates in
+storage form (the candidate view without the computed
+`delivered_total`, with `evidence`, points, and `history`), decisions
+in insertion order (the order that carries latest-wins timestamp
+ties — never reorder them), and the reserved watches, order_references,
+and todero_mappings arrays. Export validates the document with the
+importer's rules before succeeding: a store that could not be
+restored (for example, a legacy candidate missing seller, link,
+evidence, or a valid `checked_at`) makes export fail with
+`invalid_input` naming the rows and writes no file — repair them
+(`candidate edit` can supply the missing fields) and re-export before
+any delete-all.
 The export is read as one consistent snapshot transaction, so a
 concurrent session's changes are either wholly in or wholly out.
 Without `--out`, the document is the `data` of the stdout envelope.
@@ -212,11 +354,19 @@ asymmetry is by design: `import` accepts both a file written by
 `--out` and a captured stdout envelope.
 
 `import` writes only into an empty store (exactly the auto-created
-default list, no items, no reserved rows); emptiness is decided under
+default list, no items, no candidate/decision or reserved rows).
+Import applies the same record-time validation as the CLI: candidates
+without seller, link, evidence, or a strict `checked_at` instant,
+reasonless rejections, dangling references, and a
+`chosen_candidate_id` that disagrees with the document's decisions
+are all refused and nothing is written. Documents exported at
+`schema_version: 1` (which contain no candidates) are migrated on
+import. Emptiness is decided under
 the import transaction's write lock, so a concurrent change in the gap
 makes it refuse with `store_not_empty` (exit 5) and write nothing.
-Malformed JSON, wrong shape, dangling references, invalid reserved
-rows, duplicate IDs/names inside the file, or two default lists are
+Malformed JSON, wrong shape, dangling references, invalid candidate,
+decision, or reserved rows, duplicate IDs/names inside the file, or
+two default lists are
 `invalid_input` (exit 2) — input-caused constraint failures are never
 reported as `internal`. A document from a newer schema is refused
 (`newer_schema`, exit 5); older documents are migrated on import. IDs
@@ -246,9 +396,31 @@ version yields `newer_schema` (exit 5) and is left byte-unchanged.
 without opening the store, so they also work against corrupt or
 newer-schema databases.
 
-## Not in v1
+## Schema v2 migration
 
-Product research/comparison, price watches, purchase/checkout, order
+Opening a v1 store migrates it to schema 2 automatically (with the
+usual pre-migration backup): candidates gain structured points,
+evidence, delivery currency, condition/availability enums, an archive
+flag, and observation history; decisions gain offer/product scope;
+items gain `chosen_candidate_id`. A v1 `source` plus `link` becomes
+one evidence entry, and free-text conditions become `unknown`. A few
+legacy row shapes have no restorable mapping and abort the migration
+before any change, with `invalid_input` naming the table, field, and
+row IDs (database and backup intact): a candidate with no item, an
+unpaired or invalid price, any delivery amount (v1 stored no delivery
+currency), a decision with no item, no candidate, or no decision
+value, or a rejection with no reason. Repair those rows under the v1
+binary and its export/import path (fix or remove them in a v1 export,
+re-import at v1), then open the store with the v2 binary. Legacy
+candidates missing seller/link/evidence/`checked_at` do migrate, but
+they read as stale (`checked_at_unknown`) and export refuses until
+they are repaired with `candidate edit`.
+
+## Not in this version
+
+Price watches and scheduled re-checks, purchase/checkout, order
 tracking, and account sync do not exist in this version; there are no
-commands for them. There is no human-readable output mode and no
+commands for them. Product research and comparison happen in the
+agent workflow (see `references/research.md`) — the CLI itself makes
+no network calls. There is no human-readable output mode and no
 Markdown/CSV export.
