@@ -30,14 +30,21 @@ Key modules:
   in-lock; default list ensured in the same transaction; WAL applied
   only after acceptance/commit.
 - `src/schema.mjs` — ordered migrations; v1 DDL for lists, items,
-  item_requirements, plus reserved tables (candidate_offers,
-  decisions, watches, order_references, todero_mappings) with no CLI.
+  item_requirements, plus reserved tables; v2 migration (preflight
+  abort for unrestorable legacy rows) gives candidate_offers
+  structured points/evidence/observations and decisions offer/product
+  scope, plus `items.chosen_candidate_id`. Reserved tables are now
+  watches, order_references, todero_mappings.
 - `src/resolve.mjs` — item reference resolution: ULID, exact title,
   one combined substring tier; `ambiguous` changes nothing.
 - `src/validate.mjs` — single validation point (enums, money as
   2dp decimal text + currency, dates, quantity), shared by
   add/edit/purchase/import.
-- `src/commands.mjs` — list/item commands; writes run under
+- `src/money.mjs` — integer minor-unit money arithmetic over
+  canonical 2dp text (no floats, no conversion).
+- `src/commands.mjs` — list/item/candidate/decision commands and the
+  snapshot-coherent compare/resume reads (shared evaluator:
+  effective rejection, budget, compliance, staleness); writes run under
   `BEGIN IMMEDIATE`, and partial edits that preserve unspecified
   fields (budget, purchase) re-read and merge the current row inside
   that transaction so concurrent commits are not overwritten.
