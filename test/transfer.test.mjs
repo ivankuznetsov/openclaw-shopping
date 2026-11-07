@@ -131,6 +131,12 @@ test("import validation: bad reserved enum, absent reserved ref, two defaults, s
   const mapping = { id: "01ARZ3NDEKTSV4RRFFQ69G5FB3", local_entity_type: "item", local_id: itemId, todero_id: "t1", created_at: "2026-01-01T00:00:00.000Z" };
   d.data.todero_mappings.push(mapping, { ...mapping, id: "01ARZ3NDEKTSV4RRFFQ69G5FB4", todero_id: "t2" });
   tryImport(d, "dupmapping");
+  d = clone();
+  d.data.candidate_offers = [null];
+  tryImport(d, "nullcandidate");
+  d = clone();
+  d.data.candidate_offers = ["not-an-object"];
+  tryImport(d, "stringcandidate");
 });
 
 test("reserved row survives export/delete/import round-trip", () => {

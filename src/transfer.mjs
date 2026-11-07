@@ -191,7 +191,13 @@ function validateDocument(doc) {
     }
   }
   // Reserved
-  const candidateIds = new Set((data.candidate_offers || []).map((r) => r.id));
+  // Validate candidate rows before dereferencing id so a null/non-object row
+  // surfaces as invalid_input rather than a raw TypeError.
+  const candidateIds = new Set();
+  for (const r of data.candidate_offers || []) {
+    requireRow(r, "candidate_offers");
+    candidateIds.add(r.id);
+  }
   for (const t of RESERVED_TABLES) {
     const rows = data[t] || [];
     const seen = new Set();

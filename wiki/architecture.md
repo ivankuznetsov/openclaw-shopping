@@ -37,9 +37,14 @@ Key modules:
 - `src/validate.mjs` — single validation point (enums, money as
   2dp decimal text + currency, dates, quantity), shared by
   add/edit/purchase/import.
+- `src/commands.mjs` — list/item commands; writes run under
+  `BEGIN IMMEDIATE`, and partial edits that preserve unspecified
+  fields (budget, purchase) re-read and merge the current row inside
+  that transaction so concurrent commits are not overwritten.
 - `src/transfer.mjs` — export as one read-snapshot transaction;
   import into an empty store with emptiness decided under
-  `BEGIN IMMEDIATE`; delete-all that never opens the DB.
+  `BEGIN IMMEDIATE` and row shapes validated before any id is
+  dereferenced; delete-all that never opens the DB.
 - `src/ids.mjs` — ULIDs with injectable clock/random for tests.
 
 Tests (`node --test`, stdlib only) spawn the real CLI. Test-side
