@@ -34,7 +34,7 @@ export const COMMANDS = [
   {
     name: "item edit", summary: "Edit an item", positionals: ["item-ref"],
     flags: {
-      ...ITEM_VALUE_FLAGS, title: V, shortlist: B, unshortlist: B, shortlisted: B,
+      ...ITEM_VALUE_FLAGS, title: V, shortlist: B, unshortlist: B,
       "clear-link": B, "clear-model": B, "clear-variant": B, "clear-condition": B,
       "clear-category": B, "clear-recipient": B, "clear-notes": B, "clear-budget": B,
       "clear-requirements": V, ...REQ_FLAGS,
@@ -79,7 +79,6 @@ function emit(obj) {
 
 function success(result) {
   const obj = { ok: true, data: result.data };
-  const warnings = result.warnings || (result.data && result.data._warnings);
   if (result.warnings) obj.warnings = result.warnings;
   return obj;
 }
@@ -96,23 +95,50 @@ function errorObj(err) {
   return { status: 1, obj: { ok: false, error: { code: "internal", message } } };
 }
 
+function specForArgv(argv) {
+  let i = 0;
+  while (i < argv.length && (argv[i] === "--db" || argv[i].startsWith("--db="))) {
+    i += argv[i] === "--db" ? 2 : 1;
+  }
+  const found = findCommand(argv.slice(i));
+  return found ? found.spec : null;
+}
+
+// Arity-aware: a `--db` token that is the value of a preceding value flag
+// (e.g. `--notes --db`) is that flag's literal value, not the global flag.
 function extractGlobalDb(argv) {
+  const spec = specForArgv(argv);
+  const valueFlags = {};
+  if (spec) Object.assign(valueFlags, spec.flags);
+  else for (const c of COMMANDS) Object.assign(valueFlags, c.flags);
   const out = [];
   let db;
   let seenDb = false;
+  let expectValue = false;
+  const takeDb = (value) => {
+    if (seenDb) throw new CliError("invalid_input", "--db may only be given once");
+    if (value === "") throw new CliError("invalid_input", "--db requires a non-empty value");
+    db = value;
+    seenDb = true;
+  };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
+    if (expectValue) {
+      out.push(a);
+      expectValue = false;
+      continue;
+    }
     if (a === "--db") {
-      if (seenDb) throw new CliError("invalid_input", "--db may only be given once");
       if (i + 1 >= argv.length) throw new CliError("invalid_input", "--db requires a value");
-      db = argv[++i];
-      seenDb = true;
+      takeDb(argv[++i]);
     } else if (a.startsWith("--db=")) {
-      if (seenDb) throw new CliError("invalid_input", "--db may only be given once");
-      db = a.slice("--db=".length);
-      seenDb = true;
+      takeDb(a.slice("--db=".length));
     } else {
       out.push(a);
+      if (a.startsWith("--") && !a.includes("=")) {
+        const type = valueFlags[a.slice(2)];
+        if (type === V || type === M) expectValue = true;
+      }
     }
   }
   return { argv: out, db };
@@ -136,7 +162,7 @@ function parseFlags(spec, args) {
         let value;
         if (eq !== -1) value = a.slice(eq + 1);
         else {
-          if (i + 1 >= argvLen(args, i)) throw new CliError("invalid_input", `flag --${name} requires a value`);
+          if (i + 1 >= args.length) throw new CliError("invalid_input", `flag --${name} requires a value`);
           value = args[++i];
         }
         if (type === M) {
@@ -152,7 +178,6 @@ function parseFlags(spec, args) {
   }
   return { flags, positionals };
 }
-function argvLen(args) { return args.length; }
 
 function findCommand(argv) {
   // Two-word commands first, then one-word.
@@ -243,6 +268,9 @@ export async function main(argv, env = process.env) {
   try {
     const { argv: args, db: dbFlag } = extractGlobalDb(argv);
     // No-store commands first.
+    if (args[0] === "--version" && args.length > 1) {
+      throw new CliError("invalid_input", "--version takes no arguments");
+    }
     if (args.length === 1 && args[0] === "--version") {
       emit({ ok: true, data: { version: VERSION, schema_version: CURRENT_SCHEMA_VERSION } });
       return 0;
@@ -257,7 +285,6 @@ export async function main(argv, env = process.env) {
     }
     const found = findCommand(args);
     if (!found) {
-      const knownTwo = COMMANDS.some((c) => c.name.startsWith(`${args[0]} `));
       throw new CliError("unknown_command", `unknown command: ${args.join(" ")}`);
     }
     const { spec, rest } = found;

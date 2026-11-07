@@ -6,8 +6,13 @@ import { CliError } from "./errors.mjs";
 export function resolveDbPath({ flag, env = process.env, home, cwd } = {}) {
   const baseCwd = cwd || process.cwd();
   let chosen = null;
-  if (flag) chosen = flag;
-  else if (env.OPENCLAW_SHOPPING_DB) chosen = env.OPENCLAW_SHOPPING_DB;
+  if (flag !== undefined && flag !== null) {
+    if (flag === "") throw new CliError("invalid_input", "--db requires a non-empty value");
+    chosen = flag;
+  } else if (env.OPENCLAW_SHOPPING_DB !== undefined) {
+    if (env.OPENCLAW_SHOPPING_DB === "") throw new CliError("invalid_input", "OPENCLAW_SHOPPING_DB must not be empty");
+    chosen = env.OPENCLAW_SHOPPING_DB;
+  }
   if (chosen) {
     return path.isAbsolute(chosen) ? path.normalize(chosen) : path.resolve(baseCwd, chosen);
   }
