@@ -1,0 +1,352 @@
+import fs from "node:fs";
+import * as commands from "./commands.mjs";
+import { CliError, EXIT_CODES } from "./errors.mjs";
+import { createIdGenerator } from "./ids.mjs";
+import { acquireLifecycleLease } from "./lifecycle-lock.mjs";
+import { canonicalizeDbPath, resolveDbPath } from "./paths.mjs";
+import { CURRENT_SCHEMA_VERSION } from "./schema.mjs";
+import { ensureSqliteOrReexec, UNAVAILABLE_MESSAGE } from "./sqlite.mjs";
+import { openStore } from "./store.mjs";
+import { deleteAll, exportStore, importStore } from "./transfer.mjs";
+
+export const VERSION = "0.1.0";
+
+const V = "value";
+const B = "bool";
+const M = "multi";
+
+const ITEM_VALUE_FLAGS = {
+  list: V, kind: V, link: V, model: V, variant: V, condition: V, category: V,
+  recipient: V, quantity: V, notes: V, priority: V,
+  "budget-amount": V, "budget-currency": V, "budget-kind": V,
+};
+const REQ_FLAGS = { must: M, prefer: M, avoid: M };
+
+export const COMMANDS = [
+  { name: "list create", summary: "Create a named list", positionals: ["name"], flags: {} },
+  { name: "list list", summary: "List all lists with item counts", positionals: [], flags: {} },
+  { name: "list rename", summary: "Rename a list", positionals: ["list-ref"], flags: { name: V }, requiredFlags: ["name"] },
+  { name: "list delete", summary: "Delete a list (non-empty needs --move-items-to or --archive-items)", positionals: ["list-ref"], flags: { "move-items-to": V, "archive-items": B } },
+  { name: "item add", summary: "Add an item (title only is enough)", positionals: ["title"], flags: { ...ITEM_VALUE_FLAGS, shortlisted: B, ...REQ_FLAGS } },
+  { name: "item list", summary: "List items (default: active only)", positionals: [], flags: { list: V, status: V, shortlisted: B, priority: V, kind: V } },
+  { name: "item show", summary: "Show one item", positionals: ["item-ref"], flags: {} },
+  { name: "item find", summary: "Find items by text", positionals: ["text"], flags: { status: V, list: V } },
+  {
+    name: "item edit", summary: "Edit an item", positionals: ["item-ref"],
+    flags: {
+      ...ITEM_VALUE_FLAGS, title: V, shortlist: B, unshortlist: B,
+      "clear-link": B, "clear-model": B, "clear-variant": B, "clear-condition": B,
+      "clear-category": B, "clear-recipient": B, "clear-notes": B, "clear-budget": B,
+      "clear-requirements": V, ...REQ_FLAGS,
+    },
+  },
+  { name: "item move", summary: "Move an item to another list", positionals: ["item-ref"], flags: { to: V }, requiredFlags: ["to"] },
+  { name: "item archive", summary: "Archive an item", positionals: ["item-ref"], flags: {} },
+  { name: "item reopen", summary: "Reopen an archived or purchased item (clears purchase fields)", positionals: ["item-ref"], flags: {} },
+  { name: "item purchase", summary: "Record a purchase made elsewhere", positionals: ["item-ref"], flags: { date: V, price: V, currency: V, where: V } },
+  { name: "item remove", summary: "Permanently delete one item", positionals: ["item-ref"], flags: {} },
+  { name: "export", summary: "Export the whole store as versioned JSON", positionals: [], flags: { out: V } },
+  { name: "import", summary: "Import an export into an empty store (path or - for stdin)", positionals: ["path"], flags: {} },
+  { name: "delete-all", summary: "Delete the whole store (requires --confirm-delete-all)", positionals: [], flags: { "confirm-delete-all": B } },
+  { name: "info", summary: "Store path, schema version and counts", positionals: [], flags: {} },
+  { name: "help", summary: "List commands or show one command", positionals: [], optionalPositionals: 2, flags: {} },
+  { name: "--version", summary: "Print version and schema version", positionals: [], flags: {} },
+];
+
+const HANDLERS = {
+  "list create": commands.listCreate,
+  "list list": commands.listList,
+  "list rename": commands.listRename,
+  "list delete": commands.listDelete,
+  "item add": commands.itemAdd,
+  "item list": commands.itemList,
+  "item show": commands.itemShow,
+  "item find": commands.itemFind,
+  "item edit": commands.itemEdit,
+  "item move": commands.itemMove,
+  "item archive": commands.itemArchive,
+  "item reopen": commands.itemReopen,
+  "item purchase": commands.itemPurchase,
+  "item remove": commands.itemRemove,
+  info: commands.info,
+  export: exportCommand,
+  import: importCommand,
+};
+
+function emit(obj) {
+  process.stdout.write(`${JSON.stringify(obj)}\n`);
+}
+
+function success(result) {
+  const obj = { ok: true, data: result.data };
+  if (result.warnings) obj.warnings = result.warnings;
+  return obj;
+}
+
+function errorObj(err) {
+  if (err instanceof CliError) {
+    const error = { code: err.code, message: err.message };
+    if (err.details !== undefined) error.details = err.details;
+    return { status: err.exitCode, obj: { ok: false, error } };
+  }
+  const message = err && err.message && String(err.message).includes(UNAVAILABLE_MESSAGE)
+    ? err.message
+    : `internal error: ${err && err.message ? err.message : String(err)}`;
+  return { status: 1, obj: { ok: false, error: { code: "internal", message } } };
+}
+
+function specForArgv(argv) {
+  let i = 0;
+  while (i < argv.length && (argv[i] === "--db" || argv[i].startsWith("--db="))) {
+    i += argv[i] === "--db" ? 2 : 1;
+  }
+  const found = findCommand(argv.slice(i));
+  return found ? found.spec : null;
+}
+
+// Arity-aware: a `--db` token that is the value of a preceding value flag
+// (e.g. `--notes --db`) is that flag's literal value, not the global flag.
+function extractGlobalDb(argv) {
+  const spec = specForArgv(argv);
+  const valueFlags = {};
+  if (spec) Object.assign(valueFlags, spec.flags);
+  else for (const c of COMMANDS) Object.assign(valueFlags, c.flags);
+  const out = [];
+  let db;
+  let seenDb = false;
+  let expectValue = false;
+  const takeDb = (value) => {
+    if (seenDb) throw new CliError("invalid_input", "--db may only be given once");
+    if (value === "") throw new CliError("invalid_input", "--db requires a non-empty value");
+    db = value;
+    seenDb = true;
+  };
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (expectValue) {
+      out.push(a);
+      expectValue = false;
+      continue;
+    }
+    if (a === "--db") {
+      if (i + 1 >= argv.length) throw new CliError("invalid_input", "--db requires a value");
+      takeDb(argv[++i]);
+    } else if (a.startsWith("--db=")) {
+      takeDb(a.slice("--db=".length));
+    } else {
+      out.push(a);
+      if (a.startsWith("--") && !a.includes("=")) {
+        const type = valueFlags[a.slice(2)];
+        if (type === V || type === M) expectValue = true;
+      }
+    }
+  }
+  return { argv: out, db };
+}
+
+function parseFlags(spec, args) {
+  const flags = {};
+  const positionals = [];
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (a === "-") { positionals.push(a); continue; }
+    if (a.startsWith("--")) {
+      const eq = a.indexOf("=");
+      const name = eq === -1 ? a.slice(2) : a.slice(2, eq);
+      const type = spec.flags[name];
+      if (type === undefined) throw new CliError("invalid_input", `unknown flag --${name}`);
+      if (type === B) {
+        if (eq !== -1) throw new CliError("invalid_input", `flag --${name} takes no value`);
+        flags[name] = true;
+      } else {
+        let value;
+        if (eq !== -1) value = a.slice(eq + 1);
+        else {
+          if (i + 1 >= args.length) throw new CliError("invalid_input", `flag --${name} requires a value`);
+          value = args[++i];
+        }
+        if (type === M) {
+          if (!flags[name]) flags[name] = [];
+          flags[name].push(value);
+        } else {
+          flags[name] = value;
+        }
+      }
+    } else {
+      positionals.push(a);
+    }
+  }
+  return { flags, positionals };
+}
+
+function findCommand(argv) {
+  // Two-word commands first, then one-word.
+  const specs = new Map(COMMANDS.map((c) => [c.name, c]));
+  if (argv.length >= 2) {
+    const two = `${argv[0]} ${argv[1]}`;
+    if (specs.has(two)) return { spec: specs.get(two), rest: argv.slice(2) };
+  }
+  if (argv.length >= 1 && specs.has(argv[0])) return { spec: specs.get(argv[0]), rest: argv.slice(1) };
+  return null;
+}
+
+function commandCatalogueEntry(c) {
+  return {
+    name: c.name,
+    summary: c.summary,
+    positionals: c.positionals,
+    flags: Object.keys(c.flags).sort(),
+  };
+}
+
+function helpCommand(args) {
+  if (!args.length) {
+    return { data: { commands: COMMANDS.map(commandCatalogueEntry) } };
+  }
+  const topicRaw = args.join(" ");
+  const candidates = [topicRaw, topicRaw.replace("-", " ")];
+  if (args.length === 1 && args[0].includes("-")) {
+    candidates.push(args[0].replace("-", " "));
+    candidates.push(args[0]);
+  }
+  for (const cand of candidates) {
+    const found = COMMANDS.find((c) => c.name === cand);
+    if (found) return { data: { command: commandCatalogueEntry(found) } };
+  }
+  throw new CliError("invalid_input", `unknown help topic: ${topicRaw}`);
+}
+
+function exportCommand(ctx, { flags }) {
+  const doc = exportStore(ctx);
+  if (flags.out !== undefined) {
+    try {
+      fs.writeFileSync(flags.out, `${JSON.stringify(doc, null, 2)}\n`, { flag: "wx" });
+    } catch (e) {
+      if (e.code === "EEXIST") throw new CliError("output_exists", `output file already exists: ${flags.out}`);
+      throw new CliError("io_error", `cannot write export to ${flags.out}: ${e.message}`);
+    }
+    const counts = { lists: doc.data.lists.length, items: doc.data.items.length };
+    for (const t of ["candidate_offers", "decisions", "watches", "order_references", "todero_mappings"]) counts[t] = doc.data[t].length;
+    return { data: { path: flags.out, counts } };
+  }
+  return { data: doc };
+}
+
+function importCommand(ctx, { positionals }) {
+  const source = positionals[0];
+  let text;
+  try {
+    text = source === "-" ? fs.readFileSync(0, "utf8") : fs.readFileSync(source, "utf8");
+  } catch (e) {
+    if (e.code === "ENOENT") throw new CliError("not_found", `import file not found: ${source}`);
+    throw new CliError("io_error", `cannot read import file ${source}: ${e.message}`);
+  }
+  let doc;
+  try {
+    doc = JSON.parse(text);
+  } catch {
+    throw new CliError("invalid_input", "import file is not valid JSON (field: document)");
+  }
+  const result = importStore(ctx, doc);
+  const out = { data: { imported: true, counts: result.counts } };
+  if (result.warnings) out.warnings = result.warnings;
+  return out;
+}
+
+function makeNow(env) {
+  if (env.OPENCLAW_SHOPPING_NOW) {
+    const parsed = new Date(env.OPENCLAW_SHOPPING_NOW);
+    if (!Number.isNaN(parsed.getTime())) {
+      const fixed = parsed.toISOString();
+      return () => fixed;
+    }
+  }
+  return () => new Date().toISOString();
+}
+
+export async function main(argv, env = process.env) {
+  try {
+    const { argv: args, db: dbFlag } = extractGlobalDb(argv);
+    // No-store commands first.
+    if (args[0] === "--version" && args.length > 1) {
+      throw new CliError("invalid_input", "--version takes no arguments");
+    }
+    if (args.length === 1 && args[0] === "--version") {
+      emit({ ok: true, data: { version: VERSION, schema_version: CURRENT_SCHEMA_VERSION } });
+      return 0;
+    }
+    if (args[0] === "help") {
+      const result = helpCommand(args.slice(1));
+      emit(success(result));
+      return 0;
+    }
+    if (args.length === 0) {
+      throw new CliError("unknown_command", "no command given; run wants help");
+    }
+    const found = findCommand(args);
+    if (!found) {
+      throw new CliError("unknown_command", `unknown command: ${args.join(" ")}`);
+    }
+    const { spec, rest } = found;
+    if (spec.name === "--version") {
+      emit({ ok: true, data: { version: VERSION, schema_version: CURRENT_SCHEMA_VERSION } });
+      return 0;
+    }
+    // Usage parsing before any store/fs work for delete-all confirmation too.
+    const { flags, positionals } = parseFlags(spec, rest);
+    const maxPos = spec.positionals.length + (spec.optionalPositionals || 0);
+    if (positionals.length < spec.positionals.length) {
+      throw new CliError("invalid_input", `${spec.name} requires <${spec.positionals[positionals.length]}>`);
+    }
+    if (positionals.length > maxPos) {
+      throw new CliError("invalid_input", `${spec.name} takes ${maxPos} argument(s)`);
+    }
+    for (const rf of spec.requiredFlags || []) {
+      if (flags[rf] === undefined) throw new CliError("invalid_input", `${spec.name} requires --${rf}`);
+    }
+    if (spec.name === "delete-all") {
+      if (!flags["confirm-delete-all"]) {
+        throw new CliError("confirmation_required", "delete-all requires --confirm-delete-all");
+      }
+      const result = await deleteAll({ flag: dbFlag, env, confirm: true });
+      emit({ ok: true, data: result });
+      return 0;
+    }
+    // Store commands: sqlite probe/re-exec, then lease, then open.
+    const ensure = await ensureSqliteOrReexec(argv, { env });
+    if (ensure.reexec) {
+      if (ensure.error) {
+        emit({ ok: false, error: ensure.error });
+        return 1;
+      }
+      return ensure.exitCode;
+    }
+    const now = makeNow(env);
+    const idgen = createIdGenerator({
+      now: () => Date.parse(now()),
+      seed: env.OPENCLAW_SHOPPING_ID_SEED || undefined,
+    });
+    const resolved = resolveDbPath({ flag: dbFlag, env });
+    const canonical = canonicalizeDbPath(resolved, { createParent: true });
+    const lease = await acquireLifecycleLease(canonical, { mode: "shared", timeoutMs: 2000 });
+    let store = null;
+    try {
+      store = await openStore(canonical, { now, idgen, lifecycleLease: lease });
+      const ctx = { db: store.db, dbPath: canonical, now, idgen };
+      const handler = HANDLERS[spec.name];
+      if (!handler) throw new CliError("unknown_command", `unknown command: ${spec.name}`);
+      const result = handler(ctx, { positionals, flags });
+      emit(success(result));
+      return 0;
+    } finally {
+      if (store) store.close();
+      lease.release();
+    }
+  } catch (err) {
+    const { status, obj } = errorObj(err);
+    try { emit(obj); } catch { /* stdout closed */ }
+    return status;
+  }
+}
+
+export { EXIT_CODES };

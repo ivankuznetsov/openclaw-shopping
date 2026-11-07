@@ -1,0 +1,14 @@
+{
+  "name": "openclaw-shopping",
+  "version": "0.1.0",
+  "type": "module",
+  "bin": {
+    "wants": "bin/wants.mjs"
+  },
+  "engines": {
+    "node": ">=22.5"
+  },
+  "scripts": {
+    "test": "node --test"
+  }
+}

@@ -1,4 +1,55 @@
 # Architecture
 
-Initial placeholder. Replace with the project's current structure, key flows,
-and module responsibilities.
+Single-skill Node repository. An OpenClaw agent reads `SKILL.md`
+(workflow/rules) and `references/` (CLI reference, runnable examples,
+manual smoke), and drives the deterministic JSON-only `wants` CLI,
+which is the only writer of a local versioned SQLite store.
+
+Data flow: user -> OpenClaw agent -> `wants` (`bin/wants.mjs` ->
+`src/cli.mjs` dispatch) -> per-store lifecycle lease
+(`src/lifecycle-lock.mjs`) -> `src/store.mjs`/`src/schema.mjs` (open,
+migrate, backup) -> `src/commands.mjs` / `src/transfer.mjs` -> SQLite
+file at the canonical path. One JSON object on stdout per invocation.
+
+Key modules:
+
+- `src/sqlite.mjs` — sole dynamic loader of the built-in SQLite
+  module: warning filter, capability probe, one-shot flagged re-exec
+  for Node 22.5–22.12.
+- `src/paths.mjs` — DB path resolution (`--db` > `OPENCLAW_SHOPPING_DB`
+  > XDG > `~/.local/share`) and canonical symlink-resolved store
+  identity used by open/backup/sidecars/lock/delete.
+- `src/lifecycle-lock.mjs` — fs-only shared/exclusive per-store lease
+  (atomic `gate/` mkdir mutex, pid-liveness crash reaping). Every
+  store command holds a shared lease before open through after
+  close; confirmed delete-all holds the exclusive lease. Independent
+  of SQLite, so it also guards corrupt/newer-schema stores.
+- `src/store.mjs` — open sequence: acceptance gate (version +
+  quick_check, read-only) before any WAL application; `VACUUM INTO`
+  backup before migration; `BEGIN IMMEDIATE` with version re-decided
+  in-lock; default list ensured in the same transaction; WAL applied
+  only after acceptance/commit.
+- `src/schema.mjs` — ordered migrations; v1 DDL for lists, items,
+  item_requirements, plus reserved tables (candidate_offers,
+  decisions, watches, order_references, todero_mappings) with no CLI.
+- `src/resolve.mjs` — item reference resolution: ULID, exact title,
+  one combined substring tier; `ambiguous` changes nothing.
+- `src/validate.mjs` — single validation point (enums, money as
+  2dp decimal text + currency, dates, quantity), shared by
+  add/edit/purchase/import.
+- `src/commands.mjs` — list/item commands; writes run under
+  `BEGIN IMMEDIATE`, and partial edits that preserve unspecified
+  fields (budget, purchase) re-read and merge the current row inside
+  that transaction so concurrent commits are not overwritten.
+- `src/transfer.mjs` — export as one read-snapshot transaction;
+  import into an empty store with emptiness decided under
+  `BEGIN IMMEDIATE` and row shapes validated before any id is
+  dereferenced; delete-all that never opens the DB.
+- `src/ids.mjs` — ULIDs with injectable clock/random for tests.
+
+Tests (`node --test`, stdlib only) spawn the real CLI. Test-side
+SQLite access goes only through the spawned
+`test/support/sqlite-child.mjs` (probe-selected flag), never the test
+runner process. `test/examples.test.mjs` executes every documented
+`wants` invocation verbatim; `test/offline.test.mjs` forbids network
+and third-party imports.
