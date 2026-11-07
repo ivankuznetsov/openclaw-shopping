@@ -257,6 +257,49 @@ test("orphaned gate: dead pid is reaped, live pid yields bounded busy", async ()
   fs.rmSync(gate, { recursive: true, force: true });
 });
 
+test("two reapers racing an orphaned gate never hold exclusive leases at once", async () => {
+  const dir = makeTempDir();
+  const db = dbIn(dir);
+  runCli(["info"], { db });
+  const lockDir = `${db}.lifecycle`;
+  const gate = path.join(lockDir, "gate");
+  const deadPid = await new Promise((resolve) => {
+    const c = spawn(process.execPath, ["-e", ""]);
+    c.on("close", () => resolve(c.pid));
+  });
+  fs.mkdirSync(gate, { recursive: true });
+  fs.writeFileSync(path.join(gate, "owner"), JSON.stringify({ pid: deadPid }));
+  const lockModule = path.join(path.dirname(BIN), "..", "src", "lifecycle-lock.mjs");
+  const childCode = `
+    import fs from "node:fs";
+    import { acquireLifecycleLease } from ${JSON.stringify(`file://${lockModule}`)};
+    const lease = await acquireLifecycleLease(process.env.REAPER_DB, { mode: "exclusive", timeoutMs: 10000 });
+    const start = Date.now();
+    await new Promise((r) => setTimeout(r, 600));
+    const end = Date.now();
+    lease.release();
+    fs.writeFileSync(process.env.REAPER_OUT, JSON.stringify({ start, end }));
+  `;
+  const launch = (out) => new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, ["--input-type=module", "-e", childCode], {
+      env: { ...process.env, REAPER_DB: db, REAPER_OUT: out },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    let stderr = "";
+    child.stderr.on("data", (d) => { stderr += d; });
+    child.on("error", reject);
+    child.on("close", (status) => resolve({ status, stderr }));
+  });
+  const outA = path.join(dir, "reaper-a.json");
+  const outB = path.join(dir, "reaper-b.json");
+  const [ra, rb] = await Promise.all([launch(outA), launch(outB)]);
+  assert.equal(ra.status, 0, ra.stderr);
+  assert.equal(rb.status, 0, rb.stderr);
+  const a = JSON.parse(fs.readFileSync(outA, "utf8"));
+  const b = JSON.parse(fs.readFileSync(outB, "utf8"));
+  assert.ok(a.end <= b.start || b.end <= a.start, `exclusive intervals overlapped: ${JSON.stringify({ a, b })}`);
+});
+
 test("reserved tables exist and are empty; help names no reserved command", () => {
   const dir = makeTempDir();
   const db = dbIn(dir);
