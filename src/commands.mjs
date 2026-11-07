@@ -47,6 +47,7 @@ export function buildItemView(db, row) {
     notes: row.notes ?? null,
     priority: row.priority,
     shortlisted: Boolean(row.shortlisted),
+    chosen_candidate_id: row.chosen_candidate_id ?? null,
     budget,
     requirements: requirementsFor(db, row.id),
     purchase: finalPurchase,
@@ -774,8 +775,8 @@ export function candidateEdit(ctx, { positionals, flags }) {
     else if (userUnknowns !== undefined) baseUnknowns = userUnknowns;
     else baseUnknowns = pointsFor(ctx.db, current.id).unknowns;
     setPoints(ctx, current.id, "unknown", applyAutoUnknowns(baseUnknowns, merged));
+    if (modelOrVariantChanged) recomputeChosenCandidate(ctx.db, current.item_id);
   });
-  if (modelOrVariantChanged) recomputeChosenCandidate(ctx.db, existing.item_id);
   const row = ctx.db.prepare("SELECT * FROM candidate_offers WHERE id=?").get(existing.id);
   return { data: { candidate: buildCandidateView(ctx.db, row) } };
 }
@@ -804,8 +805,141 @@ export function candidateUnarchive(ctx, { positionals }) {
   return { data: { candidate: buildCandidateView(ctx.db, fresh), changed } };
 }
 
-// Placeholder until U3: no decision can set a chosen candidate yet.
-export function recomputeChosenCandidate(db, itemId) {
-  void db;
-  void itemId;
+// --- Decisions ---
+
+export function decisionScopeKey(row) {
+  if (row.scope === "product") {
+    return `product:${String(row.model ?? "").trim().toLowerCase()}|${String(row.variant ?? "").trim().toLowerCase()}`;
+  }
+  return `offer:${row.candidate_id}`;
 }
+
+export function allDecisionsFor(db, itemId) {
+  return db.prepare("SELECT *, rowid AS _rowid FROM decisions WHERE item_id = ? ORDER BY created_at ASC, rowid ASC").all(itemId);
+}
+
+export function currentDecisionsFor(db, itemId) {
+  const current = new Map();
+  for (const row of allDecisionsFor(db, itemId)) current.set(decisionScopeKey(row), row);
+  return current;
+}
+
+export function productDecisionMatches(decision, candidate) {
+  if (candidate.model === null || candidate.model === undefined) return false;
+  if (String(candidate.model).trim().toLowerCase() !== String(decision.model ?? "").trim().toLowerCase()) return false;
+  if (decision.variant !== null && decision.variant !== undefined && String(decision.variant).trim() !== "") {
+    if (candidate.variant === null || candidate.variant === undefined) return false;
+    if (String(candidate.variant).trim().toLowerCase() !== String(decision.variant).trim().toLowerCase()) return false;
+  }
+  return true;
+}
+
+export function matchingProductRejections(candidate, current) {
+  const out = [];
+  for (const row of current.values()) {
+    if (row.scope === "product" && row.decision === "rejected" && productDecisionMatches(row, candidate)) out.push(row);
+  }
+  return out;
+}
+
+export function effectiveRejection(candidate, current) {
+  const offer = current.get(`offer:${candidate.id}`);
+  const offerDecision = offer && offer.decision === "rejected" ? offer : null;
+  const productDecisions = matchingProductRejections(candidate, current);
+  return { rejected: Boolean(offerDecision) || productDecisions.length > 0, offerDecision, productDecisions };
+}
+
+export function recomputeChosenCandidate(db, itemId) {
+  const current = currentDecisionsFor(db, itemId);
+  const accepted = [...current.values()]
+    .filter((r) => r.scope === "offer" && r.decision === "accepted")
+    .sort((a, b) => (a.created_at === b.created_at ? b._rowid - a._rowid : (a.created_at < b.created_at ? 1 : -1)));
+  let chosen = null;
+  for (const row of accepted) {
+    const candidate = db.prepare("SELECT * FROM candidate_offers WHERE id=?").get(row.candidate_id);
+    if (!candidate) continue;
+    if (effectiveRejection(candidate, current).rejected) continue;
+    chosen = candidate.id;
+    break;
+  }
+  // Deliberately no updated_at bump: decision side effects are not criteria
+  // changes and must never trip needs_rereview on earlier rejections.
+  db.prepare("UPDATE items SET chosen_candidate_id=? WHERE id=?").run(chosen, itemId);
+  return chosen;
+}
+
+export function buildDecisionView(row, current) {
+  const cur = current ? current.get(decisionScopeKey(row)) : null;
+  return {
+    id: row.id,
+    item_id: row.item_id,
+    candidate_id: row.candidate_id ?? null,
+    scope: row.scope,
+    model: row.model ?? null,
+    variant: row.variant ?? null,
+    decision: row.decision,
+    reason: row.reason ?? null,
+    created_at: row.created_at,
+    current: cur ? cur._rowid === row._rowid : false,
+  };
+}
+
+export function decisionAdd(ctx, { positionals, flags }) {
+  const item = resolveItemRef(ctx.db, positionals[0]);
+  const decision = validateEnum(flags.decision, ["accepted", "rejected"], "decision");
+  const scopeFlag = flags.scope !== undefined ? validateEnum(flags.scope, ["offer", "product"], "scope") : undefined;
+  const hasCandidate = flags.candidate !== undefined;
+  if (hasCandidate && scopeFlag === "product") invalid("--candidate cannot be combined with --scope product");
+  if (!hasCandidate && scopeFlag !== "product") invalid("decision add needs --candidate <candidate-ref> or --scope product --model <text>");
+  if (scopeFlag === "product" && (flags.model === undefined || !String(flags.model).trim())) invalid("--scope product requires a non-empty --model");
+  if (scopeFlag !== "product" && (flags.model !== undefined || flags.variant !== undefined)) invalid("--model/--variant require --scope product");
+  const reason = flags.reason !== undefined ? optionalText(flags.reason, "reason") : null;
+  if (decision === "rejected" && (!reason || !String(reason).trim())) invalid("a rejected decision requires --reason");
+  const scope = hasCandidate ? "offer" : "product";
+  const id = ctx.idgen();
+  txn(ctx.db, () => {
+    let candidateId = null;
+    let model = null;
+    let variant = null;
+    if (scope === "offer") {
+      const candidate = resolveCandidateRef(ctx.db, flags.candidate);
+      if (candidate.item_id !== item.id) invalid("candidate belongs to a different item");
+      candidateId = candidate.id;
+      model = candidate.model ?? null;
+      variant = candidate.variant ?? null;
+      if (decision === "accepted") {
+        const current = currentDecisionsFor(ctx.db, item.id);
+        const standing = matchingProductRejections(candidate, current);
+        if (standing.length) {
+          invalid(`candidate is under a standing product rejection (${standing[0].reason}); reverse the product decision first`);
+        }
+      }
+    } else {
+      model = String(flags.model).trim();
+      variant = flags.variant !== undefined ? (optionalText(flags.variant, "variant") ?? "").trim() || null : null;
+    }
+    ctx.db.prepare("INSERT INTO decisions(id,item_id,candidate_id,scope,model,variant,decision,reason,created_at) VALUES (?,?,?,?,?,?,?,?,?)")
+      .run(id, item.id, candidateId, scope, model, variant, decision, reason, ctx.now());
+    recomputeChosenCandidate(ctx.db, item.id);
+    if (scope === "offer" && decision === "accepted") {
+      // No updated_at bump (see recomputeChosenCandidate).
+      ctx.db.prepare("UPDATE items SET shortlisted=1 WHERE id=?").run(item.id);
+    }
+  });
+  const rows = allDecisionsFor(ctx.db, item.id);
+  const current = currentDecisionsFor(ctx.db, item.id);
+  const row = rows.find((r) => r.id === id);
+  return { data: { decision: buildDecisionView(row, current) } };
+}
+
+export function decisionList(ctx, { positionals, flags }) {
+  const item = resolveItemRef(ctx.db, positionals[0]);
+  let candidateId = null;
+  if (flags.candidate !== undefined) candidateId = resolveCandidateRef(ctx.db, flags.candidate).id;
+  const current = currentDecisionsFor(ctx.db, item.id);
+  let rows = allDecisionsFor(ctx.db, item.id);
+  if (candidateId) rows = rows.filter((r) => r.scope === "offer" && r.candidate_id === candidateId);
+  rows.sort((a, b) => (a.created_at === b.created_at ? b._rowid - a._rowid : (a.created_at < b.created_at ? 1 : -1)));
+  return { data: { decisions: rows.map((r) => buildDecisionView(r, current)) } };
+}
+
