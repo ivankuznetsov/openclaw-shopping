@@ -5,12 +5,12 @@ import { createIdGenerator, isUlid } from "../src/ids.mjs";
 import { ensureSqliteOrReexec } from "../src/sqlite.mjs";
 import { makeTempDir, runCli, runSqliteChild } from "./helpers.mjs";
 
-test("version returns JSON with schema 1", () => {
+test("version returns JSON with schema 2", () => {
   const r = runCli(["--version"]);
   assert.equal(r.status, 0);
   assert.equal(r.stderr, "");
   assert.equal(r.json.ok, true);
-  assert.equal(r.json.data.schema_version, 1);
+  assert.equal(r.json.data.schema_version, 2);
   assert.ok(r.json.data.version);
 });
 

@@ -3,6 +3,7 @@ import path from "node:path";
 import { itemAdd, itemEdit, itemPurchase } from "../../src/commands.mjs";
 import { createIdGenerator } from "../../src/ids.mjs";
 import { acquireLifecycleLease } from "../../src/lifecycle-lock.mjs";
+import { CURRENT_SCHEMA_VERSION, MIGRATIONS } from "../../src/schema.mjs";
 import { openStore, runMigrationsWithBackup } from "../../src/store.mjs";
 import { deleteAll, exportStore, importStore } from "../../src/transfer.mjs";
 
@@ -64,6 +65,20 @@ try {
     db.exec(`PRAGMA user_version = ${Number(args.version)}`);
     db.close();
     out({ ok: true });
+  } else if (scenario === "make-v1-store") {
+    const db = new mod.DatabaseSync(args.db);
+    db.exec("PRAGMA foreign_keys = OFF");
+    MIGRATIONS.find((m) => m.to === 1).up(db);
+    db.exec("PRAGMA user_version = 1");
+    for (const [table, rows] of Object.entries(args.rows || {})) {
+      for (const row of rows) {
+        const cols = Object.keys(row);
+        db.prepare(`INSERT INTO ${table}(${cols.join(",")}) VALUES (${cols.map(() => "?").join(",")})`)
+          .run(...cols.map((c) => row[c]));
+      }
+    }
+    db.close();
+    out({ ok: true });
   } else if (scenario === "insert-reserved") {
     const db = new mod.DatabaseSync(args.db);
     const cols = Object.keys(args.row);
@@ -109,9 +124,10 @@ try {
     let store = null;
     try {
       store = await openStore(args.db, { now, idgen, lifecycleLease: lease });
+      const target = CURRENT_SCHEMA_VERSION + 1;
       const migrations = [
         {
-          to: 2,
+          to: target,
           up(db) {
             if (args.failing) {
               db.exec("CREATE TABLE throwaway_marker(id TEXT)");
@@ -123,7 +139,7 @@ try {
         },
       ];
       try {
-        const result = runMigrationsWithBackup(store.db, args.db, { migrations, targetVersion: 2, now, idgen });
+        const result = runMigrationsWithBackup(store.db, args.db, { migrations, targetVersion: target, now, idgen });
         out({ ok: true, backupPath: result.backupPath, user_version: store.db.prepare("PRAGMA user_version").get().user_version });
       } catch (e) {
         out({

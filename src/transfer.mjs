@@ -6,6 +6,11 @@ import { isUlid } from "./ids.mjs";
 import { acquireLifecycleLease } from "./lifecycle-lock.mjs";
 import { canonicalizeDbPath, resolveDbPath } from "./paths.mjs";
 import { RESERVED_TABLES } from "./schema.mjs";
+
+// Interim (U1): candidates/decisions travel as raw v2 rows until U5
+// replaces them with storage forms.
+export const FIRST_CLASS_TABLES = ["candidate_offers", "decisions"];
+const RAW_TABLES = [...FIRST_CLASS_TABLES, ...RESERVED_TABLES];
 import { mapSqliteError } from "./store.mjs";
 import {
   invalid, isValidDate, isValidMoney, nameCi, validateCurrency, validateDate, validateEnum, validateMoney, validateName, validateQuantity,
@@ -32,7 +37,7 @@ export function exportStore(ctx, { hooks = {} } = {}) {
     const itemsRaw = db.prepare("SELECT * FROM items").all();
     const items = itemsRaw.map((r) => itemStorageForm(db, r)).sort(sortByCreatedId);
     const data = { lists, items };
-    for (const t of RESERVED_TABLES) {
+    for (const t of RAW_TABLES) {
       const rows = db.prepare(`SELECT * FROM ${t}`).all().map((r) => ({ ...r }));
       rows.sort(sortByCreatedId);
       data[t] = rows;
@@ -72,8 +77,8 @@ function badImport(message, details) {
 }
 
 const RESERVED_COLUMNS = {
-  candidate_offers: ["id", "item_id", "title", "model", "variant", "condition", "seller", "link", "price_amount", "price_currency", "delivery_amount", "source", "checked_at", "notes", "created_at", "updated_at"],
-  decisions: ["id", "item_id", "candidate_id", "decision", "reason", "created_at"],
+  candidate_offers: ["id", "item_id", "title", "model", "variant", "condition", "seller", "link", "price_amount", "price_currency", "delivery_amount", "delivery_currency", "availability", "checked_at", "notes", "archived_at", "created_at", "updated_at"],
+  decisions: ["id", "item_id", "candidate_id", "scope", "model", "variant", "decision", "reason", "created_at"],
   watches: ["id", "item_id", "target_amount", "target_currency", "include_shipping", "acceptable_condition", "sources", "frequency", "expires_at", "notification_destination", "status", "created_at", "updated_at"],
   order_references: ["id", "item_id", "provider", "order_ref", "status", "placed_at", "notes", "created_at", "updated_at"],
   todero_mappings: ["id", "local_entity_type", "local_id", "todero_id", "created_at"],
@@ -106,12 +111,12 @@ function validateDocument(doc) {
     if (doc[vf] === undefined || doc[vf] === null) badImport(`import document is missing ${vf}`, { field: vf });
     if (!Number.isInteger(doc[vf]) || doc[vf] < 1) badImport(`import document ${vf} must be a positive integer`, { field: vf });
   }
-  if (doc.format_version > 1 || doc.schema_version > 1) {
+  if (doc.format_version > 1 || doc.schema_version > 2) {
     throw new CliError("newer_schema", `import document version is newer than supported (format_version ${doc.format_version}, schema_version ${doc.schema_version})`);
   }
   const data = doc.data;
   if (!data || typeof data !== "object") badImport("import document is missing data", { field: "data" });
-  for (const key of ["lists", "items", ...RESERVED_TABLES]) {
+  for (const key of ["lists", "items", ...RAW_TABLES]) {
     if (data[key] !== undefined && !Array.isArray(data[key])) badImport(`import field data.${key} must be an array`, { field: `data.${key}` });
   }
   const lists = data.lists || [];
@@ -198,7 +203,7 @@ function validateDocument(doc) {
     requireRow(r, "candidate_offers");
     candidateIds.add(r.id);
   }
-  for (const t of RESERVED_TABLES) {
+  for (const t of RAW_TABLES) {
     const rows = data[t] || [];
     const seen = new Set();
     for (const r of rows) {
@@ -268,7 +273,7 @@ export function importStore(ctx, rawDoc, { hooks = {} } = {}) {
   // Capture placeholder identity (optimistic; authority is the locked re-read).
   let placeholder = null;
   const preLists = db.prepare("SELECT * FROM lists").all();
-  if (preLists.length === 1 && preLists[0].is_default && countRows(db, "items") === 0 && RESERVED_TABLES.every((t) => countRows(db, t) === 0)) {
+  if (preLists.length === 1 && preLists[0].is_default && countRows(db, "items") === 0 && RAW_TABLES.every((t) => countRows(db, t) === 0)) {
     placeholder = { id: preLists[0].id, updated_at: preLists[0].updated_at };
   }
   if (hooks.beforeImportLock) hooks.beforeImportLock();
@@ -283,8 +288,8 @@ export function importStore(ctx, rawDoc, { hooks = {} } = {}) {
       lists: nowLists.length,
       items: countRows(db, "items"),
     };
-    for (const t of RESERVED_TABLES) counts[t] = countRows(db, t);
-    const reservedEmpty = RESERVED_TABLES.every((t) => counts[t] === 0);
+    for (const t of RAW_TABLES) counts[t] = countRows(db, t);
+    const reservedEmpty = RAW_TABLES.every((t) => counts[t] === 0);
     const shapeEmpty = nowLists.length === 1 && counts.items === 0 && reservedEmpty && Boolean(nowLists[0].is_default);
     const identityOk = placeholder && nowLists.length === 1 && nowLists[0].id === placeholder.id && nowLists[0].updated_at === placeholder.updated_at;
     if (!shapeEmpty || !identityOk) {
@@ -325,7 +330,7 @@ export function importStore(ctx, rawDoc, { hooks = {} } = {}) {
         });
       }
     }
-    for (const t of RESERVED_TABLES) {
+    for (const t of RAW_TABLES) {
       for (const r of data[t] || []) {
         const cols = RESERVED_COLUMNS[t].filter((c) => c in r);
         const sql = `INSERT INTO ${t}(${cols.join(",")}) VALUES (${cols.map(() => "?").join(",")})`;
@@ -338,7 +343,7 @@ export function importStore(ctx, rawDoc, { hooks = {} } = {}) {
     }
     db.exec("COMMIT");
     const out = { counts: { lists: (data.lists || []).length, items: items.length } };
-    for (const t of RESERVED_TABLES) out.counts[t] = (data[t] || []).length;
+    for (const t of RAW_TABLES) out.counts[t] = (data[t] || []).length;
     if (warnings.length) out.warnings = warnings;
     return out;
   } catch (e) {

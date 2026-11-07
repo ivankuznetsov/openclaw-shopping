@@ -1,4 +1,7 @@
-export const CURRENT_SCHEMA_VERSION = 1;
+import { CliError } from "./errors.mjs";
+import { createIdGenerator } from "./ids.mjs";
+
+export const CURRENT_SCHEMA_VERSION = 2;
 
 const V1_DDL = `
 CREATE TABLE lists (
@@ -92,18 +95,173 @@ CREATE TABLE todero_mappings (
 `;
 
 export const RESERVED_TABLES = [
-  "candidate_offers",
-  "decisions",
   "watches",
   "order_references",
   "todero_mappings",
 ];
+
+export const CANDIDATE_CONDITIONS = ["new", "used", "refurbished", "open-box", "unknown"];
+export const CANDIDATE_AVAILABILITIES = ["in_stock", "out_of_stock", "unknown"];
+
+const REPAIR_HINT = "repair the named rows under the v1 binary and its export/import path (fix or remove them in a v1 export, re-import at v1), then open the store with this binary again";
+
+function preflightAbort(table, field, ids) {
+  throw new CliError(
+    "invalid_input",
+    `cannot migrate store to schema 2: ${table}.${field} has no restorable mapping for row(s) ${ids.join(", ")}; ${REPAIR_HINT}`,
+    { details: { table, field, ids } },
+  );
+}
+
+function isMoneyText(value) {
+  return typeof value === "string" && /^\d+(\.\d{1,2})?$/.test(value.trim());
+}
+
+function canonicalMoneyText(value) {
+  const s = String(value).trim();
+  const [intPart, frac = ""] = s.split(".");
+  return `${intPart.replace(/^0+(?=\d)/, "")}.${(frac + "00").slice(0, 2)}`;
+}
+
+function preflightV2(db) {
+  const itemIds = new Set(db.prepare("SELECT id FROM items").all().map((r) => r.id));
+  const candidates = db.prepare("SELECT * FROM candidate_offers").all();
+  const candidateIds = new Set(candidates.map((r) => r.id));
+  const checks = [
+    ["candidate_offers", "item_id", candidates.filter((r) => !r.item_id || !itemIds.has(r.item_id))],
+    ["candidate_offers", "price_amount", candidates.filter((r) => (r.price_amount === null) !== (r.price_currency === null))],
+    ["candidate_offers", "price_amount", candidates.filter((r) => r.price_amount !== null && !isMoneyText(r.price_amount))],
+    ["candidate_offers", "price_currency", candidates.filter((r) => r.price_currency !== null && !/^[A-Za-z]{3}$/.test(String(r.price_currency).trim()))],
+    ["candidate_offers", "delivery_amount", candidates.filter((r) => r.delivery_amount !== null)],
+  ];
+  const decisions = db.prepare("SELECT * FROM decisions").all();
+  checks.push(
+    ["decisions", "item_id", decisions.filter((r) => !r.item_id || !itemIds.has(r.item_id))],
+    ["decisions", "candidate_id", decisions.filter((r) => !r.candidate_id || !candidateIds.has(r.candidate_id))],
+    ["decisions", "decision", decisions.filter((r) => r.decision === null)],
+    ["decisions", "reason", decisions.filter((r) => r.decision === "rejected" && (r.reason === null || String(r.reason).trim() === ""))],
+  );
+  for (const [table, field, rows] of checks) {
+    if (rows.length) preflightAbort(table, field, rows.map((r) => r.id));
+  }
+  return { candidates, decisions };
+}
+
+function upTo2(db) {
+  const { candidates } = preflightV2(db);
+  const idgen = createIdGenerator();
+  // Snapshot decisions first so recreating candidate_offers can never fire
+  // ON DELETE SET NULL on live rows.
+  db.exec(`
+CREATE TABLE _v2_decisions_snapshot (
+  id TEXT, item_id TEXT, candidate_id TEXT, decision TEXT, reason TEXT, created_at TEXT
+);
+`);
+  db.exec("INSERT INTO _v2_decisions_snapshot(id,item_id,candidate_id,decision,reason,created_at) SELECT id,item_id,candidate_id,decision,reason,created_at FROM decisions ORDER BY rowid");
+  db.exec("DROP TABLE decisions");
+  db.exec(`
+CREATE TABLE candidate_offers_v2 (
+  id TEXT PRIMARY KEY,
+  item_id TEXT NOT NULL REFERENCES items(id) ON DELETE CASCADE,
+  title TEXT, model TEXT, variant TEXT,
+  condition TEXT NOT NULL DEFAULT 'unknown' CHECK(condition IN ('new','used','refurbished','open-box','unknown')),
+  seller TEXT, link TEXT,
+  price_amount TEXT, price_currency TEXT,
+  delivery_amount TEXT, delivery_currency TEXT,
+  availability TEXT NOT NULL DEFAULT 'unknown' CHECK(availability IN ('in_stock','out_of_stock','unknown')),
+  checked_at TEXT,
+  notes TEXT,
+  archived_at TEXT,
+  created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+  CHECK((price_amount IS NULL) = (price_currency IS NULL)),
+  CHECK((delivery_amount IS NULL) = (delivery_currency IS NULL))
+);
+`);
+  const insertCandidate = db.prepare(
+    `INSERT INTO candidate_offers_v2(id,item_id,title,model,variant,condition,seller,link,price_amount,price_currency,delivery_amount,delivery_currency,availability,checked_at,notes,archived_at,created_at,updated_at)
+     VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+  );
+  const evidenceRows = [];
+  for (const r of candidates) {
+    const condText = r.condition === null || r.condition === undefined ? "" : String(r.condition).trim().toLowerCase();
+    const condition = CANDIDATE_CONDITIONS.includes(condText) ? condText : "unknown";
+    insertCandidate.run(
+      r.id, r.item_id, r.title ?? null, r.model ?? null, r.variant ?? null, condition,
+      r.seller ?? null, r.link ?? null,
+      r.price_amount !== null ? canonicalMoneyText(r.price_amount) : null,
+      r.price_currency !== null ? String(r.price_currency).trim().toUpperCase() : null,
+      null, null, "unknown", r.checked_at ?? null, r.notes ?? null, null,
+      r.created_at, r.updated_at,
+    );
+    if (r.source !== null && r.source !== undefined && String(r.source) !== "" && r.link !== null && r.link !== undefined && String(r.link) !== "") {
+      evidenceRows.push({ candidate_id: r.id, label: String(r.source), url: String(r.link), created_at: r.created_at });
+    }
+  }
+  db.exec("DROP TABLE candidate_offers");
+  db.exec("ALTER TABLE candidate_offers_v2 RENAME TO candidate_offers");
+  db.exec(`
+CREATE INDEX candidate_offers_item_id ON candidate_offers(item_id);
+CREATE TABLE candidate_points (
+  id TEXT PRIMARY KEY,
+  candidate_id TEXT NOT NULL REFERENCES candidate_offers(id) ON DELETE CASCADE,
+  kind TEXT NOT NULL CHECK(kind IN ('pro','con','unknown')),
+  text TEXT NOT NULL,
+  position INTEGER NOT NULL,
+  created_at TEXT NOT NULL,
+  UNIQUE(candidate_id, kind, position)
+);
+CREATE TABLE candidate_evidence (
+  id TEXT PRIMARY KEY,
+  candidate_id TEXT NOT NULL REFERENCES candidate_offers(id) ON DELETE CASCADE,
+  label TEXT NOT NULL,
+  url TEXT NOT NULL,
+  position INTEGER NOT NULL,
+  created_at TEXT NOT NULL,
+  UNIQUE(candidate_id, position)
+);
+CREATE TABLE candidate_observations (
+  id TEXT PRIMARY KEY,
+  candidate_id TEXT NOT NULL REFERENCES candidate_offers(id) ON DELETE CASCADE,
+  price_amount TEXT, price_currency TEXT,
+  delivery_amount TEXT, delivery_currency TEXT,
+  checked_at TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
+CREATE TABLE decisions (
+  id TEXT PRIMARY KEY,
+  item_id TEXT NOT NULL REFERENCES items(id) ON DELETE CASCADE,
+  candidate_id TEXT REFERENCES candidate_offers(id) ON DELETE SET NULL,
+  scope TEXT NOT NULL DEFAULT 'offer' CHECK(scope IN ('offer','product')),
+  model TEXT,
+  variant TEXT,
+  decision TEXT NOT NULL CHECK(decision IN ('accepted','rejected')),
+  reason TEXT,
+  created_at TEXT NOT NULL,
+  CHECK(scope <> 'offer' OR candidate_id IS NOT NULL),
+  CHECK(scope <> 'product' OR model IS NOT NULL)
+);
+CREATE INDEX decisions_item_id ON decisions(item_id);
+`);
+  db.exec("INSERT INTO decisions(id,item_id,candidate_id,scope,model,variant,decision,reason,created_at) SELECT id,item_id,candidate_id,'offer',NULL,NULL,decision,reason,created_at FROM _v2_decisions_snapshot ORDER BY rowid");
+  db.exec("DROP TABLE _v2_decisions_snapshot");
+  const insertEvidence = db.prepare(
+    "INSERT INTO candidate_evidence(id,candidate_id,label,url,position,created_at) VALUES (?,?,?,?,?,?)",
+  );
+  for (const e of evidenceRows) insertEvidence.run(idgen(), e.candidate_id, e.label, e.url, 0, e.created_at);
+  db.exec("ALTER TABLE items ADD COLUMN chosen_candidate_id TEXT REFERENCES candidate_offers(id) ON DELETE SET NULL");
+}
 
 export const MIGRATIONS = [
   {
     to: 1,
     up(db) {
       db.exec(V1_DDL);
+    },
+  },
+  {
+    to: 2,
+    up(db) {
+      upTo2(db);
     },
   },
 ];
