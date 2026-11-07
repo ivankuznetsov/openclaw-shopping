@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
 import {
-  makeTempDir, runCli, runSqliteChild, spawnSqliteChild, waitForFile,
+  BIN, makeTempDir, runCli, runSqliteChild, spawnSqliteChild, waitForFile,
 } from "./helpers.mjs";
 
 function freshDb() {
@@ -372,15 +373,30 @@ test("delete-all recovery on corrupt and newer-schema stores; lease coordinates 
   assert.equal(runCli(["--db", garbage2, "delete-all", "--confirm-delete-all"]).status, 0);
 });
 
+function runCliAsync(args, { db, seed }) {
+  return new Promise((resolve, reject) => {
+    const env = { ...process.env, OPENCLAW_SHOPPING_DB: db, OPENCLAW_SHOPPING_ID_SEED: seed };
+    delete env.OPENCLAW_SHOPPING_FORCE_SQLITE_REEXEC;
+    delete env.OPENCLAW_SHOPPING_SQLITE_REEXEC;
+    const child = spawn(process.execPath, [BIN, ...args], { env, stdio: ["ignore", "pipe", "pipe"] });
+    let stdout = "";
+    child.stdout.on("data", (d) => { stdout += d; });
+    child.on("error", reject);
+    child.on("close", (status) => resolve({ status, stdout }));
+  });
+}
+
 test("concurrent writers loop: all rows present or clean busy, quick_check ok", async () => {
   const dir = makeTempDir();
   const db = path.join(dir, "s.sqlite3");
   runCli(["info"], { db });
-  const results = [];
+  // Spawn all writers before awaiting any, so their lifetimes overlap.
+  const writers = [];
   for (let i = 0; i < 12; i++) {
-    const r = runCli(["item", "add", `writer-${i}`], { db });
-    results.push(r.status);
+    writers.push(runCliAsync(["item", "add", `writer-${i}`], { db, seed: `conc-${i}` }));
   }
+  const settled = await Promise.all(writers);
+  const results = settled.map((r) => r.status);
   assert.ok(results.every((s) => s === 0 || s === 6));
   const items = runCli(["item", "list", "--status", "all"], { db }).json.data.items;
   assert.equal(items.length, results.filter((s) => s === 0).length);
