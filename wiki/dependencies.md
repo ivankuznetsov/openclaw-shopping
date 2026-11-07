@@ -82,3 +82,15 @@ checkout invocation `node bin/wants.mjs ...` in the meantime; neither CLI nor
 stdlib tests require dependency installation. Current commands require no Todero,
 Hive, Shopify Shop or network-service integration. Future product reuse of Shop
 in the README is outside this local foundation.
+
+## Concurrent writer test update
+
+At `c32ec87d0615c473b7cab22a3f1f23ab35148076`, the transfer writer test
+launches 12 CLI child processes before awaiting `Promise.all`, each with a
+distinct deterministic ID seed. This replaces the sequential synchronous loop.
+It asserts every exit is success or busy (0/6), stored item count equals successful
+writers, and `PRAGMA quick_check` returns `ok`. The test permits busy outcomes
+and does not guarantee simultaneous lock contention. This refresh did not run
+it. The commit adds no dedicated regression cases for its new malformed-import
+checks or backup-enumeration error path. Only built-in `node:child_process` is
+added to the test imports; package dependencies are unchanged.

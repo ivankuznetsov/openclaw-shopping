@@ -7,7 +7,10 @@ Evidence: `SKILL.md`, `references/cli.md`, `references/examples.md`, and
 The `openclaw-shopping` skill instructs an agent to use the local `wants` CLI.
 Its OpenClaw metadata requires the `wants` binary and advertises a Node installer
 for package `openclaw-shopping`. It also documents the checkout fallback
-`node <skill-dir>/bin/wants.mjs ...`. This is declarative installation/workflow
+`node <skill-dir>/bin/wants.mjs ...`. Commit
+`7b264667654190d21b6043139ca5125108f43454` explicitly adds Node >=22.5
+to that checkout instruction, matching the package engine floor and CLI reference.
+This is declarative installation/workflow
 metadata, not evidence of package publication or a successful live installation.
 The command reference documents local-disk storage and Linux/macOS support.
 

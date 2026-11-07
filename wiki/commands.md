@@ -70,7 +70,9 @@ without flags preserves an existing purchase date/price/location, though it
 updates the item timestamp. Archive and reopen already in their target status
 leave the record unchanged.
 
-List references use full ULID or trimmed case-insensitive name. Item references
+List-name uniqueness and item reference/search matching use JavaScript
+`toLowerCase()` (Unicode lowercasing), without full case folding or Unicode
+normalization. List references use full ULID or trimmed case-insensitive name. Item references
 use full ULID, then case-insensitive exact title, then substring of title/model/
 variant across all statuses. Multiple matches return `ambiguous`, never a
 silent selection, with at most ten candidates and a truncation indicator.
@@ -115,3 +117,9 @@ capture, a gift with a firm-max budget, requirements for an open-ended need,
 review/shortlist, external purchase, ambiguity followed by exact-title recovery,
 and export/import into a second store selected with a relative `--db` path.
 See [[dependencies]] for the example checks and [[gaps]] for documentation limits.
+
+Documentation correction `7b264667654190d21b6043139ca5125108f43454`
+replaces the reference's ASCII-only matching claim with JavaScript lowercasing
+and documents the existing 500/5000 text limits. These limits use JavaScript
+string length (UTF-16 code units); import optional-text checks differ from CLI
+field validation, as noted in [[gaps]].

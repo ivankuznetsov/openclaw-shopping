@@ -1,7 +1,8 @@
 # Export, import and deletion
 
 Evidence: `src/transfer.mjs` and `src/cli.mjs` at
-`6c0e4b0b521a3308a77f9fb4909352aa82f6b706`.
+`6c0e4b0b521a3308a77f9fb4909352aa82f6b706`, with import validation and
+backup enumeration updated by `c32ec87d0615c473b7cab22a3f1f23ab35148076`.
 
 `wants export` returns a document inside the normal success envelope. The document
 has `format: "openclaw-shopping-export"`, `format_version: 1`, `schema_version`,
@@ -13,15 +14,32 @@ pretty-printed document with exclusive creation (`wx`), refuses overwrite with
 
 `wants import <path>` or `wants import -` accepts either the raw document or the
 CLI success envelope. It validates before and after the export-migration hook
-(currently an empty step list). Format/schema versions greater than 1 are
-rejected. This is not a strict requirement that supplied versions equal 1.
+(currently an empty step list). Both version fields must be present positive
+integers: missing, null, noninteger or nonpositive values are `invalid_input`;
+values greater than 1 are `newer_schema`. Only version 1 is currently accepted.
+
+Validation checks object rows, ULID list/item IDs and item list references,
+duplicate IDs/names, default/shortlist flags (boolean or 0/1), and required
+creation/update timestamps. Timestamp checks use nonempty strings accepted by
+`Date.parse`, not strict ISO syntax. Item optional text must be string or null;
+budget, purchase and requirements must have object shapes. Requirement groups
+must be arrays of strings. Existing enum, quantity, money and date validators
+also apply. A non-null purchase on an active item (including omitted status,
+which defaults to active) is rejected before writes.
+
+Reserved rows reject unknown columns and nonscalar values; insertion selects
+columns from a fixed per-table allowlist. Checks include ULID IDs/item references,
+required timestamps, price/target currencies and parseable optional checked,
+expiry and placement dates, alongside existing reference, enum and amount checks.
+Constraint and missing-column errors during insertion roll back and map to
+`invalid_input`. This is not exhaustive schema validation; see [[gaps]].
 
 Import requires exactly one default placeholder list and no items or reserved
 rows. It captures the placeholder identity, takes `BEGIN IMMEDIATE`, then
 rechecks counts, default flag, ID and `updated_at` to detect concurrent changes.
 It inserts within that transaction, runs `foreign_key_check`, and rolls back on
 failure. Supplied list/item IDs and timestamps are retained; requirement IDs
-are generated anew. Explicitly active imported items discard purchase details.
+are generated anew. Active items cannot import purchase details.
 Reserved rows round-trip through their table columns.
 
 If the document has no lists, import retains the existing default and emits
@@ -37,3 +55,8 @@ starting with `<db-basename>.backup-v`. It tolerates missing files, returns
 `db_path`, `existed`, and `removed`, and reports already removed paths if a later
 unlink fails. External exports are not deleted. It does not require SQLite or
 a valid schema; deletion coordination depends on callers using lifecycle leases.
+
+Backup-directory enumeration occurs before any target unlink. An enumeration
+error other than `ENOENT` returns `io_error` (exit 7) without deleting targets;
+a missing directory is treated as having no backups. The exclusive lease is
+released on either success or failure.
