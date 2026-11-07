@@ -79,6 +79,18 @@ try {
     }
     db.close();
     out({ ok: true });
+  } else if (scenario === "read-snapshot") {
+    const one = new mod.DatabaseSync(args.db);
+    one.exec("BEGIN");
+    const first = one.prepare("SELECT budget_amount FROM items WHERE id = ?").get(args.itemId).budget_amount;
+    const two = new mod.DatabaseSync(args.db);
+    two.prepare("UPDATE items SET budget_amount = ? WHERE id = ?").run(args.newAmount, args.itemId);
+    two.close();
+    const second = one.prepare("SELECT budget_amount FROM items WHERE id = ?").get(args.itemId).budget_amount;
+    one.exec("COMMIT");
+    const third = one.prepare("SELECT budget_amount FROM items WHERE id = ?").get(args.itemId).budget_amount;
+    one.close();
+    out({ ok: true, first, second, third });
   } else if (scenario === "insert-reserved") {
     const db = new mod.DatabaseSync(args.db);
     const cols = Object.keys(args.row);

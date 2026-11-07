@@ -1,6 +1,6 @@
 import { CliError } from "./errors.mjs";
 import { compareItems, findItems, getDefaultList, resolveCandidateRef, resolveItemRef, resolveListRef } from "./resolve.mjs";
-import { deliveredTotal, moneyPair } from "./money.mjs";
+import { compareMoney, deliveredTotal, moneyPair } from "./money.mjs";
 import { CANDIDATE_AVAILABILITIES, CANDIDATE_CONDITIONS } from "./schema.mjs";
 import { mapSqliteError } from "./store.mjs";
 import {
@@ -943,3 +943,223 @@ export function decisionList(ctx, { positionals, flags }) {
   return { data: { decisions: rows.map((r) => buildDecisionView(r, current)) } };
 }
 
+
+// --- Comparison and resume ---
+
+function readSnapshot(db, fn) {
+  try {
+    db.exec("BEGIN");
+  } catch (e) {
+    throw mapSqliteError(e, "store") || e;
+  }
+  try {
+    const r = fn();
+    db.exec("COMMIT");
+    return r;
+  } catch (e) {
+    try { db.exec("ROLLBACK"); } catch { /* ignore */ }
+    throw e;
+  }
+}
+
+const SEVEN_DAYS_MS = 7 * 24 * 60 * 60 * 1000;
+
+function evaluateCandidates(db, itemRow, nowIso) {
+  const itemView = buildItemView(db, itemRow);
+  const current = currentDecisionsFor(db, itemRow.id);
+  const rows = db.prepare("SELECT * FROM candidate_offers WHERE item_id = ?").all(itemRow.id)
+    .filter((r) => r.archived_at === null || r.archived_at === undefined);
+  const budget = itemView.budget;
+  const evaluated = rows.map((row) => {
+    const view = buildCandidateView(db, row);
+    const violations = [];
+    const warnings = [];
+    const exclusionReasons = [];
+    const rejection = effectiveRejection(row, current);
+    if (rejection.offerDecision) {
+      exclusionReasons.push({ code: "rejected", message: `rejected: ${rejection.offerDecision.reason}` });
+    }
+    for (const d of rejection.productDecisions) {
+      exclusionReasons.push({ code: "product_rejected", message: `product rejected: ${d.reason}` });
+    }
+    const canonicalChecked = canonicalTimestamp(row.checked_at);
+    let stale;
+    if (canonicalChecked === null) {
+      stale = true;
+      warnings.push({ code: "checked_at_unknown", message: "checked_at is missing or not a valid timestamp" });
+    } else {
+      stale = Date.parse(canonicalChecked) < Date.parse(nowIso) - SEVEN_DAYS_MS;
+    }
+    if (view.price === null) warnings.push({ code: "price_unknown", message: "price is not confirmed" });
+    const deliveryMismatch = view.delivery !== null && (view.price === null || view.delivery.currency !== view.price.currency);
+    if (deliveryMismatch) {
+      warnings.push({ code: "delivery_currency_differs", message: "delivery currency differs from the price currency; no delivered total can be computed" });
+    } else if (view.price !== null && view.delivery === null) {
+      warnings.push({ code: "delivery_unknown", message: "delivery cost is not confirmed; ranked on price only" });
+    }
+    if (budget) {
+      const evaluable = view.delivered_total ?? view.price;
+      if (view.price !== null && view.price.currency !== budget.currency) {
+        warnings.push({ code: "budget_currency_differs", message: `price currency ${view.price.currency} differs from budget currency ${budget.currency}` });
+      } else if (evaluable && evaluable.currency === budget.currency && compareMoney(evaluable.amount, budget.amount) > 0) {
+        if (budget.kind === "firm_max") {
+          exclusionReasons.push({ code: "over_firm_budget", message: `${evaluable.amount} ${evaluable.currency} is over the firm maximum budget of ${budget.amount} ${budget.currency}` });
+        } else {
+          warnings.push({ code: "over_target_budget", message: `${evaluable.amount} ${evaluable.currency} is over the target budget of ${budget.amount} ${budget.currency}` });
+        }
+      }
+    }
+    if (itemView.variant) {
+      if (view.variant === null) {
+        violations.push({ code: "variant_unconfirmed", message: `item needs variant "${itemView.variant}" but the candidate variant is not confirmed` });
+      } else if (String(view.variant).trim().toLowerCase() !== String(itemView.variant).trim().toLowerCase()) {
+        violations.push({ code: "variant_mismatch", message: `candidate variant "${view.variant}" does not match item variant "${itemView.variant}"` });
+      }
+    }
+    if (itemView.condition) {
+      const wanted = String(itemView.condition).trim().toLowerCase();
+      if (wanted !== view.condition) {
+        if (view.condition === "unknown") {
+          violations.push({ code: "condition_unconfirmed", message: `item needs condition "${itemView.condition}" but the candidate condition is not confirmed` });
+        } else {
+          violations.push({ code: "condition_mismatch", message: `candidate condition "${view.condition}" does not match item condition "${itemView.condition}"` });
+        }
+      }
+    }
+    const searchable = [view.title, view.model, view.variant, view.seller, view.notes, ...view.pros, ...view.cons, ...view.unknowns]
+      .filter((v) => v !== null && v !== undefined).join("\n").toLowerCase();
+    for (const entry of itemView.requirements.avoid) {
+      if (searchable.includes(String(entry).toLowerCase())) {
+        violations.push({ code: "avoid_match", message: `candidate text matches avoid requirement "${entry}"` });
+      }
+    }
+    for (const entry of itemView.requirements.must) {
+      if (!searchable.includes(String(entry).toLowerCase())) {
+        warnings.push({ code: "must_unconfirmed", message: `must-have "${entry}" is not confirmed by candidate text` });
+      }
+    }
+    return { row, view, violations, warnings, stale, exclusionReasons, rejection };
+  });
+  const seen = new Map();
+  for (const e of evaluated) {
+    for (const ev of e.view.evidence) seen.set(JSON.stringify([ev.label, ev.url]), { label: ev.label, url: ev.url });
+  }
+  const sourcesChecked = [...seen.values()].sort((a, b) =>
+    a.label === b.label ? (a.url < b.url ? -1 : a.url > b.url ? 1 : 0) : (a.label < b.label ? -1 : 1));
+  const parseable = evaluated.map((e) => canonicalTimestamp(e.row.checked_at)).filter((v) => v !== null).sort();
+  return {
+    itemView,
+    current,
+    evaluated,
+    sources_checked: sourcesChecked,
+    checked_at_oldest: parseable.length ? parseable[0] : null,
+    checked_at_newest: parseable.length ? parseable[parseable.length - 1] : null,
+  };
+}
+
+function rankComparator(a, b) {
+  const va = a.violations.length ? 1 : 0;
+  const vb = b.violations.length ? 1 : 0;
+  if (va !== vb) return va - vb;
+  const tier = (e) => (e.view.delivered_total ? 0 : e.view.price ? 1 : 2);
+  const ta = tier(a);
+  const tb = tier(b);
+  if (ta !== tb) return ta - tb;
+  const amount = (e) => (e.view.delivered_total ? e.view.delivered_total.amount : e.view.price ? e.view.price.amount : null);
+  const aa = amount(a);
+  const ab = amount(b);
+  if (aa !== null && ab !== null) {
+    const c = compareMoney(aa, ab);
+    if (c !== 0) return c;
+  }
+  const cc = compareCheckedDesc(a.row, b.row);
+  if (cc !== 0) return cc;
+  if (a.row.created_at !== b.row.created_at) return a.row.created_at < b.row.created_at ? -1 : 1;
+  return a.row.id < b.row.id ? -1 : a.row.id > b.row.id ? 1 : 0;
+}
+
+export function candidateCompare(ctx, { positionals }) {
+  const nowIso = ctx.now();
+  return readSnapshot(ctx.db, () => {
+    const itemRow = resolveItemRef(ctx.db, positionals[0]);
+    const { itemView, evaluated, sources_checked, checked_at_oldest, checked_at_newest } =
+      evaluateCandidates(ctx.db, itemRow, nowIso);
+    const live = evaluated.filter((e) => e.exclusionReasons.length === 0);
+    const excluded = evaluated.filter((e) => e.exclusionReasons.length > 0)
+      .sort((a, b) => {
+        const c = compareCheckedDesc(a.row, b.row);
+        if (c !== 0) return c;
+        return a.row.id < b.row.id ? -1 : a.row.id > b.row.id ? 1 : 0;
+      })
+      .map((e) => ({ candidate: e.view, reasons: e.exclusionReasons }));
+    const byCurrency = new Map();
+    for (const e of live) {
+      const key = e.view.price ? e.view.price.currency : null;
+      if (!byCurrency.has(key)) byCurrency.set(key, []);
+      byCurrency.get(key).push(e);
+    }
+    const keys = [...byCurrency.keys()];
+    const budgetCurrency = itemView.budget ? itemView.budget.currency : null;
+    keys.sort((a, b) => {
+      if (a === null) return 1;
+      if (b === null) return -1;
+      if (a === budgetCurrency) return -1;
+      if (b === budgetCurrency) return 1;
+      return a < b ? -1 : a > b ? 1 : 0;
+    });
+    const groups = keys.map((currency) => ({
+      currency,
+      candidates: byCurrency.get(currency).sort(rankComparator)
+        .map((e) => ({ ...e.view, violations: e.violations, warnings: e.warnings, stale: e.stale })),
+    }));
+    return { data: { item: itemView, sources_checked, checked_at_oldest, checked_at_newest, groups, excluded } };
+  });
+}
+
+export function itemResume(ctx, { positionals }) {
+  const nowIso = ctx.now();
+  return readSnapshot(ctx.db, () => {
+    const itemRow = resolveItemRef(ctx.db, positionals[0]);
+    const { itemView, current, evaluated, sources_checked, checked_at_oldest, checked_at_newest } =
+      evaluateCandidates(ctx.db, itemRow, nowIso);
+    let chosenCandidate = null;
+    if (itemRow.chosen_candidate_id) {
+      const row = ctx.db.prepare("SELECT * FROM candidate_offers WHERE id=?").get(itemRow.chosen_candidate_id);
+      if (row && !effectiveRejection(row, current).rejected) chosenCandidate = buildCandidateView(ctx.db, row);
+    }
+    const liveCandidates = evaluated
+      .filter((e) => !e.rejection.rejected)
+      .sort((a, b) => {
+        const c = compareCheckedDesc(a.row, b.row);
+        if (c !== 0) return c;
+        if (a.row.created_at !== b.row.created_at) return a.row.created_at < b.row.created_at ? -1 : 1;
+        return a.row.id < b.row.id ? -1 : a.row.id > b.row.id ? 1 : 0;
+      })
+      .map((e) => ({ ...e.view, stale: e.stale }));
+    const rejected = [];
+    for (const d of current.values()) {
+      if (d.decision !== "rejected") continue;
+      const needs_rereview = itemRow.updated_at > d.created_at;
+      if (d.scope === "offer") {
+        const row = ctx.db.prepare("SELECT * FROM candidate_offers WHERE id=?").get(d.candidate_id);
+        if (!row) continue;
+        rejected.push({ scope: "offer", candidate: buildCandidateView(ctx.db, row), reason: d.reason, decided_at: d.created_at, needs_rereview, _rowid: d._rowid });
+      } else {
+        rejected.push({ scope: "product", candidate: null, model: d.model ?? null, variant: d.variant ?? null, reason: d.reason, decided_at: d.created_at, needs_rereview, _rowid: d._rowid });
+      }
+    }
+    rejected.sort((a, b) => (a.decided_at === b.decided_at ? b._rowid - a._rowid : (a.decided_at < b.decided_at ? 1 : -1)));
+    for (const r of rejected) delete r._rowid;
+    return {
+      data: {
+        item: itemView,
+        chosen_candidate: chosenCandidate,
+        live_candidates: liveCandidates,
+        rejected,
+        sources_checked,
+        checked_at_oldest,
+        checked_at_newest,
+      },
+    };
+  });
+}

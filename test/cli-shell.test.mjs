@@ -26,7 +26,7 @@ test("help lists every command once and topics work", () => {
   for (const n of names) {
     assert.ok(!/watch|todero|order/.test(n), `help must not expose reserved command ${n}`);
   }
-  for (const expected of ["candidate add", "candidate list", "candidate show", "candidate edit", "candidate archive", "candidate unarchive", "decision add", "decision list"]) {
+  for (const expected of ["candidate add", "candidate list", "candidate show", "candidate edit", "candidate archive", "candidate unarchive", "decision add", "decision list", "candidate compare", "item resume"]) {
     assert.ok(names.includes(expected), `help missing ${expected}`);
   }
   const topic = runCli(["help", "item-add"]);
