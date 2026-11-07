@@ -111,3 +111,14 @@ retain injected `20.00 EUR` with the new location `shop-b`. The new test
 does not assert purchase date behavior or deletion between reads. No package,
 runtime dependency or schema change accompanies this commit. The regression
 was inspected, not executed by this refresh.
+
+## Candidate-row import regression
+
+Commit `dcbc8648c1b63140fdb47263c72a2fc7931bb51e` extends the existing transfer
+validation test with `candidate_offers: [null]` and
+`candidate_offers: ["not-an-object"]`. Each case imports into a separately
+initialized empty store and asserts exit 2, `invalid_input`, and unchanged
+reported counts of one list, zero items and zero active items. These count
+assertions do not check every reserved table or byte-for-byte database identity.
+The cases were inspected, not executed here. No package or runtime dependency
+changes accompany this fix.

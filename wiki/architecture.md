@@ -91,4 +91,10 @@ raise `not_found` with empty candidates if the item has disappeared.
 The budget re-read applies when setting budget flags, not to `--clear-budget`
 or unrelated edits. This is not a general change to all command read timing.
 
+At `dcbc8648c1b63140fdb47263c72a2fc7931bb51e`, import checks candidate-offer row
+shapes before collecting IDs for decision-reference validation. Null, array or
+primitive rows produce `invalid_input` (exit 2) before import writes; see
+[[transfer]]. The source architecture/log also describe the partial-merge fix
+above, whose implementation was already covered at `1569d429e3c8c35dfa527fff5892c0154449ce8a`.
+
 See [[commands]], [[data-model]], [[transfer]], and [[dependencies]].
