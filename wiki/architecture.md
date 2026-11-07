@@ -7,7 +7,8 @@ with transaction-start handling updated by
 `30357501178bf4575fb854ba71230d43a872c2bc`, both on
 `local-shopping-store-cli-and-261105-856c`, inspected with `git show`.
 The refresh worktree is based on the default branch; this coverage does not
-assert that the source branch has merged.
+assert that the source branch has merged. CLI argument extraction and path
+selection incorporate `e2f9225ab8aeaba1726844a24aeb262f9f861ccc` on the same branch.
 
 The implementation is a local Node.js CLI, `wants`, backed by SQLite. It manages
 lists, item lifecycle, and portable exports. Purchase records describe purchases
@@ -39,8 +40,9 @@ research, price watches, checkout and Todero integration, and documents
 | `src/transfer.mjs` | Snapshot export, empty-store import, confirmed deletion. |
 | `src/ids.mjs`, `src/validate.mjs`, `src/errors.mjs` | ULIDs, validation, error/exit contract. |
 
-The CLI extracts global `--db` and validates command syntax before opening a
-store. `help` and `--version` need neither SQLite nor a database; confirmed
+The CLI extracts global `--db` using command flag arity, preserving tokens used
+as values (see [[commands]]), and validates command syntax before opening a
+store. Empty global overrides and extra `--version` arguments are usage errors. `help` and `--version` need neither SQLite nor a database; confirmed
 `delete-all` uses the filesystem lifecycle lock without opening SQLite.
 Other commands probe SQLite, canonicalize the path, take a shared lease, open
 the store, dispatch, close the database, then release the lease in `finally`.
@@ -48,8 +50,12 @@ Even read commands can initialize a missing store and default list.
 
 ## Paths and concurrency
 
-Database precedence is nonempty `--db`, then `OPENCLAW_SHOPPING_DB`, then
-`${XDG_DATA_HOME:-$HOME/.local/share}/openclaw-shopping/shopping.sqlite3`.
+Database precedence is explicit `--db`, then a defined `OPENCLAW_SHOPPING_DB`,
+then `${XDG_DATA_HOME:-$HOME/.local/share}/openclaw-shopping/shopping.sqlite3`.
+An empty explicit override is `invalid_input`, not permission to fall through
+to a lower-precedence path. The resolver treats a null/undefined flag as absent;
+a valid flag bypasses environment-override validation. Help/version bypass path
+resolution, but still undergo global-flag extraction.
 Relative overrides resolve against the working directory. Canonicalization
 resolves parent and leaf symlinks (including dangling targets), creates needed
 parents for store operations, and rejects loops and non-regular existing files.

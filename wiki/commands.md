@@ -2,13 +2,33 @@
 
 Evidence: `src/cli.mjs`, `src/commands.mjs`, `src/resolve.mjs`,
 `src/validate.mjs`, and `src/errors.mjs` at commit
-`6c0e4b0b521a3308a77f9fb4909352aa82f6b706`.
+`6c0e4b0b521a3308a77f9fb4909352aa82f6b706`. CLI parsing and database-override
+behavior below incorporate `src/cli.mjs` and `src/paths.mjs` at
+`e2f9225ab8aeaba1726844a24aeb262f9f861ccc`.
 
 Commands emit one JSON line to stdout: `{ok:true,data:...}` with optional
 root `warnings`, or `{ok:false,error:{code,message,details?}}`.
 Use `wants help` for the machine-readable catalogue or `wants help item add`
 for a command. `wants --version` reports CLI and schema versions. Global `--db`
-accepts a separate value or `--db=value`, anywhere in arguments, once only.
+accepts a separate value or `--db=value`, once only, before or after the command.
+Extraction respects command flag arity: a token consumed by a value-taking or
+repeatable flag is literal data, even if it is `--db` or `--db=other.sqlite3`.
+For example, `wants item add Chair --notes --db` sets notes to `--db` and does
+not select a database. The extractor uses the recognized command's flag types,
+or the union of command flags when no command is recognized.
+
+An actual `--db ""` or `--db=` returns `invalid_input` (exit 2), including for
+help/version, because extraction runs first. Missing or duplicate global values
+are also rejected. At path resolution, an explicitly empty
+`OPENCLAW_SHOPPING_DB` returns `invalid_input` instead of falling back to the
+default path; a valid `--db` takes precedence over that environment setting.
+Help/version do not resolve paths, so an empty environment override alone does
+not reject those commands.
+
+After global `--db` extraction, `--version` rejects any remaining arguments with
+`invalid_input` (exit 2, `--version takes no arguments`), before store access.
+A valid global override may still accompany `--version`; it is not used to open
+a database.
 
 | Command | Behavior / flags |
 |---|---|
@@ -33,8 +53,10 @@ Add/edit accept `--list`, `--kind specific|need`, `--link`, `--model`,
 `--variant`, `--condition`, `--category`, `--recipient`, `--quantity`, `--notes`,
 `--priority low|medium|high`, and budget amount/currency/kind flags.
 New budgets require `--budget-amount` plus `--budget-currency`; kind is
-`target` (default) or `firm_max`. `--shortlisted` sets the shortlist flag;
-edit also supports `--shortlist` / `--unshortlist`.
+`target` (default) or `firm_max`. On add, `--shortlisted` sets the shortlist flag;
+on edit, use `--shortlist` / `--unshortlist`. Edit rejects `--shortlisted` as an
+unknown flag (`invalid_input`, exit 2) as of `e2f9225ab8aeaba1726844a24aeb262f9f861ccc`;
+it remains available for add and list.
 
 Repeated `--must`, `--prefer`, and `--avoid` supply ordered requirements. On edit,
 each supplied kind replaces that whole kind. `--clear-requirements` accepts a
