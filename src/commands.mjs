@@ -1,8 +1,10 @@
 import { CliError } from "./errors.mjs";
-import { compareItems, findItems, getDefaultList, resolveItemRef, resolveListRef } from "./resolve.mjs";
+import { compareItems, findItems, getDefaultList, resolveCandidateRef, resolveItemRef, resolveListRef } from "./resolve.mjs";
+import { deliveredTotal, moneyPair } from "./money.mjs";
+import { CANDIDATE_AVAILABILITIES, CANDIDATE_CONDITIONS } from "./schema.mjs";
 import { mapSqliteError } from "./store.mjs";
 import {
-  invalid, nameCi, optionalText, validateCurrency, validateDate, validateEnum, validateMoney, validateName, validateQuantity,
+  canonicalTimestamp, invalid, nameCi, optionalText, validateCurrency, validateDate, validateEnum, validateMoney, validateName, validateQuantity, validateTimestamp,
 } from "./validate.mjs";
 
 export function requirementsFor(db, itemId) {
@@ -414,4 +416,396 @@ export function info(ctx) {
       counts: { lists, items, active_items: active },
     },
   };
+}
+
+// --- Candidates ---
+
+export const CANONICAL_UNKNOWN_TEXTS = [
+  "price not confirmed",
+  "delivery cost not confirmed",
+  "availability not confirmed",
+  "exact model not confirmed",
+  "exact variant not confirmed",
+  "condition not confirmed",
+];
+
+export function autoUnknownsFor(fields) {
+  const out = [];
+  if (!fields.price) out.push("price not confirmed");
+  if (!fields.delivery) out.push("delivery cost not confirmed");
+  if (fields.availability === "unknown") out.push("availability not confirmed");
+  if (fields.model === null || fields.model === undefined) out.push("exact model not confirmed");
+  if (fields.variant === null || fields.variant === undefined) out.push("exact variant not confirmed");
+  if (fields.condition === "unknown") out.push("condition not confirmed");
+  return out;
+}
+
+export function applyAutoUnknowns(userUnknowns, fields) {
+  const kept = (userUnknowns || []).filter((t) => !CANONICAL_UNKNOWN_TEXTS.includes(t));
+  return [...kept, ...autoUnknownsFor(fields)];
+}
+
+export function parseEvidenceEntry(value) {
+  const raw = String(value ?? "");
+  const idx = raw.indexOf("|");
+  let label;
+  let url;
+  if (idx === -1) {
+    url = raw.trim();
+    label = url;
+  } else {
+    label = raw.slice(0, idx).trim();
+    url = raw.slice(idx + 1).trim();
+    if (!label) label = url;
+  }
+  if (!url) invalid("evidence entries must be \"<label>|<url>\" or a bare URL, with a non-empty URL");
+  if (label.length > 5000 || url.length > 5000) invalid("evidence entry is too long");
+  return { label, url };
+}
+
+export function pointsFor(db, candidateId) {
+  const byKind = { pro: [], con: [], unknown: [] };
+  const rows = db.prepare("SELECT kind, text FROM candidate_points WHERE candidate_id = ? ORDER BY position").all(candidateId);
+  for (const r of rows) byKind[r.kind].push(r.text);
+  return { pros: byKind.pro, cons: byKind.con, unknowns: byKind.unknown };
+}
+
+export function evidenceFor(db, candidateId) {
+  return db.prepare("SELECT label, url FROM candidate_evidence WHERE candidate_id = ? ORDER BY position").all(candidateId)
+    .map((r) => ({ label: r.label, url: r.url }));
+}
+
+export function historyFor(db, candidateId) {
+  return db.prepare("SELECT price_amount, price_currency, delivery_amount, delivery_currency, checked_at FROM candidate_observations WHERE candidate_id = ? ORDER BY rowid").all(candidateId)
+    .map((r) => ({
+      price: moneyPair(r.price_amount, r.price_currency),
+      delivery: moneyPair(r.delivery_amount, r.delivery_currency),
+      checked_at: r.checked_at,
+    }));
+}
+
+export function buildCandidateView(db, row) {
+  const price = moneyPair(row.price_amount, row.price_currency);
+  const delivery = moneyPair(row.delivery_amount, row.delivery_currency);
+  const points = pointsFor(db, row.id);
+  return {
+    id: row.id,
+    item_id: row.item_id,
+    title: row.title ?? null,
+    model: row.model ?? null,
+    variant: row.variant ?? null,
+    condition: row.condition,
+    seller: row.seller ?? null,
+    link: row.link ?? null,
+    price,
+    delivery,
+    delivered_total: deliveredTotal(price, delivery),
+    availability: row.availability,
+    pros: points.pros,
+    cons: points.cons,
+    unknowns: points.unknowns,
+    evidence: evidenceFor(db, row.id),
+    notes: row.notes ?? null,
+    checked_at: row.checked_at ?? null,
+    archived: row.archived_at !== null && row.archived_at !== undefined,
+    history: historyFor(db, row.id),
+    created_at: row.created_at,
+    updated_at: row.updated_at,
+  };
+}
+
+export function candidateStorageForm(db, row) {
+  const view = buildCandidateView(db, row);
+  const { delivered_total, ...rest } = view;
+  return rest;
+}
+
+function setPoints(ctx, candidateId, kind, texts) {
+  ctx.db.prepare("DELETE FROM candidate_points WHERE candidate_id = ? AND kind = ?").run(candidateId, kind);
+  texts.forEach((text, i) => {
+    ctx.db.prepare("INSERT INTO candidate_points(id,candidate_id,kind,text,position,created_at) VALUES (?,?,?,?,?,?)")
+      .run(ctx.idgen(), candidateId, kind, text, i, ctx.now());
+  });
+}
+
+function setEvidence(ctx, candidateId, entries) {
+  ctx.db.prepare("DELETE FROM candidate_evidence WHERE candidate_id = ?").run(candidateId);
+  entries.forEach((e, i) => {
+    ctx.db.prepare("INSERT INTO candidate_evidence(id,candidate_id,label,url,position,created_at) VALUES (?,?,?,?,?,?)")
+      .run(ctx.idgen(), candidateId, e.label, e.url, i, ctx.now());
+  });
+}
+
+function requiredTrimmed(value, label) {
+  const s = String(value ?? "").trim();
+  if (!s) invalid(`${label} must not be empty`);
+  if (s.length > 5000) invalid(`${label} is too long`);
+  return s;
+}
+
+function pointTexts(values, label) {
+  return (values || []).map((v) => requiredTrimmed(v, label));
+}
+
+function parseMoneyPairFlags(flags, amountFlag, currencyFlag, label) {
+  const hasAmount = flags[amountFlag] !== undefined;
+  const hasCurrency = flags[currencyFlag] !== undefined;
+  if (!hasAmount && !hasCurrency) return undefined;
+  if (hasAmount !== hasCurrency) invalid(`${label} amount and currency must be given together (--${amountFlag} with --${currencyFlag})`);
+  return { amount: validateMoney(flags[amountFlag], `${label} amount`), currency: validateCurrency(flags[currencyFlag], `${label} currency`) };
+}
+
+function variantKey(value) {
+  if (value === null || value === undefined) return null;
+  const s = String(value).trim();
+  return s === "" ? null : s.toLowerCase();
+}
+
+export function identityMatches(db, itemId, identity) {
+  const rows = db.prepare("SELECT * FROM candidate_offers WHERE item_id = ? ORDER BY created_at ASC, id ASC").all(itemId);
+  return rows.filter((r) =>
+    String(r.seller ?? "").trim().toLowerCase() === identity.seller.trim().toLowerCase() &&
+    String(r.link ?? "").trim() === identity.link.trim() &&
+    variantKey(r.variant) === variantKey(identity.variant) &&
+    r.condition === identity.condition);
+}
+
+export function compareCheckedDesc(a, b) {
+  const ka = canonicalTimestamp(a.checked_at);
+  const kb = canonicalTimestamp(b.checked_at);
+  if (ka === null && kb === null) return 0;
+  if (ka === null) return 1;
+  if (kb === null) return -1;
+  return ka < kb ? 1 : ka > kb ? -1 : 0;
+}
+
+function sortByCheckedDesc(rows) {
+  return [...rows].sort((a, b) => {
+    const c = compareCheckedDesc(a, b);
+    if (c !== 0) return c;
+    if (a.created_at !== b.created_at) return a.created_at < b.created_at ? -1 : 1;
+    return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+  });
+}
+
+export function candidateAdd(ctx, { positionals, flags }) {
+  const item = resolveItemRef(ctx.db, positionals[0]);
+  const seller = requiredTrimmed(flags.seller, "seller");
+  const link = requiredTrimmed(flags.link, "link");
+  const checkedAt = validateTimestamp(flags["checked-at"], "checked_at");
+  const evidenceFlags = flags.evidence || [];
+  if (evidenceFlags.length < 1) invalid("candidate add requires at least one --evidence entry");
+  const evidence = evidenceFlags.map(parseEvidenceEntry);
+  const condition = flags.condition !== undefined ? validateEnum(flags.condition, CANDIDATE_CONDITIONS, "condition") : "unknown";
+  const availabilitySupplied = flags.availability !== undefined ? validateEnum(flags.availability, CANDIDATE_AVAILABILITIES, "availability") : undefined;
+  const priceSupplied = parseMoneyPairFlags(flags, "price-amount", "price-currency", "price");
+  const deliverySupplied = parseMoneyPairFlags(flags, "delivery-amount", "delivery-currency", "delivery");
+  const supplied = {
+    title: flags.title !== undefined ? optionalText(flags.title, "title") : undefined,
+    model: flags.model !== undefined ? optionalText(flags.model, "model") : undefined,
+    variant: flags.variant !== undefined ? optionalText(flags.variant, "variant") : undefined,
+    notes: flags.notes !== undefined ? optionalText(flags.notes, "notes") : undefined,
+  };
+  const pros = flags.pro ? pointTexts(flags.pro, "pro") : undefined;
+  const cons = flags.con ? pointTexts(flags.con, "con") : undefined;
+  const userUnknowns = flags.unknown ? pointTexts(flags.unknown, "unknown") : undefined;
+  const warnings = [];
+  const result = txn(ctx.db, () => {
+    const identity = { seller, link, variant: supplied.variant === undefined ? null : supplied.variant, condition };
+    const matches = identityMatches(ctx.db, item.id, identity);
+    const ts = ctx.now();
+    if (matches.length === 0) {
+      const fields = {
+        title: supplied.title ?? null, model: supplied.model ?? null, variant: supplied.variant ?? null,
+        condition, price: priceSupplied ?? null, delivery: deliverySupplied ?? null,
+        availability: availabilitySupplied ?? "unknown",
+      };
+      const id = ctx.idgen();
+      ctx.db.prepare(`INSERT INTO candidate_offers(id,item_id,title,model,variant,condition,seller,link,price_amount,price_currency,delivery_amount,delivery_currency,availability,checked_at,notes,archived_at,created_at,updated_at)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
+        .run(id, item.id, fields.title, fields.model, fields.variant, condition, seller, link,
+          fields.price ? fields.price.amount : null, fields.price ? fields.price.currency : null,
+          fields.delivery ? fields.delivery.amount : null, fields.delivery ? fields.delivery.currency : null,
+          fields.availability, checkedAt, supplied.notes ?? null, null, ts, ts);
+      setPoints(ctx, id, "pro", pros ?? []);
+      setPoints(ctx, id, "con", cons ?? []);
+      setPoints(ctx, id, "unknown", applyAutoUnknowns(userUnknowns ?? [], fields));
+      setEvidence(ctx, id, evidence);
+      return { id, created: true };
+    }
+    const target = matches[0];
+    // Retain the previous observation before applying the new one.
+    ctx.db.prepare("INSERT INTO candidate_observations(id,candidate_id,price_amount,price_currency,delivery_amount,delivery_currency,checked_at,created_at) VALUES (?,?,?,?,?,?,?,?)")
+      .run(ctx.idgen(), target.id, target.price_amount ?? null, target.price_currency ?? null,
+        target.delivery_amount ?? null, target.delivery_currency ?? null,
+        canonicalTimestamp(target.checked_at) ?? target.created_at, ts);
+    // A re-record is a new observation: omitted volatile facts become unknown.
+    const fields = {
+      title: supplied.title !== undefined ? supplied.title : (target.title ?? null),
+      model: supplied.model !== undefined ? supplied.model : (target.model ?? null),
+      variant: supplied.variant !== undefined ? supplied.variant : (target.variant ?? null),
+      condition,
+      price: priceSupplied ?? null,
+      delivery: deliverySupplied ?? null,
+      availability: availabilitySupplied ?? "unknown",
+    };
+    ctx.db.prepare(`UPDATE candidate_offers SET title=?, model=?, variant=?, condition=?, seller=?, link=?,
+      price_amount=?, price_currency=?, delivery_amount=?, delivery_currency=?, availability=?, checked_at=?, notes=?, updated_at=? WHERE id=?`)
+      .run(fields.title, fields.model, fields.variant, condition, seller, link,
+        fields.price ? fields.price.amount : null, fields.price ? fields.price.currency : null,
+        fields.delivery ? fields.delivery.amount : null, fields.delivery ? fields.delivery.currency : null,
+        fields.availability, checkedAt, supplied.notes !== undefined ? supplied.notes : (target.notes ?? null), ts, target.id);
+    if (pros !== undefined) setPoints(ctx, target.id, "pro", pros);
+    if (cons !== undefined) setPoints(ctx, target.id, "con", cons);
+    const baseUnknowns = userUnknowns !== undefined ? userUnknowns : pointsFor(ctx.db, target.id).unknowns;
+    setPoints(ctx, target.id, "unknown", applyAutoUnknowns(baseUnknowns, fields));
+    setEvidence(ctx, target.id, evidence);
+    if (target.archived_at !== null && target.archived_at !== undefined) {
+      warnings.push({ code: "archived_match", message: "re-record updated an archived candidate; it stays archived until unarchived", candidates: [{ id: target.id }] });
+    }
+    if (matches.length > 1) {
+      warnings.push({ code: "possible_duplicate", message: "more than one candidate matches this seller, link, variant and condition; the oldest was updated", candidates: matches.slice(1).map((r) => ({ id: r.id })) });
+    }
+    return { id: target.id, created: false };
+  });
+  const row = ctx.db.prepare("SELECT * FROM candidate_offers WHERE id=?").get(result.id);
+  const out = { data: { candidate: buildCandidateView(ctx.db, row), created: result.created } };
+  if (warnings.length) out.warnings = warnings;
+  return out;
+}
+
+export function candidateList(ctx, { positionals, flags }) {
+  const item = resolveItemRef(ctx.db, positionals[0]);
+  let rows = ctx.db.prepare("SELECT * FROM candidate_offers WHERE item_id = ?").all(item.id);
+  if (!flags["include-archived"]) rows = rows.filter((r) => r.archived_at === null || r.archived_at === undefined);
+  rows = sortByCheckedDesc(rows);
+  return { data: { candidates: rows.map((r) => buildCandidateView(ctx.db, r)) } };
+}
+
+export function candidateShow(ctx, { positionals }) {
+  const row = resolveCandidateRef(ctx.db, positionals[0]);
+  return { data: { candidate: buildCandidateView(ctx.db, row) } };
+}
+
+export function candidateEdit(ctx, { positionals, flags }) {
+  const existing = resolveCandidateRef(ctx.db, positionals[0]);
+  const clearMap = { "clear-title": "title", "clear-model": "model", "clear-variant": "variant", "clear-notes": "notes" };
+  for (const [cf, field] of Object.entries(clearMap)) {
+    if (flags[cf] && flags[field] !== undefined) invalid(`--${field} and --${cf} cannot be combined`);
+  }
+  if (flags["clear-price"] && (flags["price-amount"] !== undefined || flags["price-currency"] !== undefined)) invalid("--clear-price cannot be combined with price flags");
+  if (flags["clear-delivery"] && (flags["delivery-amount"] !== undefined || flags["delivery-currency"] !== undefined)) invalid("--clear-delivery cannot be combined with delivery flags");
+  const clearPoints = flags["clear-points"];
+  if (clearPoints !== undefined) validateEnum(clearPoints, ["pro", "con", "unknown", "all"], "clear-points");
+  for (const k of ["pro", "con", "unknown"]) {
+    if (flags[k] && flags[k].length && (clearPoints === k || clearPoints === "all")) invalid(`--${k} and --clear-points cannot be combined`);
+  }
+  const staticVals = {
+    seller: flags.seller !== undefined ? requiredTrimmed(flags.seller, "seller") : undefined,
+    link: flags.link !== undefined ? requiredTrimmed(flags.link, "link") : undefined,
+    checked_at: flags["checked-at"] !== undefined ? validateTimestamp(flags["checked-at"], "checked_at") : undefined,
+    condition: flags.condition !== undefined ? validateEnum(flags.condition, CANDIDATE_CONDITIONS, "condition") : undefined,
+    availability: flags.availability !== undefined ? validateEnum(flags.availability, CANDIDATE_AVAILABILITIES, "availability") : undefined,
+    title: flags.title !== undefined ? optionalText(flags.title, "title") : undefined,
+    model: flags.model !== undefined ? optionalText(flags.model, "model") : undefined,
+    variant: flags.variant !== undefined ? optionalText(flags.variant, "variant") : undefined,
+    notes: flags.notes !== undefined ? optionalText(flags.notes, "notes") : undefined,
+  };
+  for (const [cf, field] of Object.entries(clearMap)) if (flags[cf]) staticVals[field] = null;
+  const evidence = flags.evidence ? flags.evidence.map(parseEvidenceEntry) : undefined;
+  const pros = flags.pro ? pointTexts(flags.pro, "pro") : undefined;
+  const cons = flags.con ? pointTexts(flags.con, "con") : undefined;
+  const userUnknowns = flags.unknown ? pointTexts(flags.unknown, "unknown") : undefined;
+  let modelOrVariantChanged = false;
+  txn(ctx.db, () => {
+    const current = ctx.db.prepare("SELECT * FROM candidate_offers WHERE id=?").get(existing.id);
+    if (!current) throw new CliError("not_found", `candidate not found: ${positionals[0]}`);
+    const mergePair = (amountFlag, currencyFlag, clearFlag, curAmount, curCurrency, label) => {
+      if (flags[clearFlag]) return null;
+      if (flags[amountFlag] === undefined && flags[currencyFlag] === undefined) return moneyPair(curAmount, curCurrency);
+      const amount = flags[amountFlag] !== undefined ? validateMoney(flags[amountFlag], `${label} amount`) : curAmount;
+      const currency = flags[currencyFlag] !== undefined ? validateCurrency(flags[currencyFlag], `${label} currency`) : curCurrency;
+      if (!amount || !currency) invalid(`${label} amount and currency must be given together (--${amountFlag} with --${currencyFlag})`);
+      return { amount, currency };
+    };
+    const price = mergePair("price-amount", "price-currency", "clear-price", current.price_amount, current.price_currency, "price");
+    const delivery = mergePair("delivery-amount", "delivery-currency", "clear-delivery", current.delivery_amount, current.delivery_currency, "delivery");
+    const merged = {
+      title: staticVals.title !== undefined ? staticVals.title : (current.title ?? null),
+      model: staticVals.model !== undefined ? staticVals.model : (current.model ?? null),
+      variant: staticVals.variant !== undefined ? staticVals.variant : (current.variant ?? null),
+      condition: staticVals.condition !== undefined ? staticVals.condition : current.condition,
+      seller: staticVals.seller !== undefined ? staticVals.seller : (current.seller ?? null),
+      link: staticVals.link !== undefined ? staticVals.link : (current.link ?? null),
+      price, delivery,
+      availability: staticVals.availability !== undefined ? staticVals.availability : current.availability,
+      checked_at: staticVals.checked_at !== undefined ? staticVals.checked_at : (current.checked_at ?? null),
+      notes: staticVals.notes !== undefined ? staticVals.notes : (current.notes ?? null),
+    };
+    const mergedEvidence = evidence !== undefined ? evidence : evidenceFor(ctx.db, current.id);
+    const missing = [];
+    if (!merged.seller || !String(merged.seller).trim()) missing.push("seller");
+    if (!merged.link || !String(merged.link).trim()) missing.push("link");
+    if (mergedEvidence.length < 1) missing.push("evidence");
+    if (canonicalTimestamp(merged.checked_at) === null) missing.push("checked_at");
+    if (missing.length) invalid(`candidate edit would leave required field(s) missing: ${missing.join(", ")}`);
+    const collisions = identityMatches(ctx.db, current.item_id, merged).filter((r) => r.id !== current.id);
+    if (collisions.length) {
+      invalid(`candidate edit would duplicate the seller, link, variant and condition of candidate ${collisions[0].id}`, );
+    }
+    modelOrVariantChanged = merged.model !== (current.model ?? null) || merged.variant !== (current.variant ?? null);
+    ctx.db.prepare(`UPDATE candidate_offers SET title=?, model=?, variant=?, condition=?, seller=?, link=?,
+      price_amount=?, price_currency=?, delivery_amount=?, delivery_currency=?, availability=?, checked_at=?, notes=?, updated_at=? WHERE id=?`)
+      .run(merged.title, merged.model, merged.variant, merged.condition, String(merged.seller).trim(), String(merged.link).trim(),
+        price ? price.amount : null, price ? price.currency : null,
+        delivery ? delivery.amount : null, delivery ? delivery.currency : null,
+        merged.availability, canonicalTimestamp(merged.checked_at), merged.notes, ctx.now(), current.id);
+    if (evidence !== undefined) setEvidence(ctx, current.id, evidence);
+    if (pros !== undefined) setPoints(ctx, current.id, "pro", pros);
+    if (cons !== undefined) setPoints(ctx, current.id, "con", cons);
+    if (clearPoints === "all") {
+      setPoints(ctx, current.id, "pro", []);
+      setPoints(ctx, current.id, "con", []);
+    } else if (clearPoints === "pro" || clearPoints === "con") {
+      setPoints(ctx, current.id, clearPoints, []);
+    }
+    let baseUnknowns;
+    if (clearPoints === "unknown" || clearPoints === "all") baseUnknowns = [];
+    else if (userUnknowns !== undefined) baseUnknowns = userUnknowns;
+    else baseUnknowns = pointsFor(ctx.db, current.id).unknowns;
+    setPoints(ctx, current.id, "unknown", applyAutoUnknowns(baseUnknowns, merged));
+  });
+  if (modelOrVariantChanged) recomputeChosenCandidate(ctx.db, existing.item_id);
+  const row = ctx.db.prepare("SELECT * FROM candidate_offers WHERE id=?").get(existing.id);
+  return { data: { candidate: buildCandidateView(ctx.db, row) } };
+}
+
+export function candidateArchive(ctx, { positionals }) {
+  const row = resolveCandidateRef(ctx.db, positionals[0]);
+  const changed = row.archived_at === null || row.archived_at === undefined;
+  if (changed) {
+    txn(ctx.db, () => {
+      ctx.db.prepare("UPDATE candidate_offers SET archived_at=?, updated_at=? WHERE id=?").run(ctx.now(), ctx.now(), row.id);
+    });
+  }
+  const fresh = ctx.db.prepare("SELECT * FROM candidate_offers WHERE id=?").get(row.id);
+  return { data: { candidate: buildCandidateView(ctx.db, fresh), changed } };
+}
+
+export function candidateUnarchive(ctx, { positionals }) {
+  const row = resolveCandidateRef(ctx.db, positionals[0]);
+  const changed = row.archived_at !== null && row.archived_at !== undefined;
+  if (changed) {
+    txn(ctx.db, () => {
+      ctx.db.prepare("UPDATE candidate_offers SET archived_at=NULL, updated_at=? WHERE id=?").run(ctx.now(), row.id);
+    });
+  }
+  const fresh = ctx.db.prepare("SELECT * FROM candidate_offers WHERE id=?").get(row.id);
+  return { data: { candidate: buildCandidateView(ctx.db, fresh), changed } };
+}
+
+// Placeholder until U3: no decision can set a chosen candidate yet.
+export function recomputeChosenCandidate(db, itemId) {
+  void db;
+  void itemId;
 }

@@ -22,9 +22,12 @@ test("help lists every command once and topics work", () => {
   for (const expected of ["item add", "item list", "export", "import", "delete-all", "info", "help", "--version"]) {
     assert.ok(names.includes(expected), `help missing ${expected}`);
   }
-  // reserved tables have no commands
+  // still-reserved tables have no commands
   for (const n of names) {
-    assert.ok(!/watch|candidate|todero|order/.test(n), `help must not expose reserved command ${n}`);
+    assert.ok(!/watch|todero|order/.test(n), `help must not expose reserved command ${n}`);
+  }
+  for (const expected of ["candidate add", "candidate list", "candidate show", "candidate edit", "candidate archive", "candidate unarchive"]) {
+    assert.ok(names.includes(expected), `help missing ${expected}`);
   }
   const topic = runCli(["help", "item-add"]);
   assert.equal(topic.status, 0);
