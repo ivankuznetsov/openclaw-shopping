@@ -1,19 +1,17 @@
 import fs from "node:fs";
 import path from "node:path";
-import { itemStorageForm } from "./commands.mjs";
+import { candidateStorageForm, decisionScopeKey, effectiveRejection, itemStorageForm } from "./commands.mjs";
 import { CliError } from "./errors.mjs";
 import { isUlid } from "./ids.mjs";
 import { acquireLifecycleLease } from "./lifecycle-lock.mjs";
 import { canonicalizeDbPath, resolveDbPath } from "./paths.mjs";
-import { RESERVED_TABLES } from "./schema.mjs";
+import { CANDIDATE_AVAILABILITIES, CANDIDATE_CONDITIONS, RESERVED_TABLES } from "./schema.mjs";
 
-// Interim (U1): candidates/decisions travel as raw v2 rows until U5
-// replaces them with storage forms.
 export const FIRST_CLASS_TABLES = ["candidate_offers", "decisions"];
-const RAW_TABLES = [...FIRST_CLASS_TABLES, ...RESERVED_TABLES];
+const COUNT_TABLES = [...FIRST_CLASS_TABLES, ...RESERVED_TABLES];
 import { mapSqliteError } from "./store.mjs";
 import {
-  invalid, isValidDate, isValidMoney, nameCi, validateCurrency, validateDate, validateEnum, validateMoney, validateName, validateQuantity,
+  canonicalTimestamp, invalid, isValidDate, isValidMoney, nameCi, validateCurrency, validateDate, validateEnum, validateMoney, validateName, validateQuantity,
 } from "./validate.mjs";
 
 function sortByCreatedId(a, b) {
@@ -37,7 +35,16 @@ export function exportStore(ctx, { hooks = {} } = {}) {
     const itemsRaw = db.prepare("SELECT * FROM items").all();
     const items = itemsRaw.map((r) => itemStorageForm(db, r)).sort(sortByCreatedId);
     const data = { lists, items };
-    for (const t of RAW_TABLES) {
+    data.candidate_offers = db.prepare("SELECT * FROM candidate_offers").all()
+      .map((r) => candidateStorageForm(db, r)).sort(sortByCreatedId);
+    // Insertion order, never id order: it carries the latest-wins tie-break.
+    data.decisions = db.prepare("SELECT * FROM decisions ORDER BY created_at ASC, rowid ASC").all()
+      .map((r) => ({
+        id: r.id, item_id: r.item_id, candidate_id: r.candidate_id ?? null, scope: r.scope,
+        model: r.model ?? null, variant: r.variant ?? null, decision: r.decision,
+        reason: r.reason ?? null, created_at: r.created_at,
+      }));
+    for (const t of RESERVED_TABLES) {
       const rows = db.prepare(`SELECT * FROM ${t}`).all().map((r) => ({ ...r }));
       rows.sort(sortByCreatedId);
       data[t] = rows;
@@ -49,6 +56,19 @@ export function exportStore(ctx, { hooks = {} } = {}) {
       exported_at: ctx.now(),
       data,
     };
+    // An export the importer would refuse must never look like a backup.
+    try {
+      validateDocument(doc);
+    } catch (e) {
+      if (e instanceof CliError && e.code === "invalid_input") {
+        throw new CliError(
+          "invalid_input",
+          `export refused: the store is not importably restorable (${e.message}); repair the named rows (candidate edit can supply missing candidate fields) and re-export before any delete-all`,
+          e.details !== undefined ? { details: e.details } : {},
+        );
+      }
+      throw e;
+    }
     db.exec("COMMIT");
     return doc;
   } catch (e) {
@@ -57,7 +77,85 @@ export function exportStore(ctx, { hooks = {} } = {}) {
   }
 }
 
-export const EXPORT_MIGRATION_STEPS = [];
+const CANDIDATE_KEYS = ["id", "item_id", "title", "model", "variant", "condition", "seller", "link", "price", "delivery", "availability", "pros", "cons", "unknowns", "evidence", "notes", "checked_at", "archived", "history", "created_at", "updated_at"];
+const DECISION_KEYS = ["id", "item_id", "candidate_id", "scope", "model", "variant", "decision", "reason", "created_at"];
+
+function validateMoneyPairField(value, table, field, rowId) {
+  if (value === undefined) return null;
+  if (value === null) return undefined;
+  if (!isPlainObject(value)) badImport(`${table}.${field} must be an object or null`, { table, field, ids: rowId ? [rowId] : [] });
+  for (const key of Object.keys(value)) {
+    if (!["amount", "currency"].includes(key)) badImport(`${table}.${field} has unknown field ${key}`, { table, field, ids: rowId ? [rowId] : [] });
+  }
+  if (!value.amount || !value.currency) badImport(`${table}.${field} needs amount and currency`, { table, field, ids: rowId ? [rowId] : [] });
+  try {
+    return { amount: validateMoney(value.amount, `${field} amount`), currency: validateCurrency(value.currency, `${field} currency`) };
+  } catch (e) {
+    badImport(e.message, { table, field, ids: rowId ? [rowId] : [] });
+    return undefined;
+  }
+}
+
+function expectedChosenFor(itemId, candidatesById, docDecisions) {
+  const ordered = docDecisions
+    .map((r, index) => ({ ...r, _rowid: index }))
+    .filter((r) => r.item_id === itemId)
+    .sort((a, b) => (a.created_at === b.created_at ? a._rowid - b._rowid : (a.created_at < b.created_at ? -1 : 1)));
+  const current = new Map();
+  for (const r of ordered) current.set(decisionScopeKey(r), r);
+  const accepted = [...current.values()]
+    .filter((r) => r.scope === "offer" && r.decision === "accepted")
+    .sort((a, b) => (a.created_at === b.created_at ? b._rowid - a._rowid : (a.created_at < b.created_at ? 1 : -1)));
+  for (const r of accepted) {
+    const candidate = candidatesById.get(r.candidate_id);
+    if (!candidate || candidate.item_id !== itemId) continue;
+    if (effectiveRejection(candidate, current).rejected) continue;
+    return candidate.id;
+  }
+  return null;
+}
+
+function migrateV1Document(doc) {
+  if (!doc || typeof doc !== "object" || doc.schema_version !== 1) return doc;
+  const data = doc.data;
+  if (!data || typeof data !== "object") return doc;
+  for (const it of data.items || []) {
+    if (isPlainObject(it) && it.chosen_candidate_id === undefined) it.chosen_candidate_id = null;
+  }
+  const legacyConditions = new Set(CANDIDATE_CONDITIONS);
+  data.candidate_offers = (data.candidate_offers || []).map((r) => {
+    if (!isPlainObject(r)) return r;
+    let price = null;
+    if (r.price_amount !== null && r.price_amount !== undefined && r.price_currency !== null && r.price_currency !== undefined) {
+      price = { amount: r.price_amount, currency: r.price_currency };
+    } else if ((r.price_amount === null || r.price_amount === undefined) !== (r.price_currency === null || r.price_currency === undefined)) {
+      price = { amount: r.price_amount ?? null, currency: r.price_currency ?? null };
+    }
+    // A v1 delivery amount has no currency to pair with; surface it so
+    // validation refuses the row rather than guessing a currency.
+    const delivery = r.delivery_amount !== null && r.delivery_amount !== undefined
+      ? { amount: r.delivery_amount, currency: null }
+      : null;
+    const condition = typeof r.condition === "string" && legacyConditions.has(r.condition.trim().toLowerCase())
+      ? r.condition.trim().toLowerCase()
+      : "unknown";
+    const evidence = r.source && r.link ? [{ label: String(r.source), url: String(r.link) }] : [];
+    return {
+      id: r.id, item_id: r.item_id, title: r.title ?? null, model: r.model ?? null, variant: r.variant ?? null,
+      condition, seller: r.seller ?? null, link: r.link ?? null, price, delivery,
+      availability: "unknown", pros: [], cons: [], unknowns: [], evidence,
+      notes: r.notes ?? null, checked_at: r.checked_at ?? null, archived: false, history: [],
+      created_at: r.created_at, updated_at: r.updated_at,
+    };
+  });
+  data.decisions = (data.decisions || []).map((r) => (isPlainObject(r) ? {
+    id: r.id, item_id: r.item_id, candidate_id: r.candidate_id ?? null, scope: "offer",
+    model: null, variant: null, decision: r.decision, reason: r.reason ?? null, created_at: r.created_at,
+  } : r));
+  return { ...doc, schema_version: 2, data };
+}
+
+export const EXPORT_MIGRATION_STEPS = [migrateV1Document];
 
 export function migrateExportDocument(doc, steps = EXPORT_MIGRATION_STEPS) {
   let current = doc;
@@ -77,8 +175,6 @@ function badImport(message, details) {
 }
 
 const RESERVED_COLUMNS = {
-  candidate_offers: ["id", "item_id", "title", "model", "variant", "condition", "seller", "link", "price_amount", "price_currency", "delivery_amount", "delivery_currency", "availability", "checked_at", "notes", "archived_at", "created_at", "updated_at"],
-  decisions: ["id", "item_id", "candidate_id", "scope", "model", "variant", "decision", "reason", "created_at"],
   watches: ["id", "item_id", "target_amount", "target_currency", "include_shipping", "acceptable_condition", "sources", "frequency", "expires_at", "notification_destination", "status", "created_at", "updated_at"],
   order_references: ["id", "item_id", "provider", "order_ref", "status", "placed_at", "notes", "created_at", "updated_at"],
   todero_mappings: ["id", "local_entity_type", "local_id", "todero_id", "created_at"],
@@ -116,7 +212,7 @@ function validateDocument(doc) {
   }
   const data = doc.data;
   if (!data || typeof data !== "object") badImport("import document is missing data", { field: "data" });
-  for (const key of ["lists", "items", ...RAW_TABLES]) {
+  for (const key of ["lists", "items", ...COUNT_TABLES]) {
     if (data[key] !== undefined && !Array.isArray(data[key])) badImport(`import field data.${key} must be an array`, { field: `data.${key}` });
   }
   const lists = data.lists || [];
@@ -195,15 +291,98 @@ function validateDocument(doc) {
       }
     }
   }
-  // Reserved
-  // Validate candidate rows before dereferencing id so a null/non-object row
-  // surfaces as invalid_input rather than a raw TypeError.
-  const candidateIds = new Set();
-  for (const r of data.candidate_offers || []) {
+  // Candidates (storage form) and decisions: first-class validation.
+  const candidatesById = new Map();
+  const docCandidates = data.candidate_offers || [];
+  for (const r of docCandidates) {
     requireRow(r, "candidate_offers");
-    candidateIds.add(r.id);
+    const fail = (field, msg) => badImport(msg, { table: "candidate_offers", field, ids: r.id ? [r.id] : [] });
+    for (const key of Object.keys(r)) {
+      if (!CANDIDATE_KEYS.includes(key)) fail(key, `candidate_offers row has unknown field ${key}`);
+    }
+    validateUlidField(r.id, "candidate_offers", "id");
+    if (candidatesById.has(r.id)) fail("id", `duplicate candidate_offers id ${r.id}`);
+    candidatesById.set(r.id, r);
+    validateUlidField(r.item_id, "candidate_offers", "item_id");
+    if (!itemIds.has(r.item_id)) fail("item_id", "candidate_offers row references an item absent from the document");
+    for (const f of ["title", "model", "variant", "notes"]) validateOptTextField(r[f], "candidate_offers", f);
+    if (typeof r.seller !== "string" || !r.seller.trim()) fail("seller", "candidate_offers.seller must be a non-empty string");
+    if (typeof r.link !== "string" || !r.link.trim()) fail("link", "candidate_offers.link must be a non-empty string");
+    const checked = canonicalTimestamp(r.checked_at);
+    if (checked === null) fail("checked_at", "candidate_offers.checked_at must be a full ISO-8601 instant with a Z or offset suffix");
+    r.checked_at = checked;
+    validateTimestampField(r.created_at, "candidate_offers", "created_at");
+    validateTimestampField(r.updated_at, "candidate_offers", "updated_at");
+    if (!CANDIDATE_CONDITIONS.includes(r.condition)) fail("condition", "candidate_offers.condition is not a valid value");
+    if (!CANDIDATE_AVAILABILITIES.includes(r.availability)) fail("availability", "candidate_offers.availability is not a valid value");
+    for (const f of ["price", "delivery"]) {
+      const pair = validateMoneyPairField(r[f], "candidate_offers", f, r.id);
+      if (pair !== undefined) r[f] = pair;
+    }
+    for (const f of ["pros", "cons", "unknowns"]) {
+      if (r[f] === undefined) { r[f] = []; continue; }
+      if (!Array.isArray(r[f])) fail(f, `candidate_offers.${f} must be an array`);
+      for (const entry of r[f]) if (typeof entry !== "string") fail(f, `candidate_offers.${f} entries must be strings`);
+    }
+    if (!Array.isArray(r.evidence) || r.evidence.length < 1) fail("evidence", "candidate_offers.evidence must contain at least one entry");
+    for (const ev of r.evidence) {
+      if (!isPlainObject(ev)) fail("evidence", "candidate_offers.evidence entries must be objects");
+      for (const key of Object.keys(ev)) if (!["label", "url"].includes(key)) fail("evidence", `candidate_offers.evidence entry has unknown field ${key}`);
+      if (typeof ev.label !== "string" || !ev.label.trim() || typeof ev.url !== "string" || !ev.url.trim()) {
+        fail("evidence", "candidate_offers.evidence entries need a non-empty label and url");
+      }
+    }
+    if (r.history === undefined) r.history = [];
+    if (!Array.isArray(r.history)) fail("history", "candidate_offers.history must be an array");
+    for (const h of r.history) {
+      if (!isPlainObject(h)) fail("history", "candidate_offers.history entries must be objects");
+      for (const key of Object.keys(h)) if (!["price", "delivery", "checked_at"].includes(key)) fail("history", `candidate_offers.history entry has unknown field ${key}`);
+      for (const f of ["price", "delivery"]) {
+        const pair = validateMoneyPairField(h[f], "candidate_offers", `history.${f}`, r.id);
+        if (pair !== undefined) h[f] = pair;
+      }
+      const hc = canonicalTimestamp(h.checked_at);
+      if (hc === null) fail("history", "candidate_offers.history checked_at must be a full ISO-8601 instant");
+      h.checked_at = hc;
+    }
+    if (r.archived === undefined) r.archived = false;
+    if (typeof r.archived !== "boolean" && r.archived !== 0 && r.archived !== 1) fail("archived", "candidate_offers.archived must be a boolean");
   }
-  for (const t of RAW_TABLES) {
+  const docDecisions = data.decisions || [];
+  const decisionIds = new Set();
+  for (const r of docDecisions) {
+    requireRow(r, "decisions");
+    const fail = (field, msg) => badImport(msg, { table: "decisions", field, ids: r.id ? [r.id] : [] });
+    for (const key of Object.keys(r)) {
+      if (!DECISION_KEYS.includes(key)) fail(key, `decisions row has unknown field ${key}`);
+    }
+    validateUlidField(r.id, "decisions", "id");
+    if (decisionIds.has(r.id)) fail("id", `duplicate decisions id ${r.id}`);
+    decisionIds.add(r.id);
+    validateUlidField(r.item_id, "decisions", "item_id");
+    if (!itemIds.has(r.item_id)) fail("item_id", "decisions row references an item absent from the document");
+    if (!["offer", "product"].includes(r.scope)) fail("scope", "decisions.scope is not a valid value");
+    if (!["accepted", "rejected"].includes(r.decision)) fail("decision", "decisions.decision is not a valid value");
+    for (const f of ["model", "variant", "reason"]) validateOptTextField(r[f], "decisions", f);
+    validateTimestampField(r.created_at, "decisions", "created_at");
+    if (r.scope === "offer") {
+      if (!r.candidate_id || !candidatesById.has(r.candidate_id)) fail("candidate_id", "decisions row references a candidate absent from the document");
+      if (candidatesById.get(r.candidate_id).item_id !== r.item_id) fail("candidate_id", "decisions candidate belongs to a different item");
+    }
+    if (r.scope === "product" && (typeof r.model !== "string" || !r.model.trim())) fail("model", "product decisions require a model");
+    if (r.decision === "rejected" && (typeof r.reason !== "string" || !r.reason.trim())) fail("reason", "a rejected decision requires a reason");
+  }
+  // Chosen pointers must agree with the in-document decisions.
+  for (const it of items) {
+    const chosen = it.chosen_candidate_id === undefined ? null : it.chosen_candidate_id;
+    if (chosen !== null && !isUlid(chosen)) badImport("items.chosen_candidate_id must be a ULID or null", { table: "items", field: "chosen_candidate_id" });
+    const expected = expectedChosenFor(it.id, candidatesById, docDecisions);
+    if (chosen !== expected) {
+      badImport(`item ${it.id} chosen_candidate_id does not agree with its decisions`, { table: "items", field: "chosen_candidate_id", ids: [it.id] });
+    }
+  }
+  // Reserved
+  for (const t of RESERVED_TABLES) {
     const rows = data[t] || [];
     const seen = new Set();
     for (const r of rows) {
@@ -232,14 +411,6 @@ function validateDocument(doc) {
       if (r.item_id !== null && r.item_id !== undefined && t !== "todero_mappings" && !itemIds.has(r.item_id)) {
         badImport(`${t} row references an item absent from the document`, { table: t, field: "item_id" });
       }
-      if (t === "decisions") {
-        if (r.decision !== null && r.decision !== undefined && !["accepted", "rejected"].includes(r.decision)) {
-          badImport("decisions.decision is not a valid value", { table: t, field: "decision" });
-        }
-        if (r.candidate_id !== null && r.candidate_id !== undefined && !candidateIds.has(r.candidate_id)) {
-          badImport("decisions row references a candidate absent from the document", { table: t, field: "candidate_id" });
-        }
-      }
       if (t === "watches" && r.status !== null && r.status !== undefined && !["active", "paused", "stopped", "expired"].includes(r.status)) {
         badImport("watches.status is not a valid value", { table: t, field: "status" });
       }
@@ -266,14 +437,15 @@ function countRows(db, table) {
 export function importStore(ctx, rawDoc, { hooks = {} } = {}) {
   const db = ctx.db;
   let doc = unwrapDocument(rawDoc);
-  validateDocument(doc);
-  doc = migrateExportDocument(doc);
+  // A v1 document migrates first (its raw legacy rows cannot pass the v2
+  // validation), then one validation pass governs everything.
+  if (doc && doc.schema_version === 1) doc = migrateExportDocument(doc);
   validateDocument(doc);
   const data = doc.data;
   // Capture placeholder identity (optimistic; authority is the locked re-read).
   let placeholder = null;
   const preLists = db.prepare("SELECT * FROM lists").all();
-  if (preLists.length === 1 && preLists[0].is_default && countRows(db, "items") === 0 && RAW_TABLES.every((t) => countRows(db, t) === 0)) {
+  if (preLists.length === 1 && preLists[0].is_default && countRows(db, "items") === 0 && COUNT_TABLES.every((t) => countRows(db, t) === 0)) {
     placeholder = { id: preLists[0].id, updated_at: preLists[0].updated_at };
   }
   if (hooks.beforeImportLock) hooks.beforeImportLock();
@@ -288,8 +460,8 @@ export function importStore(ctx, rawDoc, { hooks = {} } = {}) {
       lists: nowLists.length,
       items: countRows(db, "items"),
     };
-    for (const t of RAW_TABLES) counts[t] = countRows(db, t);
-    const reservedEmpty = RAW_TABLES.every((t) => counts[t] === 0);
+    for (const t of COUNT_TABLES) counts[t] = countRows(db, t);
+    const reservedEmpty = COUNT_TABLES.every((t) => counts[t] === 0);
     const shapeEmpty = nowLists.length === 1 && counts.items === 0 && reservedEmpty && Boolean(nowLists[0].is_default);
     const identityOk = placeholder && nowLists.length === 1 && nowLists[0].id === placeholder.id && nowLists[0].updated_at === placeholder.updated_at;
     if (!shapeEmpty || !identityOk) {
@@ -313,15 +485,15 @@ export function importStore(ctx, rawDoc, { hooks = {} } = {}) {
     for (const it of items) {
       const budget = it.budget || null;
       const purchase = it.status === "active" ? null : (it.purchase || null);
-      db.prepare(`INSERT INTO items(id,list_id,title,kind,status,link,model,variant,condition,category,recipient,quantity,notes,priority,shortlisted,budget_amount,budget_currency,budget_kind,purchase_date,purchase_amount,purchase_currency,purchase_where,created_at,updated_at)
-        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
+      db.prepare(`INSERT INTO items(id,list_id,title,kind,status,link,model,variant,condition,category,recipient,quantity,notes,priority,shortlisted,budget_amount,budget_currency,budget_kind,purchase_date,purchase_amount,purchase_currency,purchase_where,chosen_candidate_id,created_at,updated_at)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
         .run(it.id, it.list_id, validateName(it.title, "title"), it.kind || "need", it.status || "active",
           it.link ?? null, it.model ?? null, it.variant ?? null, it.condition ?? null, it.category ?? null, it.recipient ?? null,
           it.quantity ?? 1, it.notes ?? null, it.priority || "medium", it.shortlisted ? 1 : 0,
           budget ? validateMoney(budget.amount) : null, budget ? validateCurrency(budget.currency) : null, budget ? (budget.kind || "target") : null,
           purchase ? (purchase.date ?? null) : null, purchase && purchase.amount ? validateMoney(purchase.amount) : null,
           purchase && purchase.currency ? validateCurrency(purchase.currency) : null, purchase ? (purchase.where ?? null) : null,
-          it.created_at, it.updated_at);
+          null, it.created_at, it.updated_at);
       const req = it.requirements || {};
       for (const k of ["must", "prefer", "avoid"]) {
         (req[k] || []).forEach((text, i) => {
@@ -330,11 +502,47 @@ export function importStore(ctx, rawDoc, { hooks = {} } = {}) {
         });
       }
     }
-    for (const t of RAW_TABLES) {
+    for (const c of data.candidate_offers || []) {
+      db.prepare(`INSERT INTO candidate_offers(id,item_id,title,model,variant,condition,seller,link,price_amount,price_currency,delivery_amount,delivery_currency,availability,checked_at,notes,archived_at,created_at,updated_at)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
+        .run(c.id, c.item_id, c.title ?? null, c.model ?? null, c.variant ?? null, c.condition, c.seller, c.link,
+          c.price ? c.price.amount : null, c.price ? c.price.currency : null,
+          c.delivery ? c.delivery.amount : null, c.delivery ? c.delivery.currency : null,
+          c.availability, c.checked_at, c.notes ?? null, c.archived ? c.updated_at : null, c.created_at, c.updated_at);
+      const pointKinds = [["pros", "pro"], ["cons", "con"], ["unknowns", "unknown"]];
+      for (const [field, kind] of pointKinds) {
+        (c[field] || []).forEach((text, i) => {
+          db.prepare("INSERT INTO candidate_points(id,candidate_id,kind,text,position,created_at) VALUES (?,?,?,?,?,?)")
+            .run(ctx.idgen(), c.id, kind, text, i, c.created_at);
+        });
+      }
+      (c.evidence || []).forEach((ev, i) => {
+        db.prepare("INSERT INTO candidate_evidence(id,candidate_id,label,url,position,created_at) VALUES (?,?,?,?,?,?)")
+          .run(ctx.idgen(), c.id, ev.label, ev.url, i, c.created_at);
+      });
+      for (const h of c.history || []) {
+        db.prepare("INSERT INTO candidate_observations(id,candidate_id,price_amount,price_currency,delivery_amount,delivery_currency,checked_at,created_at) VALUES (?,?,?,?,?,?,?,?)")
+          .run(ctx.idgen(), c.id, h.price ? h.price.amount : null, h.price ? h.price.currency : null,
+            h.delivery ? h.delivery.amount : null, h.delivery ? h.delivery.currency : null, h.checked_at, h.checked_at);
+      }
+    }
+    // Array order is the insertion order and carries the latest-wins tie-break.
+    for (const d of data.decisions || []) {
+      db.prepare("INSERT INTO decisions(id,item_id,candidate_id,scope,model,variant,decision,reason,created_at) VALUES (?,?,?,?,?,?,?,?,?)")
+        .run(d.id, d.item_id, d.candidate_id ?? null, d.scope, d.model ?? null, d.variant ?? null, d.decision, d.reason ?? null, d.created_at);
+    }
+    for (const t of RESERVED_TABLES) {
       for (const r of data[t] || []) {
         const cols = RESERVED_COLUMNS[t].filter((c) => c in r);
         const sql = `INSERT INTO ${t}(${cols.join(",")}) VALUES (${cols.map(() => "?").join(",")})`;
         db.prepare(sql).run(...cols.map((c) => (typeof r[c] === "boolean" ? (r[c] ? 1 : 0) : r[c])));
+      }
+    }
+    for (const it of items) {
+      const chosen = it.chosen_candidate_id === undefined ? null : it.chosen_candidate_id;
+      if (chosen !== null) {
+        // Validated against the document's decisions; updated_at stays imported.
+        db.prepare("UPDATE items SET chosen_candidate_id=? WHERE id=?").run(chosen, it.id);
       }
     }
     const fk = db.prepare("PRAGMA foreign_key_check").all();
@@ -343,7 +551,7 @@ export function importStore(ctx, rawDoc, { hooks = {} } = {}) {
     }
     db.exec("COMMIT");
     const out = { counts: { lists: (data.lists || []).length, items: items.length } };
-    for (const t of RAW_TABLES) out.counts[t] = (data[t] || []).length;
+    for (const t of COUNT_TABLES) out.counts[t] = (data[t] || []).length;
     if (warnings.length) out.warnings = warnings;
     return out;
   } catch (e) {

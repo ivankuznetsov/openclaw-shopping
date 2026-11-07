@@ -408,13 +408,15 @@ export function info(ctx) {
   const lists = ctx.db.prepare("SELECT COUNT(*) AS c FROM lists").get().c;
   const items = ctx.db.prepare("SELECT COUNT(*) AS c FROM items").get().c;
   const active = ctx.db.prepare("SELECT COUNT(*) AS c FROM items WHERE status='active'").get().c;
+  const candidates = ctx.db.prepare("SELECT COUNT(*) AS c FROM candidate_offers").get().c;
+  const decisions = ctx.db.prepare("SELECT COUNT(*) AS c FROM decisions").get().c;
   const versionRow = ctx.db.prepare("PRAGMA user_version").get();
   return {
     data: {
       db_path: ctx.dbPath,
       schema_version: versionRow.user_version,
       default_list_id: def.id,
-      counts: { lists, items, active_items: active },
+      counts: { lists, items, active_items: active, candidates, decisions },
     },
   };
 }
