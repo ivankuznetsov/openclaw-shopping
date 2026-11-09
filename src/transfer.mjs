@@ -5,7 +5,7 @@ import { CliError } from "./errors.mjs";
 import { isUlid } from "./ids.mjs";
 import { acquireLifecycleLease } from "./lifecycle-lock.mjs";
 import { canonicalizeDbPath, resolveDbPath } from "./paths.mjs";
-import { CANDIDATE_AVAILABILITIES, CANDIDATE_CONDITIONS, RESERVED_TABLES } from "./schema.mjs";
+import { CANDIDATE_AVAILABILITIES, CANDIDATE_CONDITIONS, CURRENT_SCHEMA_VERSION, RESERVED_TABLES } from "./schema.mjs";
 
 export const FIRST_CLASS_TABLES = ["candidate_offers", "decisions"];
 const COUNT_TABLES = [...FIRST_CLASS_TABLES, ...RESERVED_TABLES];
@@ -247,7 +247,7 @@ function validateDocument(doc) {
     if (doc[vf] === undefined || doc[vf] === null) badImport(`import document is missing ${vf}`, { field: vf });
     if (!Number.isInteger(doc[vf]) || doc[vf] < 1) badImport(`import document ${vf} must be a positive integer`, { field: vf });
   }
-  if (doc.format_version > 1 || doc.schema_version > 2) {
+  if (doc.format_version > 1 || doc.schema_version > CURRENT_SCHEMA_VERSION) {
     throw new CliError("newer_schema", `import document version is newer than supported (format_version ${doc.format_version}, schema_version ${doc.schema_version})`);
   }
   const data = doc.data;

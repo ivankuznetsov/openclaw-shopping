@@ -79,6 +79,28 @@ try {
     }
     db.close();
     out({ ok: true });
+  } else if (scenario === "create-previous-store") {
+    const db = new mod.DatabaseSync(args.db);
+    db.exec("PRAGMA foreign_keys = OFF");
+    const target = CURRENT_SCHEMA_VERSION - 1;
+    for (const m of MIGRATIONS.filter((x) => x.to <= target).sort((a, b) => a.to - b.to)) m.up(db);
+    db.exec(`PRAGMA user_version = ${target}`);
+    const idgen = createIdGenerator();
+    const ts = "2026-01-01T00:00:00.000Z";
+    const listId = (args.rows && args.rows.lists && args.rows.lists[0] && args.rows.lists[0].id) || idgen();
+    if (!args.rows || !args.rows.lists) {
+      db.prepare("INSERT INTO lists(id,name,name_ci,is_default,created_at,updated_at) VALUES (?,?,?,?,?,?)")
+        .run(listId, "Wants", "wants", 1, ts, ts);
+    }
+    for (const [table, rows] of Object.entries(args.rows || {})) {
+      for (const row of rows) {
+        const cols = Object.keys(row);
+        db.prepare(`INSERT INTO ${table}(${cols.join(",")}) VALUES (${cols.map(() => "?").join(",")})`)
+          .run(...cols.map((c) => row[c]));
+      }
+    }
+    db.close();
+    out({ ok: true, default_list_id: listId, schema_version: target });
   } else if (scenario === "read-snapshot") {
     const one = new mod.DatabaseSync(args.db);
     one.exec("BEGIN");

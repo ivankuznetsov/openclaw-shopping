@@ -119,3 +119,20 @@ export function validateTimestamp(value, label = "timestamp") {
   if (canonical === null) invalid(`${label} must be a full ISO-8601 instant with a Z or offset suffix`);
   return canonical;
 }
+
+export const CONDITIONS = ["new", "used", "refurbished", "open-box"];
+export const FREQUENCIES = ["6h", "12h", "daily", "weekly"];
+export const FREQUENCY_SECONDS = { "6h": 21600, "12h": 43200, daily: 86400, weekly: 604800 };
+
+// Integer minor units over canonical 2dp text; string parse, never floats.
+export function moneyToMinor(amount) {
+  const s = String(amount).trim();
+  const [intPart, frac = ""] = s.split(".");
+  return Number(intPart) * 100 + Number((frac + "00").slice(0, 2));
+}
+export function minorToMoney(minor) {
+  const whole = Math.floor(minor / 100);
+  return `${whole}.${String(minor - whole * 100).padStart(2, "0")}`;
+}
+export function addMoneyMinor(a, b) { return minorToMoney(moneyToMinor(a) + moneyToMinor(b)); }
+export function compareMoneyMinor(a, b) { const d = moneyToMinor(a) - moneyToMinor(b); return d < 0 ? -1 : d > 0 ? 1 : 0; }

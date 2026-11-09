@@ -8,6 +8,7 @@ export const EXIT_CODES = {
   store_not_empty: 5,
   newer_schema: 5,
   default_list: 5,
+  watch_not_active: 5,
   output_exists: 5,
   busy: 6,
   corrupt_db: 7,
