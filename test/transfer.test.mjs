@@ -163,6 +163,37 @@ test("reserved row survives export/delete/import round-trip", () => {
   assert.equal(doc.data.watches[0].target_amount, "50.00");
 });
 
+test("import canonicalizes offset watch timestamps so string due/expiry comparisons order correctly", () => {
+  const dir = makeTempDir();
+  const source = path.join(dir, "src.sqlite3");
+  const item = runCli(["item", "add", "watched thing"], { db: source }).json.data.item;
+  const base = runCli(["export"], { db: source }).json.data;
+  const watchId = "01ARZ3NDEKTSV4RRFFQ69G5FB6";
+  base.data.watches.push({
+    id: watchId, item_id: item.id, target_amount: "50.00", target_currency: "GBP",
+    include_shipping: 0, acceptable_condition: "[\"new\"]",
+    sources: "{\"include\":[],\"exclude_sources\":[],\"exclude_sellers\":[]}",
+    frequency: "daily", expires_at: "2026-11-09T12:30:00+02:00",
+    notification_destination: null, status: "active",
+    created_at: "2026-01-01T00:00:00.000Z", updated_at: "2026-01-01T00:00:00.000Z",
+    model: "M1", variant: "black", next_due_at: "2026-11-09T11:00:00+02:00",
+    last_checked_at: null, last_alert_at: null, stop_reason: null, alert_generation: 0,
+  });
+  const target = path.join(dir, "target.sqlite3");
+  runCli(["info"], { db: target });
+  const f = path.join(dir, "offset.json");
+  fs.writeFileSync(f, JSON.stringify(base));
+  const r = runCli(["import", f], { db: target });
+  assert.equal(r.status, 0, r.stdout);
+  const doc = runCli(["export"], { db: target }).json.data;
+  assert.equal(doc.data.watches[0].expires_at, "2026-11-09T10:30:00.000Z");
+  assert.equal(doc.data.watches[0].next_due_at, "2026-11-09T09:00:00.000Z");
+  // 12:00Z is after the true 10:30Z expiry (verbatim offset text would compare later)
+  const due = runCli(["watch", "due"], { db: target, env: { OPENCLAW_SHOPPING_NOW: "2026-11-09T12:00:00.000Z" } });
+  assert.equal(due.status, 0, due.stdout);
+  assert.deepEqual(due.json.data.expired, [watchId]);
+});
+
 test("export snapshot vs concurrent writer yields one consistent importable state", async () => {
   const dir = makeTempDir();
   const db = path.join(dir, "s.sqlite3");

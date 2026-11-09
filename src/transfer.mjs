@@ -464,7 +464,15 @@ function validateDocument(doc) {
         if (r[cf] !== null && r[cf] !== undefined) validateCurrency(r[cf], `${t}.${cf}`);
       }
       for (const df of ["checked_at", "expires_at", "placed_at", "next_due_at", "last_checked_at", "last_alert_at"]) {
-        if (r[df] !== null && r[df] !== undefined && (typeof r[df] !== "string" || Number.isNaN(Date.parse(r[df])))) {
+        if (r[df] === null || r[df] === undefined) continue;
+        // Canonicalize to Z before storing: due/expiry checks compare
+        // timestamps as strings, so an offset form stored verbatim
+        // would order wrong. Watch timestamps must be full instants
+        // (like validateTimestamp); other reserved date fields keep
+        // the looser validity check when not a full instant.
+        const canonical = canonicalTimestamp(r[df]);
+        if (canonical !== null) { r[df] = canonical; continue; }
+        if (t === "watches" || typeof r[df] !== "string" || Number.isNaN(Date.parse(r[df]))) {
           badImport(`${t}.${df} is not a valid date`, { table: t, field: df });
         }
       }

@@ -232,3 +232,81 @@ test("expiry notice content and undelivered retry; paused watch accrues nothing"
   assert.equal(s3.at(["watch", "notifications", "--status", "all"]).json.data.notifications.length, 0);
   assert.ok(item);
 });
+
+test("duplicate observations of one offer identity are listed once in the alert", () => {
+  const { at, w } = setup();
+  const dupDoc = JSON.stringify({
+    format: "openclaw-shopping-check", format_version: 1,
+    sources: [
+      { source: "shop", outcome: "ok", offers: [offer({ price_amount: "115.00" }), offer({ price_amount: "115.00" })] },
+      { source: "other", outcome: "ok", offers: [offer({ price_amount: "116.00" })] },
+    ],
+  });
+  const d = rec(at, w, dupDoc, day(1));
+  assert.ok(d.notification);
+  assert.equal(d.notification.payload.offers.length, 1);
+  assert.equal(d.notification.payload.offers[0].compared_amount, "120.00"); // cheapest kept (115+5)
+});
+
+test("carried-only pending keeps original checked_at and source lists after a failed run", () => {
+  const { at, w } = setup();
+  let d = atPrice(at, w, "120.00", day(1));
+  const originalText = d.notification.payload.text;
+  const failDoc = JSON.stringify({ format: "openclaw-shopping-check", format_version: 1, sources: [{ source: "shop", outcome: "failed", offers: [] }] });
+  d = rec(at, w, failDoc, day(2));
+  const q = queue(at);
+  assert.equal(q.length, 1);
+  assert.equal(q[0].payload.checked_at, day(1));
+  assert.deepEqual(q[0].payload.sources_checked, ["shop"]);
+  assert.deepEqual(q[0].payload.sources_failed, []);
+  assert.equal(q[0].payload.text, originalText);
+  assert.match(q[0].payload.text, /Best offer found among the sources checked: shop/);
+  assert.ok(!/could not be checked/.test(q[0].payload.text));
+});
+
+test("combined alert keeps carried offer's original source and checked_at per offer", () => {
+  const { at, w } = setup();
+  // Day 1: pending offer from "other" (ShopB)
+  const docOther = JSON.stringify({
+    format: "openclaw-shopping-check", format_version: 1,
+    sources: [{ source: "other", outcome: "ok", offers: [offer({ seller: "ShopB", link: "https://example.invalid/b", price_amount: "119.00", delivery_amount: "0.00" })] }],
+  });
+  let d = rec(at, w, docOther, day(1));
+  assert.ok(d.notification);
+  // Day 2: "other" fails, "shop" finds a new match -> combined alert
+  const docCombined = JSON.stringify({
+    format: "openclaw-shopping-check", format_version: 1,
+    sources: [
+      { source: "shop", outcome: "ok", offers: [offer({ price_amount: "120.00", delivery_amount: "0.00" })] },
+      { source: "other", outcome: "failed", offers: [] },
+    ],
+  });
+  d = rec(at, w, docCombined, day(2));
+  assert.ok(d.notification);
+  assert.equal(d.notification.payload.checked_at, day(2));
+  const bySeller = Object.fromEntries(d.notification.payload.offers.map((o) => [o.seller, o]));
+  assert.equal(bySeller.ShopB.source, "other");
+  assert.equal(bySeller.ShopB.checked_at, day(1));
+  assert.equal(bySeller.ShopA.source, "shop");
+  assert.equal(bySeller.ShopA.checked_at, day(2));
+  assert.match(d.notification.payload.text, /ShopB:.*\[source: other, checked at 2026-02-01T10:00:00\.000Z\]/);
+});
+
+test("default sources snapshot: verbatim include string alerts, paraphrase is excluded", () => {
+  const dir = makeTempDir();
+  const db = path.join(dir, "s.sqlite3");
+  const at = (args, when = T0) => runCli(args, { db, env: { OPENCLAW_SHOPPING_NOW: when } });
+  const item = at(["item", "add", "Sony headphones", "--kind", "specific", "--model", "WH-1000XM5", "--variant", "black", "--budget-amount", "200", "--budget-currency", "GBP"]).json.data.item;
+  const cand = at(["candidate", "add", item.id, "--seller", "Sound Shop", "--link", "https://example.invalid/a", "--checked-at", T0, "--evidence", "Sound Shop listing|https://example.invalid/a"]);
+  assert.equal(cand.status, 0, cand.stdout);
+  const w = at(["watch", "add", item.id, "--target-amount", "120", "--include-shipping"]).json.data.watch;
+  assert.deepEqual(w.sources.include, ["Sound Shop listing"]);
+  // Paraphrased channel name does not match the include string
+  let d = rec(at, w, doc([offer({ price_amount: "120.00", delivery_amount: "0.00" })]), day(2));
+  assert.equal(d.notification, null);
+  assert.equal(d.observations[0].non_match_reason, "excluded");
+  // Verbatim copy of the include string alerts
+  const verbatim = JSON.stringify({ format: "openclaw-shopping-check", format_version: 1, sources: [{ source: "Sound Shop listing", outcome: "ok", offers: [offer({ price_amount: "120.00", delivery_amount: "0.00" })] }] });
+  d = rec(at, w, verbatim, day(3));
+  assert.ok(d.notification, "verbatim source name alerts");
+});

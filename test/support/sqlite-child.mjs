@@ -6,6 +6,7 @@ import { acquireLifecycleLease } from "../../src/lifecycle-lock.mjs";
 import { CURRENT_SCHEMA_VERSION, MIGRATIONS } from "../../src/schema.mjs";
 import { openStore, runMigrationsWithBackup } from "../../src/store.mjs";
 import { deleteAll, exportStore, importStore } from "../../src/transfer.mjs";
+import { watchAdd } from "../../src/watches.mjs";
 
 const scenario = process.argv[2];
 // Loaded with no scenario (e.g. collected by bare `node --test` glob): exit cleanly.
@@ -271,6 +272,48 @@ try {
         { positionals: [id2], flags: { where: "shop-b" } },
       );
       out({ ok: true, budget: edited.data.item.budget, purchase: repurchased.data.item.purchase });
+    } finally {
+      if (store) store.close();
+      lease.release();
+    }
+  } else if (scenario === "watch-add-race") {
+    // A purchase committed between watchAdd's initial item read and its
+    // insert txn must block creation (re-read inside the txn).
+    const now = nowFn();
+    const idgen = createIdGenerator();
+    const lease = await acquireLifecycleLease(args.db, { mode: "shared", timeoutMs: 5000 });
+    let store = null;
+    try {
+      store = await openStore(args.db, { now, idgen, lifecycleLease: lease });
+      const real = store.db;
+      const ctx = { db: real, dbPath: args.db, now, idgen };
+      const added = itemAdd(ctx, {
+        positionals: ["race watch item"],
+        flags: { kind: "specific", model: "M1", variant: "black", "budget-amount": "200", "budget-currency": "GBP" },
+      });
+      const id = added.data.item.id;
+      let fired = false;
+      const racingDb = new Proxy(real, {
+        get(t, prop) {
+          if (prop === "exec") {
+            return (sql) => {
+              if (sql === "BEGIN IMMEDIATE" && !fired) {
+                fired = true;
+                t.prepare("UPDATE items SET status='purchased' WHERE id=?").run(id);
+              }
+              return t.exec(sql);
+            };
+          }
+          const v = t[prop];
+          return typeof v === "function" ? v.bind(t) : v;
+        },
+      });
+      try {
+        watchAdd({ ...ctx, db: racingDb }, { positionals: [id], flags: { "target-amount": "120" } });
+        out({ ok: true, created: true, watches: real.prepare("SELECT COUNT(*) AS c FROM watches").get().c });
+      } catch (e) {
+        out({ ok: true, created: false, code: e.code || "internal", watches: real.prepare("SELECT COUNT(*) AS c FROM watches").get().c });
+      }
     } finally {
       if (store) store.close();
       lease.release();

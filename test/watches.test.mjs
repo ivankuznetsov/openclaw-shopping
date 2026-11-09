@@ -192,3 +192,37 @@ test("purchase and archive auto-stop with reason; stopped untouched; list delete
   assert.equal(at(["watch", "show", wD.id]).json.data.watch.stop_reason, "archived");
   assert.equal(at(["watch", "show", wE.id]).json.data.watch.stop_reason, "purchased");
 });
+
+test("management by title ignores terminal history when one eligible watch remains", () => {
+  const { at } = dbSetup();
+  const item = addItem(at);
+  const old = addWatch(at, item.id);
+  at(["watch", "stop", old.id]);
+  const current = addWatch(at, item.id, ["--target-amount", "100"]);
+  // show keeps all statuses: still ambiguous by title
+  assert.equal(at(["watch", "show", "Sony headphones"]).json.error.code, "ambiguous");
+  let r = at(["watch", "edit", "Sony headphones", "--destination", "#x"]);
+  assert.equal(r.status, 0, r.stdout);
+  assert.equal(r.json.data.watch.id, current.id);
+  r = at(["watch", "pause", "Sony headphones"]);
+  assert.equal(r.json.data.watch.id, current.id);
+  assert.equal(r.json.data.watch.status, "paused");
+  r = at(["watch", "resume", "Sony headphones"]);
+  assert.equal(r.json.data.watch.id, current.id);
+  r = at(["watch", "stop", "Sony headphones"]);
+  assert.equal(r.json.data.watch.id, current.id);
+  assert.equal(r.json.data.watch.status, "stopped");
+  // Only terminal watches left: title falls back so the error is
+  // watch_not_active/ambiguous, never a spurious success on history.
+  const e = at(["watch", "edit", current.id, "--destination", "#y"]);
+  assert.equal(e.json.error.code, "watch_not_active");
+});
+
+test("watch add revalidates item inside insert txn (purchase racing creation)", () => {
+  const { db } = dbSetup();
+  const r = runSqliteChild("watch-add-race", { db });
+  assert.equal(r.json?.ok, true, `${r.stdout} ${r.stderr}`);
+  assert.equal(r.json.created, false);
+  assert.equal(r.json.code, "invalid_input");
+  assert.equal(r.json.watches, 0);
+});

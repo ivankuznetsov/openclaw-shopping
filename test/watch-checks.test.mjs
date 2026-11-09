@@ -171,3 +171,23 @@ test("stop-during-run and paused/incomplete guards; expiry at record-check commi
   assert.equal(notes.length, 1);
   assert.equal(notes[0].kind, "expired");
 });
+
+test("record-check by item title: stopped/expired is watch_not_active, not not_found", () => {
+  const { at, item } = setup();
+  const w = addWatch(at, item.id);
+  at(["watch", "stop", w.id]);
+  let r = record(at, "Sony headphones", checkDoc([offer()]));
+  assert.equal(r.status, 5, r.stdout);
+  assert.equal(r.json.error.code, "watch_not_active");
+  // paused by title also resolves (eligible) and is watch_not_active
+  const w2 = addWatch(at, item.id, ["--target-amount", "90"]);
+  at(["watch", "pause", w2.id]);
+  r = record(at, "Sony headphones", checkDoc([offer()]));
+  assert.equal(r.status, 5, r.stdout);
+  assert.equal(r.json.error.code, "watch_not_active");
+  // terminal history does not make the single eligible watch ambiguous
+  at(["watch", "resume", w2.id]);
+  r = record(at, "Sony headphones", checkDoc([offer()]));
+  assert.equal(r.status, 0, r.stdout);
+  assert.equal(r.json.data.watch.id, w2.id);
+});

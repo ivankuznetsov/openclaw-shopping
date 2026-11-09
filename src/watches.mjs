@@ -102,7 +102,7 @@ export function buildWatchView(db, row) {
   };
 }
 
-export function resolveWatchRef(db, ref, { allStatuses = false } = {}) {
+export function resolveWatchRef(db, ref, { allStatuses = false, terminalFallback = false } = {}) {
   const s = String(ref ?? "");
   if (s.trim() === "") invalid("watch reference must not be empty");
   if (isUlid(s)) {
@@ -111,8 +111,14 @@ export function resolveWatchRef(db, ref, { allStatuses = false } = {}) {
     throw new CliError("not_found", `watch not found: ${ref}`, { details: { candidates: [] } });
   }
   const item = resolveItemRef(db, ref);
-  let rows = db.prepare("SELECT * FROM watches WHERE item_id=? ORDER BY created_at, id").all(item.id);
-  if (!allStatuses) rows = rows.filter((r) => ["active", "paused"].includes(r.status));
+  const all = db.prepare("SELECT * FROM watches WHERE item_id=? ORDER BY created_at, id").all(item.id);
+  let rows = allStatuses ? all : all.filter((r) => ["active", "paused"].includes(r.status));
+  // Management/record-check commands judge ambiguity on eligible
+  // (active/paused) watches only, so terminal history never blocks the
+  // single current watch. When no eligible watch exists, fall back to
+  // the terminal rows so the caller reports watch_not_active (not
+  // not_found) for a stopped/expired watch addressed by title.
+  if (!allStatuses && rows.length === 0 && terminalFallback) rows = all;
   if (rows.length === 0) throw new CliError("not_found", `watch not found: ${ref}`, { details: { candidates: [] } });
   if (rows.length === 1) return rows[0];
   throw new CliError("ambiguous", `watch reference is ambiguous: ${ref}`, {
@@ -155,7 +161,12 @@ function renderAlertText({ watchView, offers, checkedAt, sourcesChecked, sources
     const delivery = o.delivery_amount !== null && o.delivery_amount !== undefined
       ? `delivery ${o.delivery_amount}`
       : (watchView.include_shipping ? "delivery unknown" : "delivery not included in comparison");
-    lines.push(`- ${o.seller}: ${o.compared_amount} ${watchView.target.currency} (item price ${o.price_amount}, ${delivery}, condition ${o.condition}) ${o.link}`);
+    // Carried offers keep their original attribution: an offer observed
+    // in an earlier run is never presented as freshly checked now.
+    const carriedNote = o.checked_at && o.checked_at !== checkedAt
+      ? ` [source: ${o.source ?? "unknown"}, checked at ${o.checked_at}]`
+      : "";
+    lines.push(`- ${o.seller}: ${o.compared_amount} ${watchView.target.currency} (item price ${o.price_amount}, ${delivery}, condition ${o.condition}) ${o.link}${carriedNote}`);
   }
   lines.push(`Best offer found among the sources checked: ${successful.join(", ")}`);
   if (sourcesFailed.length) lines.push(`Sources that could not be checked: ${sourcesFailed.join(", ")}`);
@@ -263,6 +274,13 @@ export function watchAdd(ctx, { positionals, flags }) {
   const id = ctx.idgen();
   const ts = ctx.now();
   txn(ctx.db, () => {
+    // Re-read inside the insert txn: a purchase/archive committed after
+    // the initial read auto-stops existing watches but cannot stop this
+    // not-yet-created one, so revalidate before inserting.
+    const fresh = ctx.db.prepare("SELECT * FROM items WHERE id=?").get(item.id);
+    if (!fresh) throw new CliError("not_found", `item not found: ${positionals[0]}`);
+    if (fresh.status !== "active") invalid(`cannot watch a ${fresh.status} item: record the watch before purchase/archive (blocker: item status)`);
+    if (fresh.kind === "need") invalid("cannot watch an open-ended need: a watch needs an exact product (blocker: item kind)");
     ctx.db.prepare(`INSERT INTO watches(id,item_id,target_amount,target_currency,include_shipping,acceptable_condition,sources,frequency,expires_at,notification_destination,status,model,variant,next_due_at,last_checked_at,last_alert_at,stop_reason,alert_generation,created_at,updated_at)
       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,0,?,?)`)
       .run(id, item.id, targetAmount, targetCurrency, flags["include-shipping"] ? 1 : 0,
@@ -306,7 +324,7 @@ export function watchShow(ctx, { positionals }) {
 }
 
 export function watchEdit(ctx, { positionals, flags }) {
-  const resolved = resolveWatchRef(ctx.db, positionals[0], { allStatuses: true });
+  const resolved = resolveWatchRef(ctx.db, positionals[0], { terminalFallback: true });
   if (flags["include-shipping"] && flags["exclude-shipping"]) invalid("--include-shipping and --exclude-shipping cannot be combined");
   if (flags["expires-at"] !== undefined && flags["clear-expires-at"]) invalid("--expires-at and --clear-expires-at cannot be combined");
   if (flags.destination !== undefined && flags["clear-destination"]) invalid("--destination and --clear-destination cannot be combined");
@@ -359,7 +377,7 @@ export function watchEdit(ctx, { positionals, flags }) {
 }
 
 function transition(ctx, ref, action) {
-  const resolved = resolveWatchRef(ctx.db, ref, { allStatuses: true });
+  const resolved = resolveWatchRef(ctx.db, ref, { terminalFallback: true });
   let changed = false;
   txn(ctx.db, () => {
     const row = ctx.db.prepare("SELECT * FROM watches WHERE id=?").get(resolved.id);
@@ -506,6 +524,19 @@ function obsOffer(o) {
   };
 }
 
+// One entry per offer identity (seller/link/variant/condition): repeated
+// observations of the same offer within or across sources are not
+// re-listed. Keep the cheapest observation for each identity.
+function dedupeOffers(list) {
+  const byIdent = new Map();
+  for (const o of list) {
+    const ident = offerIdentity(o);
+    const prev = byIdent.get(ident);
+    if (!prev || moneyToMinor(o.compared_amount) < moneyToMinor(prev.compared_amount)) byIdent.set(ident, o);
+  }
+  return [...byIdent.values()];
+}
+
 function sortOffers(list) {
   return [...list].sort((a, b) => {
     const d = moneyToMinor(a.compared_amount) - moneyToMinor(b.compared_amount);
@@ -523,6 +554,7 @@ function makeAlertPayload(view, offers, checkedAt, sourcesChecked, sourcesFailed
     offers: offers.map((o) => ({
       seller: o.seller, link: o.link, condition: o.condition, price_amount: o.price_amount,
       delivery_amount: o.delivery_amount ?? null, total_amount: o.total_amount ?? null, compared_amount: o.compared_amount,
+      source: o.source ?? null, checked_at: o.checked_at ?? checkedAt,
     })),
     text: renderAlertText({ watchView: view, offers, checkedAt, sourcesChecked, sourcesFailed }),
   };
@@ -535,6 +567,7 @@ function decideAlert(ctx, watchRow, runId, checkedAt, sourcesChecked, sourcesFai
   const carried = [];
   const pendings = db.prepare("SELECT * FROM watch_notifications WHERE watch_id=? AND kind='alert' AND status='pending' ORDER BY created_at, id").all(watchRow.id);
   for (const p of pendings) {
+    const originPayload = parsePayload(p);
     const offers = db.prepare(`SELECT o.*, ob.source AS ob_source, ob.checked_at AS ob_checked, ob.price_amount AS ob_price, ob.delivery_amount AS ob_delivery, ob.total_amount AS ob_total
       FROM watch_notification_offers o JOIN watch_observations ob ON ob.id=o.observation_id WHERE o.notification_id=? ORDER BY o.created_at, o.id`).all(p.id);
     for (const o of offers) {
@@ -548,6 +581,11 @@ function decideAlert(ctx, watchRow, runId, checkedAt, sourcesChecked, sourcesFai
           observation_id: o.observation_id, seller: o.seller, link: o.link, variant: o.variant, condition: o.condition,
           price_amount: o.ob_price, delivery_amount: o.ob_delivery, total_amount: o.ob_total,
           compared_amount: o.compared_amount, source: o.ob_source, checked_at: o.ob_checked,
+          _origin: {
+            checked_at: originPayload?.checked_at ?? o.ob_checked,
+            sources_checked: originPayload?.sources_checked ?? [o.ob_source],
+            sources_failed: originPayload?.sources_failed ?? [],
+          },
         });
       }
     }
@@ -579,16 +617,31 @@ function decideAlert(ctx, watchRow, runId, checkedAt, sourcesChecked, sourcesFai
   });
   const view = buildWatchView(db, db.prepare("SELECT * FROM watches WHERE id=?").get(watchRow.id));
   if (alertable.length) {
-    const alertObs = alertable.map(obsOffer);
+    const alertObs = dedupeOffers(alertable.map(obsOffer));
     const alertIdents = new Set(alertObs.map(offerIdentity));
     const extra = carried.filter((c) => !alertIdents.has(offerIdentity(c)));
-    const offers = sortOffers([...alertObs, ...extra]);
+    // Carried offers keep their own source/checked_at (per-offer in the
+    // payload and annotated in the text); the top-level attribution is
+    // this run's, which applies to the newly alertable offers.
+    const offers = sortOffers(dedupeOffers([...alertObs, ...extra]));
     const payload = makeAlertPayload(view, offers, checkedAt, sourcesChecked, sourcesFailed);
     return createNotification(ctx, { watchRow, watchView: view, kind: "alert", checkRunId: runId, payload, offers });
   }
   if (carried.length) {
-    const offers = sortOffers(carried);
-    const payload = makeAlertPayload(view, offers, offers[0].checked_at ?? checkedAt, sourcesChecked, sourcesFailed);
+    const offers = sortOffers(dedupeOffers(carried));
+    // Pending survives unchanged: reuse the original payload's
+    // checked_at/source lists, never this run's. This run may have
+    // failed the very source the carried offer was found at.
+    const origins = offers.map((o) => o._origin).filter(Boolean);
+    const originChecked = [...new Set(origins.map((o) => o.checked_at))];
+    const originSourcesChecked = [...new Set(origins.flatMap((o) => o.sources_checked || []))];
+    const originSourcesFailed = [...new Set(origins.flatMap((o) => o.sources_failed || []))];
+    const payload = makeAlertPayload(
+      view, offers,
+      originChecked[0] ?? offers[0].checked_at ?? checkedAt,
+      originSourcesChecked.length ? originSourcesChecked : sourcesChecked,
+      origins.length ? originSourcesFailed : sourcesFailed,
+    );
     return createNotification(ctx, { watchRow, watchView: view, kind: "alert", checkRunId: runId, payload, offers });
   }
   return null;
@@ -653,7 +706,7 @@ export function watchRecordCheck(ctx, { positionals, flags }) {
     }
   }
   const doc = parseCheckDocument(text);
-  const resolved = resolveWatchRef(ctx.db, positionals[0]);
+  const resolved = resolveWatchRef(ctx.db, positionals[0], { terminalFallback: true });
   const now = ctx.now();
   const checkedAt = doc.checkedAt ?? now;
   let result = null;
