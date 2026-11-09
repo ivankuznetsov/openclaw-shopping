@@ -397,3 +397,25 @@ test("v1 migration maps free-text condition and keeps R5-incomplete candidates a
   const ev = runSqliteChild("query", { db, sql: "SELECT COUNT(*) AS c FROM candidate_evidence" });
   assert.equal(ev.json.rows[0].c, 0);
 });
+
+test("v1 migration initializes chosen from an accepted decision", () => {
+  const cand = v1Candidate({ source: "Seller site" });
+  const decision = { id: "01ARZ3NDEKTSV4RRFFQ69G5FA9", item_id: V1_ITEM.id, candidate_id: cand.id, decision: "accepted", reason: null, created_at: "2026-01-01T00:01:00.000Z" };
+  const { db } = makeV1Store({ candidate_offers: [cand], decisions: [decision] });
+  assert.equal(runCli(["info"], { db }).status, 0);
+  const item = runCli(["item", "show", V1_ITEM.id], { db }).json.data.item;
+  assert.equal(item.chosen_candidate_id, cand.id);
+  assert.equal(runCli(["export"], { db }).status, 0, "migrated store exports consistently");
+});
+
+test("v1 migration orders offset decision timestamps by instant and stores canonical Z", () => {
+  const cand = v1Candidate({ source: "Seller site" });
+  // 11:00+02:00 is 09:00Z, earlier than the 10:00Z rejection despite text order.
+  const accepted = { id: "01ARZ3NDEKTSV4RRFFQ69G5FBA", item_id: V1_ITEM.id, candidate_id: cand.id, decision: "accepted", reason: null, created_at: "2026-01-01T11:00:00+02:00" };
+  const rejected = { id: "01ARZ3NDEKTSV4RRFFQ69G5FBB", item_id: V1_ITEM.id, candidate_id: cand.id, decision: "rejected", reason: "changed mind", created_at: "2026-01-01T10:00:00Z" };
+  const { db } = makeV1Store({ candidate_offers: [cand], decisions: [accepted, rejected] });
+  assert.equal(runCli(["info"], { db }).status, 0);
+  assert.equal(runCli(["item", "show", V1_ITEM.id], { db }).json.data.item.chosen_candidate_id, null);
+  const q = runSqliteChild("query", { db, sql: "SELECT created_at FROM decisions ORDER BY rowid" });
+  assert.deepEqual(q.json.rows, [{ created_at: "2026-01-01T09:00:00.000Z" }, { created_at: "2026-01-01T10:00:00.000Z" }]);
+});

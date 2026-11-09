@@ -591,3 +591,76 @@ test("import refusals for candidate and decision shapes write nothing", () => {
   const r5 = runCli(["import", nf], { db: path.join(dir, "t99.sqlite3") });
   assert.equal(r5.json.error.code, "newer_schema");
 });
+
+function v1Doc(dataExtra = {}) {
+  return {
+    format: "openclaw-shopping-export", format_version: 1, schema_version: 1,
+    exported_at: "2026-01-01T00:00:00.000Z",
+    data: {
+      lists: [{ id: "01ARZ3NDEKTSV4RRFFQ69G5FA1", name: "Wants", is_default: true, created_at: "2026-01-01T00:00:00.000Z", updated_at: "2026-01-01T00:00:00.000Z" }],
+      items: [{ id: "01ARZ3NDEKTSV4RRFFQ69G5FA2", list_id: "01ARZ3NDEKTSV4RRFFQ69G5FA1", title: "v1 item", kind: "need", status: "active", link: null, model: null, variant: null, condition: null, category: null, recipient: null, quantity: 1, notes: null, priority: "medium", shortlisted: false, budget: null, requirements: { must: [], prefer: [], avoid: [] }, purchase: null, created_at: "2026-01-01T00:00:00.000Z", updated_at: "2026-01-01T00:00:00.000Z" }],
+      candidate_offers: [], decisions: [], watches: [], order_references: [], todero_mappings: [],
+      ...dataExtra,
+    },
+  };
+}
+
+test("v1 documents with non-array collections refuse as invalid_input, never TypeError", () => {
+  const dir = makeTempDir();
+  for (const key of ["items", "candidate_offers", "decisions"]) {
+    const db = path.join(dir, `${key}.sqlite3`);
+    runCli(["info"], { db });
+    const file = path.join(dir, `${key}.json`);
+    fs.writeFileSync(file, JSON.stringify(v1Doc({ [key]: {} })));
+    const r = runCli(["import", file], { db });
+    assert.equal(r.status, 2, `${key}: ${r.stdout}`);
+    assert.equal(r.json.error.code, "invalid_input", key);
+    assert.ok(!/TypeError|not iterable/.test(r.json.error.message), `${key}: ${r.json.error.message}`);
+    assert.equal(runCli(["info"], { db }).json.data.counts.items, 0, `${key} untouched`);
+  }
+});
+
+test("v1 document import derives the chosen candidate from its accepted decision", () => {
+  const dir = makeTempDir();
+  const db = path.join(dir, "s.sqlite3");
+  const candId = "01ARZ3NDEKTSV4RRFFQ69G5FA3";
+  const doc = v1Doc({
+    candidate_offers: [{
+      id: candId, item_id: "01ARZ3NDEKTSV4RRFFQ69G5FA2", title: "legacy offer", model: null, variant: null,
+      condition: null, seller: "Seller", link: "https://example.invalid/offer", price_amount: "10", price_currency: "GBP",
+      delivery_amount: null, source: "Seller site", checked_at: "2026-01-01T00:00:00.000Z", notes: null,
+      created_at: "2026-01-01T00:00:00.000Z", updated_at: "2026-01-01T00:00:00.000Z",
+    }],
+    decisions: [{ id: "01ARZ3NDEKTSV4RRFFQ69G5FA4", item_id: "01ARZ3NDEKTSV4RRFFQ69G5FA2", candidate_id: candId, decision: "accepted", reason: null, created_at: "2026-01-01T00:01:00.000Z" }],
+  });
+  const file = path.join(dir, "v1.json");
+  fs.writeFileSync(file, JSON.stringify(doc));
+  assert.equal(runCli(["import", file], { db }).status, 0);
+  assert.equal(runCli(["item", "show", "v1 item"], { db }).json.data.item.chosen_candidate_id, candId);
+});
+
+test("import canonicalizes offset decision timestamps before latest-wins ordering", () => {
+  const dir = makeTempDir();
+  const source = path.join(dir, "src.sqlite3");
+  const item = runCli(["item", "add", "offset item"], { db: source }).json.data.item;
+  const cand = addCandidate(source, item.id, "Shop A", ["--model", "M1"]);
+  runCli(["decision", "add", item.id, "--decision", "accepted", "--candidate", cand.id], { db: source });
+  runCli(["decision", "add", item.id, "--decision", "rejected", "--candidate", cand.id, "--reason", "no"], { db: source });
+  const doc = runCli(["export"], { db: source }).json.data;
+  // 11:00+02:00 is 09:00Z: the acceptance is the earlier instant even though
+  // its text sorts after the 10:00Z rejection.
+  doc.data.decisions.find((d) => d.decision === "accepted").created_at = "2026-01-01T11:00:00+02:00";
+  doc.data.decisions.find((d) => d.decision === "rejected").created_at = "2026-01-01T10:00:00Z";
+  doc.data.items[0].chosen_candidate_id = null;
+  const file = path.join(dir, "offset.json");
+  fs.writeFileSync(file, JSON.stringify(doc));
+  const target = path.join(dir, "t.sqlite3");
+  runCli(["info"], { db: target });
+  const r = runCli(["import", file], { db: target });
+  assert.equal(r.status, 0, r.stdout);
+  assert.equal(runCli(["item", "show", item.id], { db: target }).json.data.item.chosen_candidate_id, null);
+  const exported = runCli(["export"], { db: target }).json.data;
+  assert.equal(exported.data.decisions.find((d) => d.decision === "accepted").created_at, "2026-01-01T09:00:00.000Z");
+  const listed = runCli(["decision", "list", item.id], { db: target }).json.data.decisions;
+  assert.equal(listed.find((d) => d.decision === "rejected").current, true);
+});

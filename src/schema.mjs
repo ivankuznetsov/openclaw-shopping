@@ -1,5 +1,6 @@
 import { CliError } from "./errors.mjs";
 import { createIdGenerator } from "./ids.mjs";
+import { canonicalTimestamp } from "./validate.mjs";
 
 export const CURRENT_SCHEMA_VERSION = 2;
 
@@ -147,6 +148,46 @@ function preflightV2(db) {
   return { candidates, decisions };
 }
 
+function blankToNull(value) {
+  if (value === null || value === undefined) return null;
+  return String(value).trim() === "" ? null : value;
+}
+
+function decisionTimeKey(row) {
+  return canonicalTimestamp(row.created_at) ?? (typeof row.created_at === "string" ? row.created_at : "");
+}
+
+// Derive items.chosen_candidate_id from the migrated (offer-scope) decisions
+// so the pointer agrees with them from the start, as recomputeChosenCandidate
+// would compute it: latest decision per candidate wins, newest acceptance
+// that is not rejected is chosen.
+function initializeChosenCandidates(db) {
+  const rows = db.prepare("SELECT *, rowid AS _rowid FROM decisions").all()
+    .sort((a, b) => {
+      const ka = decisionTimeKey(a);
+      const kb = decisionTimeKey(b);
+      return ka === kb ? a._rowid - b._rowid : (ka < kb ? -1 : 1);
+    });
+  const current = new Map();
+  for (const r of rows) current.set(`${r.item_id}|${r.candidate_id}`, r);
+  const accepted = [...current.values()]
+    .filter((r) => r.decision === "accepted")
+    .sort((a, b) => {
+      const ka = decisionTimeKey(a);
+      const kb = decisionTimeKey(b);
+      return ka === kb ? b._rowid - a._rowid : (ka < kb ? 1 : -1);
+    });
+  const chosenByItem = new Map();
+  for (const r of accepted) {
+    if (chosenByItem.has(r.item_id)) continue;
+    const candidate = db.prepare("SELECT item_id FROM candidate_offers WHERE id=?").get(r.candidate_id);
+    if (!candidate || candidate.item_id !== r.item_id) continue;
+    chosenByItem.set(r.item_id, r.candidate_id);
+  }
+  const update = db.prepare("UPDATE items SET chosen_candidate_id=? WHERE id=?");
+  for (const [itemId, candidateId] of chosenByItem) update.run(candidateId, itemId);
+}
+
 function upTo2(db) {
   const { candidates } = preflightV2(db);
   const idgen = createIdGenerator();
@@ -186,7 +227,7 @@ CREATE TABLE candidate_offers_v2 (
     const condText = r.condition === null || r.condition === undefined ? "" : String(r.condition).trim().toLowerCase();
     const condition = CANDIDATE_CONDITIONS.includes(condText) ? condText : "unknown";
     insertCandidate.run(
-      r.id, r.item_id, r.title ?? null, r.model ?? null, r.variant ?? null, condition,
+      r.id, r.item_id, blankToNull(r.title), blankToNull(r.model), blankToNull(r.variant), condition,
       r.seller ?? null, r.link ?? null,
       r.price_amount !== null ? canonicalMoneyText(r.price_amount) : null,
       r.price_currency !== null ? String(r.price_currency).trim().toUpperCase() : null,
@@ -249,6 +290,14 @@ CREATE INDEX decisions_item_id ON decisions(item_id);
   );
   for (const e of evidenceRows) insertEvidence.run(idgen(), e.candidate_id, e.label, e.url, 0, e.created_at);
   db.exec("ALTER TABLE items ADD COLUMN chosen_candidate_id TEXT REFERENCES candidate_offers(id) ON DELETE SET NULL");
+  // Stored decision timestamps must be canonical Z so text ordering (the
+  // latest-wins selection) equals instant ordering.
+  const updateDecisionTime = db.prepare("UPDATE decisions SET created_at=? WHERE id=?");
+  for (const r of db.prepare("SELECT id, created_at FROM decisions").all()) {
+    const canonical = canonicalTimestamp(r.created_at);
+    if (canonical !== null && canonical !== r.created_at) updateDecisionTime.run(canonical, r.id);
+  }
+  initializeChosenCandidates(db);
 }
 
 export const MIGRATIONS = [

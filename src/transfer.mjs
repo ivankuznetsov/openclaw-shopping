@@ -96,16 +96,35 @@ function validateMoneyPairField(value, table, field, rowId) {
   }
 }
 
+function decisionTimeKey(row) {
+  // Canonical Z form so text ordering equals instant ordering even when the
+  // document carries offset timestamps that have not been normalized yet.
+  return canonicalTimestamp(row.created_at) ?? (typeof row.created_at === "string" ? row.created_at : "");
+}
+
+function blankTextToNull(value) {
+  if (value === null || value === undefined) return null;
+  return typeof value === "string" && value.trim() === "" ? null : value;
+}
+
 function expectedChosenFor(itemId, candidatesById, docDecisions) {
   const ordered = docDecisions
     .map((r, index) => ({ ...r, _rowid: index }))
     .filter((r) => r.item_id === itemId)
-    .sort((a, b) => (a.created_at === b.created_at ? a._rowid - b._rowid : (a.created_at < b.created_at ? -1 : 1)));
+    .sort((a, b) => {
+      const ka = decisionTimeKey(a);
+      const kb = decisionTimeKey(b);
+      return ka === kb ? a._rowid - b._rowid : (ka < kb ? -1 : 1);
+    });
   const current = new Map();
   for (const r of ordered) current.set(decisionScopeKey(r), r);
   const accepted = [...current.values()]
     .filter((r) => r.scope === "offer" && r.decision === "accepted")
-    .sort((a, b) => (a.created_at === b.created_at ? b._rowid - a._rowid : (a.created_at < b.created_at ? 1 : -1)));
+    .sort((a, b) => {
+      const ka = decisionTimeKey(a);
+      const kb = decisionTimeKey(b);
+      return ka === kb ? b._rowid - a._rowid : (ka < kb ? 1 : -1);
+    });
   for (const r of accepted) {
     const candidate = candidatesById.get(r.candidate_id);
     if (!candidate || candidate.item_id !== itemId) continue;
@@ -119,8 +138,12 @@ function migrateV1Document(doc) {
   if (!doc || typeof doc !== "object" || doc.schema_version !== 1) return doc;
   const data = doc.data;
   if (!data || typeof data !== "object") return doc;
-  for (const it of data.items || []) {
-    if (isPlainObject(it) && it.chosen_candidate_id === undefined) it.chosen_candidate_id = null;
+  // Collection shapes are validated before any iteration: a non-array
+  // collection is an invalid_input refusal, never a TypeError.
+  for (const key of ["items", "candidate_offers", "decisions"]) {
+    if (data[key] !== undefined && !Array.isArray(data[key])) {
+      badImport(`import field data.${key} must be an array`, { field: `data.${key}` });
+    }
   }
   const legacyConditions = new Set(CANDIDATE_CONDITIONS);
   data.candidate_offers = (data.candidate_offers || []).map((r) => {
@@ -141,7 +164,7 @@ function migrateV1Document(doc) {
       : "unknown";
     const evidence = r.source && r.link ? [{ label: String(r.source), url: String(r.link) }] : [];
     return {
-      id: r.id, item_id: r.item_id, title: r.title ?? null, model: r.model ?? null, variant: r.variant ?? null,
+      id: r.id, item_id: r.item_id, title: blankTextToNull(r.title), model: blankTextToNull(r.model), variant: blankTextToNull(r.variant),
       condition, seller: r.seller ?? null, link: r.link ?? null, price, delivery,
       availability: "unknown", pros: [], cons: [], unknowns: [], evidence,
       notes: r.notes ?? null, checked_at: r.checked_at ?? null, archived: false, history: [],
@@ -152,6 +175,16 @@ function migrateV1Document(doc) {
     id: r.id, item_id: r.item_id, candidate_id: r.candidate_id ?? null, scope: "offer",
     model: null, variant: null, decision: r.decision, reason: r.reason ?? null, created_at: r.created_at,
   } : r));
+  // v1 items have no chosen pointer; derive it from the migrated decisions
+  // so it agrees with them instead of defaulting to null.
+  const candidatesById = new Map();
+  for (const c of data.candidate_offers) if (isPlainObject(c) && c.id !== undefined) candidatesById.set(c.id, c);
+  const plainDecisions = data.decisions.filter((r) => isPlainObject(r));
+  for (const it of data.items || []) {
+    if (isPlainObject(it) && it.chosen_candidate_id === undefined) {
+      it.chosen_candidate_id = expectedChosenFor(it.id, candidatesById, plainDecisions);
+    }
+  }
   return { ...doc, schema_version: 2, data };
 }
 
@@ -190,6 +223,13 @@ function validateTimestampField(v, table, field) {
   if (typeof v !== "string" || !v || Number.isNaN(Date.parse(v))) {
     badImport(`${table}.${field} must be an ISO timestamp string`, { table, field });
   }
+}
+function validateAndCanonicalizeTimestamp(row, table, field) {
+  validateTimestampField(row[field], table, field);
+  // Normalize offset instants to canonical Z before any ordering or insert,
+  // so text order equals instant order (latest-decision selection sorts text).
+  const canonical = canonicalTimestamp(row[field]);
+  if (canonical !== null) row[field] = canonical;
 }
 function validateUlidField(v, table, field) {
   if (!isUlid(v)) badImport(`${table}.${field} must be a ULID`, { table, field });
@@ -234,8 +274,8 @@ function validateDocument(doc) {
       badImport("lists.is_default must be a boolean", { table: "lists", field: "is_default" });
     }
     if (l.is_default) defaults++;
-    validateTimestampField(l.created_at, "lists", "created_at");
-    validateTimestampField(l.updated_at, "lists", "updated_at");
+    validateAndCanonicalizeTimestamp(l, "lists", "created_at");
+    validateAndCanonicalizeTimestamp(l, "lists", "updated_at");
   }
   if (defaults > 1) badImport("import document has more than one default list", { table: "lists", field: "is_default" });
   // Items
@@ -254,12 +294,13 @@ function validateDocument(doc) {
     if (it.quantity !== undefined) validateQuantity(it.quantity);
     for (const f of ["link", "model", "variant", "condition", "category", "recipient", "notes"]) {
       validateOptTextField(it[f], "items", f);
+      it[f] = blankTextToNull(it[f]);
     }
     if (it.shortlisted !== undefined && typeof it.shortlisted !== "boolean" && it.shortlisted !== 0 && it.shortlisted !== 1) {
       badImport("items.shortlisted must be a boolean", { table: "items", field: "shortlisted" });
     }
-    validateTimestampField(it.created_at, "items", "created_at");
-    validateTimestampField(it.updated_at, "items", "updated_at");
+    validateAndCanonicalizeTimestamp(it, "items", "created_at");
+    validateAndCanonicalizeTimestamp(it, "items", "updated_at");
     if (it.budget !== null && it.budget !== undefined) {
       if (!isPlainObject(it.budget)) badImport("item budget must be an object or null", { table: "items", field: "budget" });
       if (!it.budget.amount || !it.budget.currency) badImport("item budget needs amount and currency", { table: "items", field: "budget" });
@@ -305,14 +346,17 @@ function validateDocument(doc) {
     candidatesById.set(r.id, r);
     validateUlidField(r.item_id, "candidate_offers", "item_id");
     if (!itemIds.has(r.item_id)) fail("item_id", "candidate_offers row references an item absent from the document");
-    for (const f of ["title", "model", "variant", "notes"]) validateOptTextField(r[f], "candidate_offers", f);
+    for (const f of ["title", "model", "variant", "notes"]) {
+      validateOptTextField(r[f], "candidate_offers", f);
+      r[f] = blankTextToNull(r[f]);
+    }
     if (typeof r.seller !== "string" || !r.seller.trim()) fail("seller", "candidate_offers.seller must be a non-empty string");
     if (typeof r.link !== "string" || !r.link.trim()) fail("link", "candidate_offers.link must be a non-empty string");
     const checked = canonicalTimestamp(r.checked_at);
     if (checked === null) fail("checked_at", "candidate_offers.checked_at must be a full ISO-8601 instant with a Z or offset suffix");
     r.checked_at = checked;
-    validateTimestampField(r.created_at, "candidate_offers", "created_at");
-    validateTimestampField(r.updated_at, "candidate_offers", "updated_at");
+    validateAndCanonicalizeTimestamp(r, "candidate_offers", "created_at");
+    validateAndCanonicalizeTimestamp(r, "candidate_offers", "updated_at");
     if (!CANDIDATE_CONDITIONS.includes(r.condition)) fail("condition", "candidate_offers.condition is not a valid value");
     if (!CANDIDATE_AVAILABILITIES.includes(r.availability)) fail("availability", "candidate_offers.availability is not a valid value");
     for (const f of ["price", "delivery"]) {
@@ -363,8 +407,11 @@ function validateDocument(doc) {
     if (!itemIds.has(r.item_id)) fail("item_id", "decisions row references an item absent from the document");
     if (!["offer", "product"].includes(r.scope)) fail("scope", "decisions.scope is not a valid value");
     if (!["accepted", "rejected"].includes(r.decision)) fail("decision", "decisions.decision is not a valid value");
-    for (const f of ["model", "variant", "reason"]) validateOptTextField(r[f], "decisions", f);
-    validateTimestampField(r.created_at, "decisions", "created_at");
+    for (const f of ["model", "variant", "reason"]) {
+      validateOptTextField(r[f], "decisions", f);
+      r[f] = blankTextToNull(r[f]);
+    }
+    validateAndCanonicalizeTimestamp(r, "decisions", "created_at");
     if (r.scope === "offer") {
       if (!r.candidate_id || !candidatesById.has(r.candidate_id)) fail("candidate_id", "decisions row references a candidate absent from the document");
       if (candidatesById.get(r.candidate_id).item_id !== r.item_id) fail("candidate_id", "decisions candidate belongs to a different item");
@@ -398,8 +445,8 @@ function validateDocument(doc) {
       if (seen.has(r.id)) badImport(`duplicate ${t} id ${r.id}`, { table: t, field: "id" });
       seen.add(r.id);
       if (r.item_id !== null && r.item_id !== undefined) validateUlidField(r.item_id, t, "item_id");
-      validateTimestampField(r.created_at, t, "created_at");
-      if (RESERVED_COLUMNS[t].includes("updated_at")) validateTimestampField(r.updated_at, t, "updated_at");
+      validateAndCanonicalizeTimestamp(r, t, "created_at");
+      if (RESERVED_COLUMNS[t].includes("updated_at")) validateAndCanonicalizeTimestamp(r, t, "updated_at");
       for (const cf of ["price_currency", "target_currency"]) {
         if (r[cf] !== null && r[cf] !== undefined) validateCurrency(r[cf], `${t}.${cf}`);
       }
