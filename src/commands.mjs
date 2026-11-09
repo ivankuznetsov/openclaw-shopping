@@ -437,8 +437,8 @@ export function autoUnknownsFor(fields) {
   if (!fields.price) out.push("price not confirmed");
   if (!fields.delivery) out.push("delivery cost not confirmed");
   if (fields.availability === "unknown") out.push("availability not confirmed");
-  if (fields.model === null || fields.model === undefined) out.push("exact model not confirmed");
-  if (fields.variant === null || fields.variant === undefined) out.push("exact variant not confirmed");
+  if (fields.model === null || fields.model === undefined || String(fields.model).trim() === "") out.push("exact model not confirmed");
+  if (fields.variant === null || fields.variant === undefined || String(fields.variant).trim() === "") out.push("exact variant not confirmed");
   if (fields.condition === "unknown") out.push("condition not confirmed");
   return out;
 }
@@ -637,11 +637,17 @@ export function candidateAdd(ctx, { positionals, flags }) {
       return { id, created: true };
     }
     const target = matches[0];
+    // The previous observation's check time is evidence: if a legacy row
+    // never recorded one, refuse rather than inventing it from created_at.
+    const previousCheckedAt = canonicalTimestamp(target.checked_at);
+    if (previousCheckedAt === null) {
+      invalid(`candidate ${target.id} has no recorded checked_at for its current observation; repair it first with candidate edit --checked-at <instant> (supplying any other missing seller/link/evidence), then re-record`);
+    }
     // Retain the previous observation before applying the new one.
     ctx.db.prepare("INSERT INTO candidate_observations(id,candidate_id,price_amount,price_currency,delivery_amount,delivery_currency,checked_at,created_at) VALUES (?,?,?,?,?,?,?,?)")
       .run(ctx.idgen(), target.id, target.price_amount ?? null, target.price_currency ?? null,
         target.delivery_amount ?? null, target.delivery_currency ?? null,
-        canonicalTimestamp(target.checked_at) ?? target.created_at, ts);
+        previousCheckedAt, ts);
     // A re-record is a new observation: omitted volatile facts become unknown.
     const fields = {
       title: supplied.title !== undefined ? supplied.title : (target.title ?? null),
@@ -663,6 +669,11 @@ export function candidateAdd(ctx, { positionals, flags }) {
     const baseUnknowns = userUnknowns !== undefined ? userUnknowns : pointsFor(ctx.db, target.id).unknowns;
     setPoints(ctx, target.id, "unknown", applyAutoUnknowns(baseUnknowns, fields));
     setEvidence(ctx, target.id, evidence);
+    // A re-record can change the model/variant a product decision matches
+    // on, so the chosen pointer must be re-derived (as in candidateEdit).
+    if (fields.model !== (target.model ?? null) || fields.variant !== (target.variant ?? null)) {
+      recomputeChosenCandidate(ctx.db, item.id);
+    }
     if (target.archived_at !== null && target.archived_at !== undefined) {
       warnings.push({ code: "archived_match", message: "re-record updated an archived candidate; it stays archived until unarchived", candidates: [{ id: target.id }] });
     }
@@ -1012,7 +1023,7 @@ function evaluateCandidates(db, itemRow, nowIso) {
       }
     }
     if (itemView.variant) {
-      if (view.variant === null) {
+      if (view.variant === null || String(view.variant).trim() === "") {
         violations.push({ code: "variant_unconfirmed", message: `item needs variant "${itemView.variant}" but the candidate variant is not confirmed` });
       } else if (String(view.variant).trim().toLowerCase() !== String(itemView.variant).trim().toLowerCase()) {
         violations.push({ code: "variant_mismatch", message: `candidate variant "${view.variant}" does not match item variant "${itemView.variant}"` });

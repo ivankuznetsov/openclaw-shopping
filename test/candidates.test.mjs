@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import path from "node:path";
 import test from "node:test";
-import { makeTempDir, runCli } from "./helpers.mjs";
+import { makeTempDir, runCli, runSqliteChild } from "./helpers.mjs";
 
 function freshDb() {
   return path.join(makeTempDir(), "s.sqlite3");
@@ -215,4 +215,64 @@ test("edit replace semantics, contradictions, and identity collision", () => {
   assert.equal(runCli(["candidate", "show", b.id], { db }).json.data.candidate.seller, "Shop B");
   assert.equal(runCli(["candidate", "edit", a.id, "--notes", "own tuple kept"], { db }).status, 0);
   assert.equal(runCli(["candidate", "show", "not-a-ulid"], { db }).status, 3);
+});
+
+test("blank --model/--variant are stored as null with canonical unknowns (add and edit)", () => {
+  const db = freshDb();
+  const item = seedItem(db);
+  const r = addCandidate(db, item.id, ["--model", "", "--variant", "  "]);
+  assert.equal(r.status, 0, r.stdout);
+  const c = r.json.data.candidate;
+  assert.equal(c.model, null);
+  assert.equal(c.variant, null);
+  assert.ok(c.unknowns.includes("exact model not confirmed"));
+  assert.ok(c.unknowns.includes("exact variant not confirmed"));
+  const withModel = runCli(["candidate", "edit", c.id, "--model", "XM5"], { db }).json.data.candidate;
+  assert.equal(withModel.model, "XM5");
+  assert.ok(!withModel.unknowns.includes("exact model not confirmed"));
+  const blanked = runCli(["candidate", "edit", c.id, "--model", " "], { db }).json.data.candidate;
+  assert.equal(blanked.model, null);
+  assert.ok(blanked.unknowns.includes("exact model not confirmed"));
+});
+
+test("re-record changing the model recomputes the chosen candidate", () => {
+  const db = freshDb();
+  const item = seedItem(db);
+  const c = addCandidate(db, item.id, ["--model", "ModelX"]).json.data.candidate;
+  assert.equal(runCli(["decision", "add", item.id, "--decision", "accepted", "--candidate", c.id], { db }).status, 0);
+  assert.equal(runCli(["item", "show", item.id], { db }).json.data.item.chosen_candidate_id, c.id);
+  assert.equal(runCli(["decision", "add", item.id, "--decision", "rejected", "--scope", "product", "--model", "ModelY", "--reason", "not that one"], { db }).status, 0);
+  const again = addCandidate(db, item.id, ["--model", "ModelY"]);
+  assert.equal(again.status, 0, again.stdout);
+  assert.equal(again.json.data.created, false);
+  assert.equal(again.json.data.candidate.model, "ModelY");
+  // The accepted offer is now under a standing product rejection.
+  assert.equal(runCli(["item", "show", item.id], { db }).json.data.item.chosen_candidate_id, null);
+  assert.equal(runCli(["export"], { db }).status, 0, "export stays consistent with decisions");
+});
+
+test("re-record of a legacy candidate with unknown checked_at requires repair, invents nothing", () => {
+  const db = freshDb();
+  const item = seedItem(db);
+  const legacyId = "01ARZ3NDEKTSV4RRFFQ69G5FB1";
+  const ins = runSqliteChild("insert-reserved", {
+    db, table: "candidate_offers",
+    row: {
+      id: legacyId, item_id: item.id, title: null, model: null, variant: null,
+      condition: "unknown", seller: "Shop A", link: "https://example.invalid/a",
+      price_amount: "50.00", price_currency: "GBP",
+      delivery_amount: null, delivery_currency: null, availability: "unknown", checked_at: null,
+      notes: null, archived_at: null,
+      created_at: "2026-01-01T00:00:00.000Z", updated_at: "2026-01-01T00:00:00.000Z",
+    },
+  });
+  assert.equal(ins.json.ok, true, JSON.stringify(ins.json));
+  const r = addCandidate(db, item.id, ["--price-amount", "45", "--price-currency", "GBP"]);
+  assert.equal(r.status, 2, r.stdout);
+  assert.equal(r.json.error.code, "invalid_input");
+  assert.ok(r.json.error.message.includes("candidate edit --checked-at"), r.json.error.message);
+  const shown = runCli(["candidate", "show", legacyId], { db }).json.data.candidate;
+  assert.deepEqual(shown.price, { amount: "50.00", currency: "GBP" });
+  assert.equal(shown.checked_at, null);
+  assert.deepEqual(shown.history, []);
 });

@@ -77,6 +77,10 @@ export function optionalText(value, label = "value") {
   if (value === undefined || value === null) return null;
   const s = String(value);
   if (s.length > 5000) invalid(`${label} is too long`);
+  // Blank text means "not confirmed", the same as omitting the field: store
+  // null, never "", so null checks (canonical unknowns, variant matching)
+  // see the unconfirmed state.
+  if (s.trim() === "") return null;
   return s;
 }
 
