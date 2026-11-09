@@ -49,6 +49,26 @@ item. Check that the agent:
 - with Shop signed out, carries on with web sources and says Shop was
   skipped, instead of stopping.
 
+## Optional: live price watch (manual, not a gate)
+
+In the scratch workspace, save a specific product with a model,
+variant, and budget, then ask for a price watch with an artificially
+high target (so a real offer should match). Check that:
+
+- the agent creates the watch active immediately and confirms back
+  the stored fields, defaults, frequency, and pause/stop help;
+- the shared automation exists: one automation named
+  `openclaw-shopping price watches` running every 6 hours. If the
+  host cannot manage automations from a skill, this is the one
+  documented manual setup step: create that automation by hand in
+  OpenClaw, running the scheduled-run workflow in `SKILL.md`, and
+  confirm the agent told you it was needed;
+- saying "check my watches now" records a real check
+  (`wants watch show` shows the last check) and, with the high
+  target, delivers a real alert message, then confirms delivery;
+- stopping the watch and running "check my watches now" again is
+  silent (no new check, no alert).
+
 ## Cleanup
 
 Delete the scratch workspace and its store file when finished.

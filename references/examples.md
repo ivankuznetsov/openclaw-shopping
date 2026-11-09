@@ -73,7 +73,17 @@ wants decision list "wireless earbuds"
 wants item resume "wireless earbuds"
 ```
 
-## 9. Export, then import into a fresh store
+## 9. Price watch: create, record a check, see the alert, pause
+
+```sh
+wants item add "Sony earbuds" --kind specific --model WF-1000XM5 --variant black --budget-amount 150 --budget-currency GBP
+wants watch add "Sony earbuds" --target-amount 120 --include-shipping
+wants watch record-check "Sony earbuds" --input-json '{"format":"openclaw-shopping-check","format_version":1,"sources":[{"source":"shop","outcome":"ok","offers":[{"seller":"Sound Shop","link":"https://example.invalid/earbuds-x","model":"WF-1000XM5","variant":"black","condition":"new","availability":"in_stock","price_amount":"115.00","price_currency":"GBP","delivery_amount":"5.00","total_amount":null}]}]}'
+wants watch notifications
+wants watch pause "Sony earbuds"
+```
+
+## 10. Export, then import into a fresh store
 
 ```sh
 wants export --out shopping-export.json
