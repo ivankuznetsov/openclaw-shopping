@@ -1,0 +1,194 @@
+import assert from "node:assert/strict";
+import path from "node:path";
+import test from "node:test";
+import { makeTempDir, runCli, runSqliteChild } from "./helpers.mjs";
+
+function dbSetup() {
+  const dir = makeTempDir();
+  const db = path.join(dir, "s.sqlite3");
+  const now = "2026-02-01T10:00:00.000Z";
+  const at = (args, when = now, extra = {}) => runCli(args, { db, env: { OPENCLAW_SHOPPING_NOW: when, ...extra } });
+  return { dir, db, at, now };
+}
+function addItem(at, title = "Sony headphones", extra = []) {
+  const r = at(["item", "add", title, "--kind", "specific", "--model", "WH-1000XM5", "--variant", "black", "--budget-amount", "200", "--budget-currency", "GBP", ...extra]);
+  assert.equal(r.status, 0, r.stdout);
+  return r.json.data.item;
+}
+function addWatch(at, ref, extra = []) {
+  const r = at(["watch", "add", ref, "--target-amount", "120", ...extra]);
+  assert.equal(r.status, 0, r.stdout);
+  return r.json.data.watch;
+}
+
+test("watch add: all flags round-trip; defaults; sources snapshot from candidate evidence", () => {
+  const { at, now } = dbSetup();
+  const item = addItem(at);
+  const cand = at(["candidate", "add", item.id, "--seller", "ShopA", "--link", "https://example.invalid/a", "--checked-at", now, "--evidence", "shop|https://example.invalid/a"]);
+  assert.equal(cand.status, 0, cand.stdout);
+  const w = addWatch(at, item.id, ["--include-shipping", "--condition", "new", "--condition", "used", "--frequency", "12h", "--expires-at", "2026-03-01T00:00:00Z", "--destination", "#general", "--exclude-seller", "BadSeller"]);
+  assert.equal(w.status, "active");
+  assert.deepEqual(w.target, { amount: "120.00", currency: "GBP" }); // currency from item budget
+  assert.equal(w.include_shipping, true);
+  assert.deepEqual(w.conditions, ["new", "used"]);
+  assert.deepEqual(w.sources.include, ["shop"]);
+  assert.deepEqual(w.sources.exclude_sellers, ["BadSeller"]);
+  assert.equal(w.frequency, "12h");
+  assert.equal(w.expires_at, "2026-03-01T00:00:00.000Z");
+  assert.equal(w.destination, "#general");
+  assert.equal(w.next_due_at, now);
+  assert.equal(w.model, "WH-1000XM5");
+  assert.equal(w.variant, "black");
+  const w2 = addWatch(at, item.id);
+  assert.deepEqual(w2.conditions, ["new"]);
+  assert.equal(w2.frequency, "daily");
+  assert.equal(w2.include_shipping, false);
+  assert.equal(w2.expires_at, null);
+});
+
+test("watch add blockers write nothing", () => {
+  const { at } = dbSetup();
+  const item = addItem(at);
+  const noVariant = at(["item", "add", "no variant item", "--kind", "specific", "--model", "M1", "--budget-amount", "10", "--budget-currency", "GBP"]).json.data.item;
+  const noModel = at(["item", "add", "no model item", "--kind", "specific", "--variant", "red", "--budget-amount", "10", "--budget-currency", "GBP"]).json.data.item;
+  const need = at(["item", "add", "headphones", "--variant", "black"]).json.data.item; // kind need default
+  const noBudget = at(["item", "add", "no budget", "--kind", "specific", "--model", "M2", "--variant", "x"]).json.data.item;
+  const cases = [
+    [["watch", "add", item.id], "missing target"],
+    [["watch", "add", noVariant.id, "--target-amount", "5"], "missing variant"],
+    [["watch", "add", noModel.id, "--target-amount", "5"], "missing model"],
+    [["watch", "add", need.id, "--target-amount", "5", "--model", "X"], "need kind"],
+    [["watch", "add", noBudget.id, "--target-amount", "5"], "missing currency"],
+  ];
+  for (const [args, label] of cases) {
+    const r = at(args);
+    assert.equal(r.status, 2, `${label}: ${r.stdout}`);
+    assert.equal(r.json.error.code, "invalid_input", label);
+  }
+  assert.equal(at(["watch", "list", "--status", "all"]).json.data.watches.length, 0);
+  // purchased / archived
+  at(["item", "purchase", item.id]);
+  assert.equal(at(["watch", "add", item.id, "--target-amount", "5"]).json.error.code, "invalid_input");
+  const item2 = addItem(at, "Another product");
+  at(["item", "archive", item2.id]);
+  assert.equal(at(["watch", "add", item2.id, "--target-amount", "5"]).json.error.code, "invalid_input");
+});
+
+test("multiple watches coexist; title resolution ambiguous; item add creates no watch", () => {
+  const { at } = dbSetup();
+  const item = addItem(at);
+  assert.equal(at(["watch", "list", "--status", "all"]).json.data.watches.length, 0);
+  const w1 = addWatch(at, item.id);
+  const byTitle = at(["watch", "show", "Sony headphones"]);
+  assert.equal(byTitle.status, 0, byTitle.stdout);
+  assert.equal(byTitle.json.data.watch.id, w1.id);
+  addWatch(at, item.id, ["--target-amount", "100"]);
+  const amb = at(["watch", "show", "Sony headphones"]);
+  assert.equal(amb.status, 4, amb.stdout);
+  assert.equal(amb.json.error.code, "ambiguous");
+  assert.equal(amb.json.error.details.candidates.length, 2);
+  assert.equal(at(["watch", "list"]).json.data.watches.length, 2);
+  assert.equal(at(["watch", "list", "--item", item.id]).json.data.watches.length, 2);
+});
+
+test("watch list defaults hide stopped; edit merges and bumps generation selectively", () => {
+  const { at } = dbSetup();
+  const item = addItem(at);
+  const w = addWatch(at, item.id, ["--expires-at", "2026-03-01T00:00:00Z", "--destination", "#a"]);
+  let r = at(["watch", "edit", w.id, "--destination", "#b"]);
+  assert.equal(r.json.data.watch.alert_generation, 0);
+  assert.equal(r.json.data.watch.destination, "#b");
+  r = at(["watch", "edit", w.id, "--target-amount", "110"]);
+  assert.deepEqual(r.json.data.watch.target, { amount: "110.00", currency: "GBP" });
+  assert.equal(r.json.data.watch.alert_generation, 1);
+  r = at(["watch", "edit", w.id, "--clear-expires-at"]);
+  assert.equal(r.json.data.watch.expires_at, null);
+  assert.equal(r.json.data.watch.alert_generation, 1);
+  assert.equal(at(["watch", "edit", w.id, "--include-shipping", "--exclude-shipping"]).status, 2);
+  at(["watch", "stop", w.id]);
+  assert.equal(at(["watch", "list"]).json.data.watches.length, 0);
+  assert.equal(at(["watch", "list", "--status", "all"]).json.data.watches.length, 1);
+  const e = at(["watch", "edit", w.id, "--target-amount", "90"]);
+  assert.equal(e.status, 5, e.stdout);
+  assert.equal(e.json.error.code, "watch_not_active");
+});
+
+test("pause/resume/stop transitions, changed flags, stop terminal", () => {
+  const { at, now } = dbSetup();
+  const item = addItem(at);
+  const w = addWatch(at, item.id);
+  let r = at(["watch", "pause", w.id]);
+  assert.equal(r.json.data.changed, true);
+  assert.equal(r.json.data.watch.status, "paused");
+  r = at(["watch", "pause", w.id]);
+  assert.equal(r.json.data.changed, false);
+  const later = "2026-02-02T10:00:00.000Z";
+  r = at(["watch", "resume", w.id], later);
+  assert.equal(r.json.data.changed, true);
+  assert.equal(r.json.data.watch.next_due_at, later);
+  r = at(["watch", "stop", w.id]);
+  assert.equal(r.json.data.watch.stop_reason, "user");
+  const bad = at(["watch", "resume", w.id]);
+  assert.equal(bad.status, 5);
+  assert.equal(bad.json.error.code, "watch_not_active");
+  assert.ok(now);
+});
+
+test("watch due: only active overdue; expiry sweep once; legacy incomplete skipped everywhere", () => {
+  const { at, db, now } = dbSetup();
+  const item = addItem(at);
+  const w = addWatch(at, item.id, ["--expires-at", "2026-02-01T12:00:00Z"]);
+  const w2 = addWatch(at, item.id, ["--target-amount", "90"]);
+  at(["watch", "pause", w2.id]);
+  let due = at(["watch", "due"]);
+  assert.deepEqual(due.json.data.due.map((x) => x.id), [w.id]);
+  assert.deepEqual(due.json.data.expired, []);
+  // legacy incomplete row, past expiry, off-enum frequency
+  runSqliteChild("insert-reserved", {
+    db, table: "watches",
+    row: {
+      id: "01ARZ3NDEKTSV4RRFFQ69G5FC1", item_id: item.id, target_amount: null, target_currency: null,
+      include_shipping: null, acceptable_condition: "not json!!", sources: "{oops", frequency: "hourly",
+      expires_at: "2026-01-01T00:00:00.000Z", notification_destination: null, status: "active",
+      created_at: now, updated_at: now,
+    },
+  });
+  due = at(["watch", "due"], "2026-02-01T13:00:00.000Z");
+  assert.deepEqual(due.json.data.expired, [w.id]);
+  assert.equal(at(["watch", "show", w.id]).json.data.watch.status, "expired");
+  const notes = at(["watch", "notifications", "--status", "all"]).json.data.notifications;
+  assert.equal(notes.filter((n) => n.kind === "expired").length, 1);
+  due = at(["watch", "due"], "2026-02-01T14:00:00.000Z");
+  assert.deepEqual(due.json.data.expired, []);
+  assert.equal(at(["watch", "notifications", "--status", "all"]).json.data.notifications.filter((n) => n.kind === "expired").length, 1);
+  const legacy = at(["watch", "show", "01ARZ3NDEKTSV4RRFFQ69G5FC1"]);
+  assert.equal(legacy.json.data.watch.status, "active"); // untouched by sweep
+});
+
+test("purchase and archive auto-stop with reason; stopped untouched; list delete archive-items scoped", () => {
+  const { at } = dbSetup();
+  const item = addItem(at);
+  const wA = addWatch(at, item.id);
+  const wB = addWatch(at, item.id, ["--target-amount", "90"]);
+  at(["watch", "stop", wB.id]);
+  at(["item", "purchase", item.id]);
+  let s = at(["watch", "show", wA.id]).json.data.watch;
+  assert.equal(s.status, "stopped");
+  assert.equal(s.stop_reason, "purchased");
+  assert.equal(at(["watch", "show", wB.id]).json.data.watch.stop_reason, "user");
+  const item2 = addItem(at, "Second product");
+  const wC = addWatch(at, item2.id);
+  at(["item", "archive", item2.id]);
+  s = at(["watch", "show", wC.id]).json.data.watch;
+  assert.equal(s.stop_reason, "archived");
+  // list delete --archive-items: purchased item's (hand-revived) watch untouched
+  const list = at(["list", "create", "Temp"]).json.data.list;
+  const item3 = addItem(at, "Third product", ["--list", "Temp"]);
+  const wD = addWatch(at, item3.id);
+  const item4 = addItem(at, "Fourth product", ["--list", "Temp"]);
+  const wE = addWatch(at, item4.id);
+  at(["item", "purchase", item4.id]); // stops wE as purchased
+  at(["list", "delete", list.id, "--archive-items"]);
+  assert.equal(at(["watch", "show", wD.id]).json.data.watch.stop_reason, "archived");
+  assert.equal(at(["watch", "show", wE.id]).json.data.watch.stop_reason, "purchased");
+});

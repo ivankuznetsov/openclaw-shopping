@@ -62,7 +62,7 @@ export function itemStorageForm(db, row) {
   return rest;
 }
 
-function txn(db, fn) {
+export function txn(db, fn) {
   try {
     db.exec("BEGIN IMMEDIATE");
   } catch (e) {
@@ -85,6 +85,20 @@ function txn(db, fn) {
       throw new CliError("name_exists", "a list with that name already exists");
     }
     throw e;
+  }
+}
+
+// Stop active/paused watches for items (purchase/archive) and invalidate
+// their queued alert/failing notifications. SQL only: commands.mjs must
+// not import watches.mjs (watches.mjs imports txn from here).
+export function stopWatchesForItems(db, itemIds, reason, ts) {
+  for (const itemId of itemIds) {
+    const ids = db.prepare("SELECT id FROM watches WHERE item_id=? AND status IN ('active','paused')").all(itemId).map((r) => r.id);
+    if (!ids.length) continue;
+    db.prepare("UPDATE watches SET status='stopped', stop_reason=?, updated_at=? WHERE item_id=? AND status IN ('active','paused')").run(reason, ts, itemId);
+    for (const wid of ids) {
+      db.prepare("UPDATE watch_notifications SET status='superseded' WHERE watch_id=? AND status='pending' AND kind IN ('alert','failing')").run(wid);
+    }
   }
 }
 
@@ -194,7 +208,9 @@ export function listDelete(ctx, { positionals, flags }) {
       ctx.db.prepare("UPDATE items SET list_id=?, updated_at=? WHERE list_id=?").run(moveTarget.id, ctx.now(), list.id);
     } else if (count > 0 && flags["archive-items"]) {
       const def = getDefaultList(ctx.db);
+      const transitioning = ctx.db.prepare("SELECT id FROM items WHERE list_id=? AND status='active'").all(list.id).map((r) => r.id);
       ctx.db.prepare("UPDATE items SET status='archived', updated_at=? WHERE list_id=? AND status='active'").run(ctx.now(), list.id);
+      stopWatchesForItems(ctx.db, transitioning, "archived", ctx.now());
       ctx.db.prepare("UPDATE items SET list_id=?, updated_at=? WHERE list_id=?").run(def.id, ctx.now(), list.id);
     }
     ctx.db.prepare("DELETE FROM lists WHERE id=?").run(list.id);
@@ -346,6 +362,7 @@ export function itemArchive(ctx, { positionals }) {
   if (changed) {
     txn(ctx.db, () => {
       ctx.db.prepare("UPDATE items SET status='archived', updated_at=? WHERE id=?").run(ctx.now(), row.id);
+      stopWatchesForItems(ctx.db, [row.id], "archived", ctx.now());
     });
   }
   const fresh = ctx.db.prepare("SELECT * FROM items WHERE id=?").get(row.id);
@@ -389,6 +406,7 @@ export function itemPurchase(ctx, { positionals, flags }) {
     const where = suppliedWhere !== undefined ? suppliedWhere : (hasPriorPurchase ? current.purchase_where : null);
     ctx.db.prepare("UPDATE items SET status='purchased', purchase_date=?, purchase_amount=?, purchase_currency=?, purchase_where=?, updated_at=? WHERE id=?")
       .run(purchaseDate, amount, currency, where ?? null, ctx.now(), row.id);
+    stopWatchesForItems(ctx.db, [row.id], "purchased", ctx.now());
   });
   const fresh = ctx.db.prepare("SELECT * FROM items WHERE id=?").get(row.id);
   return { data: { item: buildItemView(ctx.db, fresh) } };
