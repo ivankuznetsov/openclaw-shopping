@@ -371,6 +371,8 @@ test("v1 migration preflight aborts each unrestorable shape with typed error", (
     ["null decision item", { decisions: [{ id: "01ARZ3NDEKTSV4RRFFQ69G5FA6", item_id: null, candidate_id: null, decision: "accepted", reason: null, created_at: "2026-01-01T00:01:00.000Z" }] }, "decisions", "item_id"],
     ["null decision candidate", { decisions: [{ id: "01ARZ3NDEKTSV4RRFFQ69G5FA7", item_id: V1_ITEM.id, candidate_id: null, decision: "accepted", reason: null, created_at: "2026-01-01T00:01:00.000Z" }] }, "decisions", "candidate_id"],
     ["reasonless rejection", { candidate_offers: [v1Candidate()], decisions: [{ id: "01ARZ3NDEKTSV4RRFFQ69G5FA8", item_id: V1_ITEM.id, candidate_id: "01ARZ3NDEKTSV4RRFFQ69G5FA3", decision: "rejected", reason: null, created_at: "2026-01-01T00:01:00.000Z" }] }, "decisions", "reason"],
+    ["cross-item decision", { items: [V1_ITEM, { ...V1_ITEM, id: "01ARZ3NDEKTSV4RRFFQ69G5FBC", title: "other item" }], candidate_offers: [v1Candidate()], decisions: [{ id: "01ARZ3NDEKTSV4RRFFQ69G5FBD", item_id: "01ARZ3NDEKTSV4RRFFQ69G5FBC", candidate_id: "01ARZ3NDEKTSV4RRFFQ69G5FA3", decision: "rejected", reason: "no", created_at: "2026-01-01T00:01:00.000Z" }] }, "decisions", "candidate_id"],
+    ["loose decision timestamp", { candidate_offers: [v1Candidate()], decisions: [{ id: "01ARZ3NDEKTSV4RRFFQ69G5FBE", item_id: V1_ITEM.id, candidate_id: "01ARZ3NDEKTSV4RRFFQ69G5FA3", decision: "rejected", reason: "no", created_at: "Jan 2, 2026 10:00:00 GMT" }] }, "decisions", "created_at"],
   ];
   for (const [label, rows, table, field] of shapes) {
     const { dir, db } = makeV1Store(rows);

@@ -136,11 +136,18 @@ function preflightV2(db) {
     ["candidate_offers", "delivery_amount", candidates.filter((r) => r.delivery_amount !== null)],
   ];
   const decisions = db.prepare("SELECT * FROM decisions").all();
+  const candidateById = new Map(candidates.map((r) => [r.id, r]));
   checks.push(
     ["decisions", "item_id", decisions.filter((r) => !r.item_id || !itemIds.has(r.item_id))],
     ["decisions", "candidate_id", decisions.filter((r) => !r.candidate_id || !candidateIds.has(r.candidate_id))],
+    // A cross-item decision is unrestorable: decisions are append-only, so no
+    // post-migration edit can re-home it, and export would refuse the store.
+    ["decisions", "candidate_id", decisions.filter((r) => r.candidate_id && candidateById.has(r.candidate_id) && candidateById.get(r.candidate_id).item_id !== r.item_id)],
     ["decisions", "decision", decisions.filter((r) => r.decision === null)],
     ["decisions", "reason", decisions.filter((r) => r.decision === "rejected" && (r.reason === null || String(r.reason).trim() === ""))],
+    // Loose (non-ISO) decision timestamps cannot be canonicalized to Z, so
+    // text ordering would no longer equal instant ordering after migration.
+    ["decisions", "created_at", decisions.filter((r) => canonicalTimestamp(r.created_at) === null)],
   );
   for (const [table, field, rows] of checks) {
     if (rows.length) preflightAbort(table, field, rows.map((r) => r.id));
