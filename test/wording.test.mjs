@@ -71,24 +71,55 @@ test("compare, resume, and help output carry sources_checked and no banned phras
   assert.equal(containsForbidden(help.stdout), null);
 });
 
+// The exact sanctioned process-spawn match set: every line in src/ or bin/
+// matching the spawn pattern must be one of these lines, verbatim. Any
+// additional call — even inside src/sqlite.mjs — fails the guard.
+const SPAWN_PATTERN = /child_process|execFile|spawn/i;
+const SPAWN_ALLOWLIST = [
+  'src/sqlite.mjs:import { spawnSync as realSpawnSync } from "node:child_process";',
+  "src/sqlite.mjs:const spawnSyncImpl = opts.spawnSyncImpl || realSpawnSync;",
+  "src/sqlite.mjs:const result = spawnSyncImpl(",
+  'src/sqlite.mjs:error: { code: "internal", message: `sqlite re-exec failed to spawn: ${code}` },',
+];
+
+function spawnMatches(rel, src) {
+  return src.split("\n")
+    .filter((line) => SPAWN_PATTERN.test(line))
+    .map((line) => `${rel}:${line.trim()}`);
+}
+
+function spawnViolations(entries) {
+  const seen = new Map();
+  for (const [rel, src] of entries) {
+    for (const m of spawnMatches(rel, src)) seen.set(m, (seen.get(m) || 0) + 1);
+  }
+  const out = [];
+  for (const m of [...SPAWN_ALLOWLIST]) {
+    const count = seen.get(m) || 0;
+    if (count === 0) out.push(`missing sanctioned spawn line: ${m}`);
+    if (count > 1) out.push(`sanctioned spawn line appears ${count} times: ${m}`);
+    seen.delete(m);
+  }
+  for (const m of seen.keys()) out.push(`unexpected process-spawn line: ${m}`);
+  return out;
+}
+
+test("negative control: an added spawn call inside sqlite.mjs is rejected", () => {
+  const sqliteSrc = fs.readFileSync(path.join(REPO, "src", "sqlite.mjs"), "utf8");
+  const poisoned = `${sqliteSrc}\nrealSpawnSync('shop', []);\n`;
+  const violations = spawnViolations([[path.join("src", "sqlite.mjs"), poisoned]]);
+  assert.equal(violations.length, 1);
+  assert.ok(violations[0].includes("realSpawnSync('shop', [])"), violations[0]);
+  assert.deepEqual(spawnViolations([[path.join("src", "sqlite.mjs"), sqliteSrc]]), []);
+});
+
 test("the CLI never invokes external programs beyond the sqlite self re-exec", () => {
   const files = [
     ...walk(path.join(REPO, "src")),
     ...walk(path.join(REPO, "bin")),
   ].filter((f) => f.endsWith(".mjs"));
-  const pattern = /child_process|execFile|spawn/;
-  const matches = [];
-  for (const f of files) {
-    const rel = path.relative(REPO, f);
-    const src = fs.readFileSync(f, "utf8");
-    src.split("\n").forEach((line, i) => {
-      if (pattern.test(line)) matches.push(`${rel}:${i + 1}`);
-    });
-  }
-  for (const m of matches) {
-    assert.ok(m.startsWith(path.join("src", "sqlite.mjs")), `unexpected process-spawn token at ${m}`);
-  }
-  assert.ok(matches.length >= 1, "the sqlite re-exec import is the sanctioned exception");
+  const entries = files.map((f) => [path.relative(REPO, f), fs.readFileSync(f, "utf8")]);
+  assert.deepEqual(spawnViolations(entries), []);
   const sqliteSrc = fs.readFileSync(path.join(REPO, "src", "sqlite.mjs"), "utf8");
   assert.ok(sqliteSrc.includes('from "node:child_process"'));
   assert.ok(!/spawnSyncImpl\(\s*["']/.test(sqliteSrc), "re-exec target is the node binary, never a named program");
