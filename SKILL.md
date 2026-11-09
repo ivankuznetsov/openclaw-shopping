@@ -135,7 +135,9 @@ to send. See `references/check-format.md` for the check document.
    `--target-amount 120 --target-currency GBP --include-shipping`;
    without "delivered"/"including shipping" the target is the item
    price only. Defaults: condition `new`, frequency daily, no expiry,
-   sources = the sources already checked for the item's comparison,
+   sources = the sources already checked for the item's comparison
+   (snapshotted verbatim into the watch's `sources.include` — these
+   exact strings are the source names later checks must use),
    destination = the current conversation/channel (pass it as
    `--destination`).
 3. Create it active immediately with `wants watch add` — the explicit
@@ -167,7 +169,14 @@ watches automatically — mention that in those confirmations.
 1. Run `wants watch due`.
 2. For each due watch, research the exact model and variant with the
    Shop skill first, then web tools, honouring the watch's source
-   include/exclude lists. Write the findings to a temp file in the
+   include/exclude lists. Copy each `source` name in the check
+   document verbatim from the watch's `sources.include` strings as
+   shown in the `wants watch due` output (when `include` is empty,
+   any consistent source name works). Never substitute a channel or
+   retailer paraphrase: a name that does not match an `include`
+   string lands every offer `excluded` and never counts toward
+   failing-streak coverage, so no alert ever fires. Write the
+   findings to a temp file in the
    `record-check` format (`references/check-format.md`): a source
    that errored or blocked is `failed`, a source checked with
    nothing suitable is `no_matching_offer`, unknown delivery is
@@ -207,6 +216,10 @@ Watch-specific hard rules:
   record the listing's actual model and variant so the CLI records
   the mismatch. Never use near-enough wording for the right product,
   and never the watch's strings for the wrong one.
+- Copy each check document `source` name verbatim from the watch's
+  `sources.include` strings (the same copy-exactly rule as
+  model/variant). Do not invent a channel name such as `shop` unless
+  that exact string is in `include` (or `include` is empty).
 - Never claim more than the best offer found among the sources
   checked. Copy seller links exactly. A failed source is recorded as
   failed, never as a price.

@@ -24,9 +24,10 @@ Fields:
   stamps the current time. When supplied it must not be after now
   and not before the watch's last recorded check.
 - `sources`: a non-empty array, source names unique (compared
-  trimmed and lowercased). Each source has an `outcome` of `ok`,
-  `no_matching_offer`, or `failed`; `offers` must be empty unless
-  the outcome is `ok`.
+  trimmed and lowercased). Copy each `source` name verbatim from
+  the watch's `sources.include` strings (see Copy rules below).
+  Each source has an `outcome` of `ok`, `no_matching_offer`, or
+  `failed`; `offers` must be empty unless the outcome is `ok`.
 - Per offer: `seller` and `link` are required non-empty text and are
   stored verbatim — copy the seller name and link exactly.
   `price_amount` is a decimal string; `price_currency` a 3-letter
@@ -39,6 +40,16 @@ Fields:
 
 Copy rules:
 
+- Copy each `source` name verbatim from the watch's
+  `sources.include` strings, exactly as shown in the
+  `wants watch due` / `wants watch show` output. This is the same
+  copy-exactly rule as model/variant below. Source eligibility and
+  failing-streak coverage compare source names trimmed and
+  lowercased, so a paraphrased channel or retailer name (for
+  example writing `shop` when `include` holds a different string)
+  makes every offer from that source `excluded` and the source
+  never counts as covered. When `sources.include` is empty, any
+  consistent source name is eligible.
 - When a listing is the watch's exact product, copy the watch's
   `model` and `variant` strings from the `wants watch due` output
   into the offer exactly. When it is a different model or variant,

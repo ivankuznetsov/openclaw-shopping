@@ -75,8 +75,14 @@ wants item resume "wireless earbuds"
 
 ## 9. Price watch: create, record a check, see the alert, pause
 
+The candidate's evidence label (`shop`) is snapshotted into the
+watch's `sources.include`, and the check document copies that exact
+string as its `source` name — source names are copied verbatim from
+`sources.include`, never paraphrased.
+
 ```sh
 wants item add "Sony earbuds" --kind specific --model WF-1000XM5 --variant black --budget-amount 150 --budget-currency GBP
+wants candidate add "Sony earbuds" --seller "Sound Shop" --link "https://example.invalid/earbuds-x" --checked-at "2026-11-05T10:00:00Z" --evidence "shop|https://example.invalid/earbuds-x" --model "WF-1000XM5" --variant black --condition new --price-amount 130 --price-currency GBP --availability in_stock
 wants watch add "Sony earbuds" --target-amount 120 --include-shipping
 wants watch record-check "Sony earbuds" --input-json '{"format":"openclaw-shopping-check","format_version":1,"sources":[{"source":"shop","outcome":"ok","offers":[{"seller":"Sound Shop","link":"https://example.invalid/earbuds-x","model":"WF-1000XM5","variant":"black","condition":"new","availability":"in_stock","price_amount":"115.00","price_currency":"GBP","delivery_amount":"5.00","total_amount":null}]}]}'
 wants watch notifications

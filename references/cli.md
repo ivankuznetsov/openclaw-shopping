@@ -305,7 +305,11 @@ and `last_check` is `{checked_at, sources_checked, sources_failed}`
 or `null`. `watch show` adds `last_alert`. A watch reference is a
 ULID, or an item reference that resolves to that item's single
 active/paused watch (`ambiguous`, exit 4, when it has several;
-`watch show` considers every status).
+`watch show` considers every status). When an item has no
+active/paused watch, the management and `record-check` commands
+fall back to its terminal watch so a stopped/expired watch
+addressed by item title fails with `watch_not_active`, not
+`not_found`.
 
 `watch add` requires `--target-amount`; the currency is
 `--target-currency` or the item's budget currency, else
