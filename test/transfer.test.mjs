@@ -664,3 +664,35 @@ test("import canonicalizes offset decision timestamps before latest-wins orderin
   const listed = runCli(["decision", "list", item.id], { db: target }).json.data.decisions;
   assert.equal(listed.find((d) => d.decision === "rejected").current, true);
 });
+
+test("import refuses loose (non-ISO) timestamps instead of storing them verbatim", () => {
+  const dir = makeTempDir();
+  const source = path.join(dir, "src.sqlite3");
+  const item = runCli(["item", "add", "loose ts item"], { db: source }).json.data.item;
+  const cand = addCandidate(source, item.id, "Shop A", ["--model", "M1"]);
+  runCli(["decision", "add", item.id, "--decision", "rejected", "--candidate", cand.id, "--reason", "no"], { db: source });
+  runCli(["decision", "add", item.id, "--decision", "accepted", "--candidate", cand.id], { db: source });
+  const base = runCli(["export"], { db: source }).json.data;
+  // Loose text Date.parse accepts but that has no canonical Z form: storing
+  // it verbatim would make text ordering disagree with instant ordering and
+  // resurrect the superseded rejection.
+  const cases = [
+    ["decisions", "created_at", (doc) => { doc.data.decisions[0].created_at = "Jan 2, 2026 10:00:00 GMT"; }],
+    ["items", "created_at", (doc) => { doc.data.items[0].created_at = "Jan 2, 2026 10:00:00 GMT"; }],
+    ["lists", "updated_at", (doc) => { doc.data.lists[0].updated_at = "2026-01-02"; }],
+    ["candidate_offers", "created_at", (doc) => { doc.data.candidate_offers[0].created_at = "01/02/2026"; }],
+  ];
+  for (const [table, field, mutate] of cases) {
+    const doc = JSON.parse(JSON.stringify(base));
+    mutate(doc);
+    const file = path.join(dir, `loose-${table}.json`);
+    fs.writeFileSync(file, JSON.stringify(doc));
+    const target = path.join(dir, `t-${table}.sqlite3`);
+    runCli(["info"], { db: target });
+    const r = runCli(["import", file], { db: target });
+    assert.equal(r.status, 2, `${table}.${field}: ${r.stdout}`);
+    assert.equal(r.json.error.code, "invalid_input", `${table}.${field}`);
+    assert.equal(r.json.error.details.table, table, `${table}.${field}`);
+    assert.equal(r.json.error.details.field, field, `${table}.${field}`);
+  }
+});

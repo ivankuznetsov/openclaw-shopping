@@ -219,17 +219,17 @@ function isPlainObject(v) {
 function requireRow(v, table) {
   if (!isPlainObject(v)) badImport(`${table} row must be an object`, { table });
 }
-function validateTimestampField(v, table, field) {
-  if (typeof v !== "string" || !v || Number.isNaN(Date.parse(v))) {
-    badImport(`${table}.${field} must be an ISO timestamp string`, { table, field });
-  }
-}
 function validateAndCanonicalizeTimestamp(row, table, field) {
-  validateTimestampField(row[field], table, field);
+  // Strict full ISO-8601 only: loose Date.parse-accepted text (e.g.
+  // "Jan 2, 2026 10:00:00 GMT") has no canonical Z form, and storing it
+  // verbatim would break text-equals-instant ordering.
+  const canonical = canonicalTimestamp(row[field]);
+  if (canonical === null) {
+    badImport(`${table}.${field} must be an ISO timestamp string (full ISO-8601 instant with a Z or offset suffix)`, { table, field });
+  }
   // Normalize offset instants to canonical Z before any ordering or insert,
   // so text order equals instant order (latest-decision selection sorts text).
-  const canonical = canonicalTimestamp(row[field]);
-  if (canonical !== null) row[field] = canonical;
+  row[field] = canonical;
 }
 function validateUlidField(v, table, field) {
   if (!isUlid(v)) badImport(`${table}.${field} must be a ULID`, { table, field });
