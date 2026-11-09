@@ -89,7 +89,12 @@ Record each presented candidate with `wants candidate add` (see
   the same candidate as a new observation: supply the current price,
   delivery, and availability every time, because anything omitted is
   recorded as unknown rather than carried forward. Previous values
-  remain visible in the candidate's `history`.
+  remain visible in the candidate's `history`. Also resupply
+  `--variant` and `--condition` exactly as the existing candidate has
+  them (including omitting `--variant` when the candidate has none):
+  seller, link, variant, and condition together are the candidate's
+  identity, so omitting or changing `--variant`/`--condition` records
+  a second candidate instead of a new observation on the existing one.
 - Use `wants candidate edit` only for corrections (a typo, a clearer
   note); it patches fields and does not create a new observation.
 
@@ -142,7 +147,13 @@ with `wants decision add`:
   one short question — the CLI refuses a reasonless rejection.
 - If the user later reverses a product rejection ("actually that
   model is fine now"), record a product-scope `--decision accepted`
-  for the same model and variant. That is a neutral reversal: it
+  for the same model and variant. The variant's presence must match
+  exactly: if the rejection named no variant (a blanket rejection of
+  the model), the reversal must also omit `--variant` — a reversal
+  that adds a `--variant` copied from some candidate is a different
+  product scope and does not lift the blanket rejection; likewise, a
+  variant-specific rejection is reversed only by the same variant.
+  That is a neutral reversal: it
   lifts the product rejection without choosing or shortlisting
   anything. Only then accept a concrete offer — the CLI refuses an
   offer acceptance while its product rejection stands.
