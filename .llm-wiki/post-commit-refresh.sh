@@ -186,10 +186,22 @@ run_qmd() {
   run_with_timeout "${LLM_WIKI_QMD_TIMEOUT:-900}" qmd "$@"
 }
 
+# Paths a commit introduces. A bare `git diff-tree -r <commit>` prints
+# nothing for merge commits and for the root commit, so diff explicitly
+# against the first parent, or against the empty tree for a root commit.
+commit_changed_files() {
+  local commit="$1" first_parent
+  if first_parent="$(git rev-parse --verify --quiet "${commit}^1" 2>/dev/null)"; then
+    git diff-tree --no-commit-id --name-only -r "$first_parent" "$commit"
+  else
+    git diff-tree --root --no-commit-id --name-only -r "$commit"
+  fi
+}
+
 sha="$(git rev-parse HEAD 2>/dev/null || true)"
 [ -n "$sha" ] || exit 0
 if [ "$drain_mode" -eq 0 ] && [ -z "$retry_selector" ]; then
-  changed_files="$(git diff-tree --no-commit-id --name-only -r HEAD 2>/dev/null || true)"
+  changed_files="$(commit_changed_files HEAD 2>/dev/null || true)"
   [ -n "$changed_files" ] || exit 0
 
   # wiki/log.md is compiled from wiki/log.d fragments. A commit that only
@@ -389,7 +401,7 @@ recover_queue_temps() {
       fi
       recovery_tmp="$state_dir/.queue-recovery.${queued_sha}.$$"
       printf '%s\tinterrupted-write\n' "$queued_sha" >"$recovery_tmp"
-      if ! git diff-tree --no-commit-id --name-only -r "$queued_sha" \
+      if ! commit_changed_files "$queued_sha" \
            >>"$recovery_tmp" 2>/dev/null; then
         rm -f -- "$recovery_tmp"
         log_line "WARN: incomplete queue temp retained because its source paths could not be read: $name"
