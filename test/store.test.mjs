@@ -453,3 +453,20 @@ test("previous-version store migrates forward with backup; legacy watch row surv
   // second open no-op
   assert.equal(runCli(["info"], { db }).json.data.schema_version, CURRENT_SCHEMA_VERSION);
 });
+
+test('purchase store and migration backups are private under a permissive umask', () => {
+  const dir = makeTempDir();
+  const db = path.join(dir, 'private.sqlite3');
+  const oldMask = process.umask(0);
+  try {
+    assert.equal(runSqliteChild('create-previous-store', { db }).json.ok, true);
+    fs.chmodSync(db, 0o666);
+    const result = runCli(['info'], { db });
+    assert.equal(result.status, 0, result.stdout);
+    assert.equal(fs.statSync(db).mode & 0o777, 0o600);
+    const backups = fs.readdirSync(dir).filter(f => f.includes('.backup-v'));
+    assert.equal(backups.length, 1);
+    assert.equal(fs.statSync(path.join(dir, backups[0])).mode & 0o777, 0o600);
+    for (const suffix of ['-wal','-shm','-journal']) if (fs.existsSync(db+suffix)) assert.equal(fs.statSync(db+suffix).mode & 0o777, 0o600);
+  } finally { process.umask(oldMask); }
+});

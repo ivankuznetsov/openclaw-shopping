@@ -541,3 +541,5 @@ and runs no scheduler: `watch due` is evaluated when the agent's
 automation next runs. There is no currency conversion, no
 email/SMS notification, and no human-readable output mode or
 Markdown/CSV export.
+
+`invalid_transition` (exit 5): a purchase state or lifecycle guard refuses the action.

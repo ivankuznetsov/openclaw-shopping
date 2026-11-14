@@ -9,7 +9,8 @@ import { CANDIDATE_AVAILABILITIES, CANDIDATE_CONDITIONS, CURRENT_SCHEMA_VERSION,
 
 export const FIRST_CLASS_TABLES = ["candidate_offers", "decisions"];
 export const WATCH_HISTORY_TABLES = ["watch_check_runs", "watch_observations", "watch_notifications", "watch_notification_offers"];
-const COUNT_TABLES = [...FIRST_CLASS_TABLES, ...RESERVED_TABLES, ...WATCH_HISTORY_TABLES];
+const PURCHASE_TABLES = ["purchase_attempts", "purchase_attempt_lines", "purchase_approvals", "purchase_attempt_events"];
+const COUNT_TABLES = [...FIRST_CLASS_TABLES, ...RESERVED_TABLES, ...WATCH_HISTORY_TABLES, ...PURCHASE_TABLES, "order_references"];
 import { mapSqliteError } from "./store.mjs";
 import {
   canonicalTimestamp, CONDITIONS, FREQUENCIES, invalid, isValidDate, isValidMoney, nameCi, validateCurrency, validateDate, validateEnum, validateMoney, validateName, validateQuantity,
@@ -45,7 +46,7 @@ export function exportStore(ctx, { hooks = {} } = {}) {
         model: r.model ?? null, variant: r.variant ?? null, decision: r.decision,
         reason: r.reason ?? null, created_at: r.created_at,
       }));
-    for (const t of RESERVED_TABLES) {
+    for (const t of [...RESERVED_TABLES, "order_references"]) {
       const rows = db.prepare(`SELECT * FROM ${t}`).all().map((r) => ({ ...r }));
       rows.sort(sortByCreatedId);
       data[t] = rows;
@@ -215,7 +216,7 @@ function badImport(message, details) {
 
 const RESERVED_COLUMNS = {
   watches: ["id", "item_id", "target_amount", "target_currency", "include_shipping", "acceptable_condition", "sources", "frequency", "expires_at", "notification_destination", "status", "created_at", "updated_at", "model", "variant", "next_due_at", "last_checked_at", "last_alert_at", "stop_reason", "alert_generation"],
-  order_references: ["id", "item_id", "provider", "order_ref", "status", "placed_at", "notes", "created_at", "updated_at"],
+  order_references: ["id", "item_id", "provider", "order_ref", "status", "placed_at", "notes", "created_at", "updated_at", "attempt_id", "checkout_id", "shop", "paid_total_minor", "currency", "permalink_url", "confirmation_source"],
   todero_mappings: ["id", "local_entity_type", "local_id", "todero_id", "created_at"],
 };
 
@@ -442,7 +443,7 @@ function validateDocument(doc) {
     }
   }
   // Reserved
-  for (const t of RESERVED_TABLES) {
+  for (const t of [...RESERVED_TABLES, "order_references"]) {
     const rows = data[t] || [];
     const seen = new Set();
     for (const r of rows) {
@@ -705,7 +706,7 @@ export function importStore(ctx, rawDoc, { hooks = {} } = {}) {
       db.prepare("INSERT INTO decisions(id,item_id,candidate_id,scope,model,variant,decision,reason,created_at) VALUES (?,?,?,?,?,?,?,?,?)")
         .run(d.id, d.item_id, d.candidate_id ?? null, d.scope, d.model ?? null, d.variant ?? null, d.decision, d.reason ?? null, d.created_at);
     }
-    for (const t of RESERVED_TABLES) {
+    for (const t of [...RESERVED_TABLES, "order_references"]) {
       for (const r of data[t] || []) {
         const cols = RESERVED_COLUMNS[t].filter((c) => c in r);
         const sql = `INSERT INTO ${t}(${cols.join(",")}) VALUES (${cols.map(() => "?").join(",")})`;

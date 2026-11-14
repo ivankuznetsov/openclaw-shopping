@@ -3,6 +3,7 @@ export const EXIT_CODES = {
   unknown_command: 2,
   not_found: 3,
   ambiguous: 4,
+  invalid_transition: 5,
   name_exists: 5,
   list_not_empty: 5,
   store_not_empty: 5,
