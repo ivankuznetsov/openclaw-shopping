@@ -77,5 +77,45 @@ export function optionalText(value, label = "value") {
   if (value === undefined || value === null) return null;
   const s = String(value);
   if (s.length > 5000) invalid(`${label} is too long`);
+  // Blank text means "not confirmed", the same as omitting the field: store
+  // null, never "", so null checks (canonical unknowns, variant matching)
+  // see the unconfirmed state.
+  if (s.trim() === "") return null;
   return s;
+}
+
+const TIMESTAMP_RE = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(\.\d+)?(Z|[+-]\d{2}:\d{2})$/;
+
+export function canonicalTimestamp(value) {
+  if (typeof value !== "string") return null;
+  const s = value.trim();
+  const m = TIMESTAMP_RE.exec(s);
+  if (!m) return null;
+  const y = Number(m[1]);
+  const mo = Number(m[2]);
+  const d = Number(m[3]);
+  const hh = Number(m[4]);
+  const mm = Number(m[5]);
+  const ss = Number(m[6]);
+  if (hh > 23 || mm > 59 || ss > 59) return null;
+  const day = new Date(Date.UTC(y, mo - 1, d));
+  if (day.getUTCFullYear() !== y || day.getUTCMonth() !== mo - 1 || day.getUTCDate() !== d) return null;
+  if (m[8] !== "Z") {
+    const oh = Number(m[8].slice(1, 3));
+    const om = Number(m[8].slice(4, 6));
+    if (oh > 23 || om > 59) return null;
+  }
+  const parsed = new Date(s);
+  if (Number.isNaN(parsed.getTime())) return null;
+  return parsed.toISOString();
+}
+
+export function isValidTimestamp(value) {
+  return canonicalTimestamp(value) !== null;
+}
+
+export function validateTimestamp(value, label = "timestamp") {
+  const canonical = canonicalTimestamp(value);
+  if (canonical === null) invalid(`${label} must be a full ISO-8601 instant with a Z or offset suffix`);
+  return canonical;
 }

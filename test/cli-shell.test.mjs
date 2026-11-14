@@ -5,12 +5,12 @@ import { createIdGenerator, isUlid } from "../src/ids.mjs";
 import { ensureSqliteOrReexec } from "../src/sqlite.mjs";
 import { makeTempDir, runCli, runSqliteChild } from "./helpers.mjs";
 
-test("version returns JSON with schema 1", () => {
+test("version returns JSON with schema 2", () => {
   const r = runCli(["--version"]);
   assert.equal(r.status, 0);
   assert.equal(r.stderr, "");
   assert.equal(r.json.ok, true);
-  assert.equal(r.json.data.schema_version, 1);
+  assert.equal(r.json.data.schema_version, 2);
   assert.ok(r.json.data.version);
 });
 
@@ -22,9 +22,12 @@ test("help lists every command once and topics work", () => {
   for (const expected of ["item add", "item list", "export", "import", "delete-all", "info", "help", "--version"]) {
     assert.ok(names.includes(expected), `help missing ${expected}`);
   }
-  // reserved tables have no commands
+  // still-reserved tables have no commands
   for (const n of names) {
-    assert.ok(!/watch|candidate|todero|order/.test(n), `help must not expose reserved command ${n}`);
+    assert.ok(!/watch|todero|order/.test(n), `help must not expose reserved command ${n}`);
+  }
+  for (const expected of ["candidate add", "candidate list", "candidate show", "candidate edit", "candidate archive", "candidate unarchive", "decision add", "decision list", "candidate compare", "item resume"]) {
+    assert.ok(names.includes(expected), `help missing ${expected}`);
   }
   const topic = runCli(["help", "item-add"]);
   assert.equal(topic.status, 0);

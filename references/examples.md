@@ -47,7 +47,33 @@ wants item archive "travel mug" # exits: 4
 wants item archive "blue travel mug"
 ```
 
-## 7. Export, then import into a fresh store
+## 7. Research an item and compare offers
+
+```sh
+wants item add "wireless earbuds" --budget-amount 80 --budget-currency GBP --budget-kind firm_max --must "wireless charging"
+wants item resume "wireless earbuds"
+wants candidate add "wireless earbuds" --seller "Sound Shop" --link "https://example.invalid/earbuds-a" --checked-at "2026-11-05T10:00:00Z" --evidence "Sound Shop listing|https://example.invalid/earbuds-a" --model "Buds Pro" --variant black --condition new --price-amount 65 --price-currency GBP --delivery-amount 3 --delivery-currency GBP --availability in_stock --pro "wireless charging case"
+wants candidate add "wireless earbuds" --seller "Euro Audio" --link "https://example.invalid/earbuds-b" --checked-at "2026-11-05T10:05:00Z" --evidence "Euro Audio listing|https://example.invalid/earbuds-b" --model "Buds Pro" --variant black --condition new --price-amount 59 --price-currency EUR
+wants candidate compare "wireless earbuds"
+wants candidate list "wireless earbuds"
+```
+
+## 8. Decisions: product scope, a refusal, then a reversal
+
+Offer-scope decisions take a candidate ID (from `candidate list`,
+`candidate compare`, or `item resume` output) via `--candidate`, so
+they cannot be written here as fixed lines; product-scope decisions
+work by model name. A rejection without a reason is refused.
+
+```sh
+wants decision add "wireless earbuds" --decision rejected --scope product --model "Buds Lite" --reason "case has no wireless charging"
+wants decision add "wireless earbuds" --decision rejected --scope product --model "Buds Lite" # exits: 2
+wants decision add "wireless earbuds" --decision accepted --scope product --model "Buds Lite"
+wants decision list "wireless earbuds"
+wants item resume "wireless earbuds"
+```
+
+## 9. Export, then import into a fresh store
 
 ```sh
 wants export --out shopping-export.json

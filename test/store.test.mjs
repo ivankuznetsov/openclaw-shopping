@@ -13,12 +13,12 @@ function dbIn(dir, name = "s.sqlite3") {
   return path.join(dir, name);
 }
 
-test("fresh path: info creates store, schema 1, one default Wants; rerun is no-op", () => {
+test("fresh path: info creates store, schema 2, one default Wants; rerun is no-op", () => {
   const dir = makeTempDir();
   const db = dbIn(dir);
   const a = runCli(["info"], { db });
   assert.equal(a.status, 0, a.stdout);
-  assert.equal(a.json.data.schema_version, 1);
+  assert.equal(a.json.data.schema_version, 2);
   assert.equal(a.json.data.db_path, db);
   assert.ok(fs.existsSync(db));
   const b = runCli(["info"], { db });
@@ -59,13 +59,13 @@ test("migration runner: backup before up, rollback on failure, apostrophe path",
   runCli(["item", "add", "keepme"], { db });
   const ok = runSqliteChild("migration-runner", { db });
   assert.equal(ok.json.ok, true, JSON.stringify(ok.json));
-  assert.equal(ok.json.user_version, 2);
+  assert.equal(ok.json.user_version, 3);
   assert.ok(ok.json.backupPath && fs.existsSync(ok.json.backupPath), `backup ${ok.json.backupPath}`);
-  // backup is a valid pre-migration DB (user_version 1, item present via export impossible; query it)
+  // backup is a valid pre-migration DB (user_version 2, item present; query it)
   const backupQ = runSqliteChild("query", { db: ok.json.backupPath, sql: "SELECT title FROM items" });
   assert.equal(backupQ.json.rows[0].title, "keepme");
   const backupV = runSqliteChild("query", { db: ok.json.backupPath, sql: "PRAGMA user_version" });
-  assert.equal(backupV.json.rows[0].user_version, 1);
+  assert.equal(backupV.json.rows[0].user_version, 2);
 
   // failing migration leaves version and data unchanged, backup still present
   const dir2 = makeTempDir();
@@ -73,7 +73,7 @@ test("migration runner: backup before up, rollback on failure, apostrophe path",
   runCli(["item", "add", "stillhere"], { db: db2 });
   const fail = runSqliteChild("migration-runner", { db: db2, failing: true });
   assert.equal(fail.json.ok, false);
-  assert.equal(fail.json.user_version, 1);
+  assert.equal(fail.json.user_version, 2);
   const items = runCli(["item", "list", "--status", "all"], { db: db2 });
   assert.equal(items.json.data.items[0].title, "stillhere");
   const backups = fs.readdirSync(dir2).filter((n) => n.includes(".backup-v"));
@@ -129,7 +129,7 @@ test("corrupt DB: exit 7, file preserved; empty file is fresh; help ok", () => {
   fs.writeFileSync(empty, "");
   const e = runCli(["info"], { db: empty });
   assert.equal(e.status, 0, e.stdout);
-  assert.equal(e.json.data.schema_version, 1);
+  assert.equal(e.json.data.schema_version, 2);
 });
 
 test("simultaneous first open: no exit 1/5, exactly one default list", async () => {
@@ -309,11 +309,115 @@ test("reserved tables exist and are empty; help names no reserved command", () =
     sql: "SELECT name FROM sqlite_master WHERE type='table' ORDER BY name",
   });
   const names = q.json.rows.map((r) => r.name);
-  for (const t of ["candidate_offers", "decisions", "lists", "items", "item_requirements", "order_references", "todero_mappings", "watches"]) {
+  for (const t of ["candidate_offers", "candidate_points", "candidate_evidence", "candidate_observations", "decisions", "lists", "items", "item_requirements", "order_references", "todero_mappings", "watches"]) {
     assert.ok(names.includes(t), `missing table ${t}`);
   }
   for (const t of ["candidate_offers", "decisions", "watches", "order_references", "todero_mappings"]) {
     const c = runSqliteChild("query", { db, sql: `SELECT COUNT(*) AS c FROM ${t}` });
     assert.equal(c.json.rows[0].c, 0);
   }
+});
+
+const V1_LIST = { id: "01ARZ3NDEKTSV4RRFFQ69G5FA1", name: "Wants", name_ci: "wants", is_default: 1, created_at: "2026-01-01T00:00:00.000Z", updated_at: "2026-01-01T00:00:00.000Z" };
+const V1_ITEM = { id: "01ARZ3NDEKTSV4RRFFQ69G5FA2", list_id: V1_LIST.id, title: "legacy item", kind: "need", status: "active", quantity: 1, priority: "medium", shortlisted: 0, created_at: "2026-01-01T00:00:00.000Z", updated_at: "2026-01-01T00:00:00.000Z" };
+function v1Candidate(extra = {}) {
+  return {
+    id: "01ARZ3NDEKTSV4RRFFQ69G5FA3", item_id: V1_ITEM.id, title: "legacy offer", model: null, variant: null,
+    condition: null, seller: "Seller", link: "https://example.invalid/offer", price_amount: null, price_currency: null,
+    delivery_amount: null, source: null, checked_at: "2026-01-01T00:00:00.000Z", notes: null,
+    created_at: "2026-01-01T00:00:00.000Z", updated_at: "2026-01-01T00:00:00.000Z", ...extra,
+  };
+}
+function makeV1Store(rows) {
+  const dir = makeTempDir();
+  const db = dbIn(dir);
+  const r = runSqliteChild("make-v1-store", { db, rows: { lists: [V1_LIST], items: [V1_ITEM], ...rows } });
+  assert.equal(r.json.ok, true, `${r.stdout} ${r.stderr}`);
+  return { dir, db };
+}
+
+test("v1 store migrates to v2 with backup; seeded candidate and decision survive", () => {
+  const cand = v1Candidate({ source: "Seller site", price_amount: "10", price_currency: "gbp" });
+  const decision = { id: "01ARZ3NDEKTSV4RRFFQ69G5FA4", item_id: V1_ITEM.id, candidate_id: cand.id, decision: "rejected", reason: "too big", created_at: "2026-01-01T00:01:00.000Z" };
+  const { dir, db } = makeV1Store({ candidate_offers: [cand], decisions: [decision] });
+  const info = runCli(["info"], { db });
+  assert.equal(info.status, 0, info.stdout);
+  assert.equal(info.json.data.schema_version, 2);
+  const backups = fs.readdirSync(dir).filter((n) => n.includes(".backup-v1-"));
+  assert.equal(backups.length, 1, backups.join(","));
+  const backupV = runSqliteChild("query", { db: path.join(dir, backups[0]), sql: "PRAGMA user_version" });
+  assert.equal(backupV.json.rows[0].user_version, 1);
+  const items = runCli(["item", "list", "--status", "all"], { db });
+  assert.equal(items.json.data.items[0].title, "legacy item");
+  const q = runSqliteChild("query", { db, sql: "SELECT id, condition, availability, price_amount, price_currency FROM candidate_offers" });
+  assert.deepEqual(q.json.rows, [{ id: cand.id, condition: "unknown", availability: "unknown", price_amount: "10.00", price_currency: "GBP" }]);
+  const ev = runSqliteChild("query", { db, sql: "SELECT label, url FROM candidate_evidence" });
+  assert.deepEqual(ev.json.rows, [{ label: "Seller site", url: "https://example.invalid/offer" }]);
+  const dec = runSqliteChild("query", { db, sql: "SELECT candidate_id, scope, decision FROM decisions" });
+  assert.deepEqual(dec.json.rows, [{ candidate_id: cand.id, scope: "offer", decision: "rejected" }]);
+  const fk = runSqliteChild("query", { db, sql: "PRAGMA foreign_key_check" });
+  assert.equal(fk.json.rows.length, 0);
+  // Second open is a no-op.
+  assert.equal(runCli(["info"], { db }).json.data.schema_version, 2);
+});
+
+test("v1 migration preflight aborts each unrestorable shape with typed error", () => {
+  const shapes = [
+    ["null candidate item", { candidate_offers: [v1Candidate({ item_id: null })] }, "candidate_offers", "item_id"],
+    ["price without currency", { candidate_offers: [v1Candidate({ price_amount: "10" })] }, "candidate_offers", "price_amount"],
+    ["currency without price", { candidate_offers: [v1Candidate({ price_currency: "GBP" })] }, "candidate_offers", "price_amount"],
+    ["delivery amount", { candidate_offers: [v1Candidate({ delivery_amount: "5" })] }, "candidate_offers", "delivery_amount"],
+    ["null decision value", { candidate_offers: [v1Candidate()], decisions: [{ id: "01ARZ3NDEKTSV4RRFFQ69G5FA5", item_id: V1_ITEM.id, candidate_id: "01ARZ3NDEKTSV4RRFFQ69G5FA3", decision: null, reason: null, created_at: "2026-01-01T00:01:00.000Z" }] }, "decisions", "decision"],
+    ["null decision item", { decisions: [{ id: "01ARZ3NDEKTSV4RRFFQ69G5FA6", item_id: null, candidate_id: null, decision: "accepted", reason: null, created_at: "2026-01-01T00:01:00.000Z" }] }, "decisions", "item_id"],
+    ["null decision candidate", { decisions: [{ id: "01ARZ3NDEKTSV4RRFFQ69G5FA7", item_id: V1_ITEM.id, candidate_id: null, decision: "accepted", reason: null, created_at: "2026-01-01T00:01:00.000Z" }] }, "decisions", "candidate_id"],
+    ["reasonless rejection", { candidate_offers: [v1Candidate()], decisions: [{ id: "01ARZ3NDEKTSV4RRFFQ69G5FA8", item_id: V1_ITEM.id, candidate_id: "01ARZ3NDEKTSV4RRFFQ69G5FA3", decision: "rejected", reason: null, created_at: "2026-01-01T00:01:00.000Z" }] }, "decisions", "reason"],
+    ["cross-item decision", { items: [V1_ITEM, { ...V1_ITEM, id: "01ARZ3NDEKTSV4RRFFQ69G5FBC", title: "other item" }], candidate_offers: [v1Candidate()], decisions: [{ id: "01ARZ3NDEKTSV4RRFFQ69G5FBD", item_id: "01ARZ3NDEKTSV4RRFFQ69G5FBC", candidate_id: "01ARZ3NDEKTSV4RRFFQ69G5FA3", decision: "rejected", reason: "no", created_at: "2026-01-01T00:01:00.000Z" }] }, "decisions", "candidate_id"],
+    ["loose decision timestamp", { candidate_offers: [v1Candidate()], decisions: [{ id: "01ARZ3NDEKTSV4RRFFQ69G5FBE", item_id: V1_ITEM.id, candidate_id: "01ARZ3NDEKTSV4RRFFQ69G5FA3", decision: "rejected", reason: "no", created_at: "Jan 2, 2026 10:00:00 GMT" }] }, "decisions", "created_at"],
+  ];
+  for (const [label, rows, table, field] of shapes) {
+    const { dir, db } = makeV1Store(rows);
+    const r = runCli(["info"], { db });
+    assert.equal(r.status, 2, `${label}: ${r.stdout}`);
+    assert.equal(r.json.error.code, "invalid_input", label);
+    assert.equal(r.json.error.details.table, table, label);
+    assert.equal(r.json.error.details.field, field, label);
+    assert.ok(Array.isArray(r.json.error.details.ids) && r.json.error.details.ids.length >= 1, label);
+    assert.ok(!/SQLITE|constraint failed/i.test(r.json.error.message), label);
+    const v = runSqliteChild("query", { db, sql: "PRAGMA user_version" });
+    assert.equal(v.json.rows[0].user_version, 1, label);
+    assert.ok(fs.readdirSync(dir).some((n) => n.includes(".backup-v1-")), `${label}: backup intact`);
+  }
+});
+
+test("v1 migration maps free-text condition and keeps R5-incomplete candidates as data", () => {
+  const cand = v1Candidate({ condition: "like new", seller: null, link: null, checked_at: null, source: null });
+  const { db } = makeV1Store({ candidate_offers: [cand] });
+  const info = runCli(["info"], { db });
+  assert.equal(info.status, 0, info.stdout);
+  const q = runSqliteChild("query", { db, sql: "SELECT condition, seller, link, checked_at FROM candidate_offers" });
+  assert.deepEqual(q.json.rows, [{ condition: "unknown", seller: null, link: null, checked_at: null }]);
+  const ev = runSqliteChild("query", { db, sql: "SELECT COUNT(*) AS c FROM candidate_evidence" });
+  assert.equal(ev.json.rows[0].c, 0);
+});
+
+test("v1 migration initializes chosen from an accepted decision", () => {
+  const cand = v1Candidate({ source: "Seller site" });
+  const decision = { id: "01ARZ3NDEKTSV4RRFFQ69G5FA9", item_id: V1_ITEM.id, candidate_id: cand.id, decision: "accepted", reason: null, created_at: "2026-01-01T00:01:00.000Z" };
+  const { db } = makeV1Store({ candidate_offers: [cand], decisions: [decision] });
+  assert.equal(runCli(["info"], { db }).status, 0);
+  const item = runCli(["item", "show", V1_ITEM.id], { db }).json.data.item;
+  assert.equal(item.chosen_candidate_id, cand.id);
+  assert.equal(runCli(["export"], { db }).status, 0, "migrated store exports consistently");
+});
+
+test("v1 migration orders offset decision timestamps by instant and stores canonical Z", () => {
+  const cand = v1Candidate({ source: "Seller site" });
+  // 11:00+02:00 is 09:00Z, earlier than the 10:00Z rejection despite text order.
+  const accepted = { id: "01ARZ3NDEKTSV4RRFFQ69G5FBA", item_id: V1_ITEM.id, candidate_id: cand.id, decision: "accepted", reason: null, created_at: "2026-01-01T11:00:00+02:00" };
+  const rejected = { id: "01ARZ3NDEKTSV4RRFFQ69G5FBB", item_id: V1_ITEM.id, candidate_id: cand.id, decision: "rejected", reason: "changed mind", created_at: "2026-01-01T10:00:00Z" };
+  const { db } = makeV1Store({ candidate_offers: [cand], decisions: [accepted, rejected] });
+  assert.equal(runCli(["info"], { db }).status, 0);
+  assert.equal(runCli(["item", "show", V1_ITEM.id], { db }).json.data.item.chosen_candidate_id, null);
+  const q = runSqliteChild("query", { db, sql: "SELECT created_at FROM decisions ORDER BY rowid" });
+  assert.deepEqual(q.json.rows, [{ created_at: "2026-01-01T09:00:00.000Z" }, { created_at: "2026-01-01T10:00:00.000Z" }]);
 });

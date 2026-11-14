@@ -89,3 +89,14 @@ export function findItems(db, text, { status, listId } = {}) {
   if (listId) rows = rows.filter((r) => r.list_id === listId);
   return rows.sort(compareItems);
 }
+
+export function resolveCandidateRef(db, ref) {
+  const s = String(ref ?? "");
+  if (isUlid(s)) {
+    const row =
+      db.prepare("SELECT * FROM candidate_offers WHERE id = ?").get(s.toUpperCase()) ||
+      db.prepare("SELECT * FROM candidate_offers WHERE id = ?").get(s);
+    if (row) return row;
+  }
+  throw new CliError("not_found", `candidate not found: ${ref}`);
+}

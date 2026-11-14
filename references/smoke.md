@@ -32,6 +32,23 @@ required for this version.
    the mug" with two mugs present.
    Expected: the agent asks which one instead of guessing.
 
+## Optional: live research (manual, not a gate)
+
+With the Shop skill available, ask OpenClaw to research a real saved
+item. Check that the agent:
+
+- runs `wants item resume` before searching and mentions anything
+  already rejected (with its reason) instead of presenting it again;
+- reports the sources it checked and labels every price with when it
+  was checked;
+- presents offers from `wants candidate compare` and records them, so
+  `wants candidate list` shows them afterwards;
+- describes any pick as the best offer found among the sources
+  checked, naming the sources and the criterion — never as a global
+  best or lowest claim;
+- with Shop signed out, carries on with web sources and says Shop was
+  skipped, instead of stopping.
+
 ## Cleanup
 
 Delete the scratch workspace and its store file when finished.
