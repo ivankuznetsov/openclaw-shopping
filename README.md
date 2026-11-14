@@ -6,13 +6,21 @@ compare and buy, with optional wishlist sharing to Todero.
 The product direction is in [docs/product-brief.md](docs/product-brief.md)
 (part A is this product; part C covers the optional Todero connection).
 
-Current status: the local foundation is implemented — the `wants` CLI
-(JSON-only, Node >=22.5, stdlib only) and local SQLite store behind
-`SKILL.md` for capturing and managing wants, recording purchases made
-elsewhere, and portable export/full deletion. Run it from a checkout as
-`node bin/wants.mjs …` (see `references/cli.md`). Product research,
-price watches, checkout, and the Todero connection are not in this
-version.
+Current status: the JSON-only, stdlib Node >=22.5 `wants` CLI stores lists,
+research candidates/history/decisions, shortlists, price watches and guarded
+purchase-attempt records in local SQLite (schema v4). The OpenClaw agent follows
+[the purchase workflow](references/purchase.md) and uses the optional external
+Shop CLI for live supported checkouts. Wants never makes network calls or
+handles payment credentials. Every purchase needs explicit user approval;
+uncertain outcomes remain locked until a confirming requested read or warned
+user closure. Tracking and Todero sync remain deferred.
+
+Run `node bin/wants.mjs …` from this checkout. `node --test` runs offline local
+recording and synthetic workflow tests; these do not establish live merchant,
+UK delivery or arbitrary future agent behavior. MacOS/Node-floor/live smoke
+coverage must be reported separately. Schema upgrades make private backups;
+restoring an older backup loses later purchase/recovery protections. There is
+no lossless downgrade. Exports contain private complete checkout/order links.
 
 Boundaries that every change must respect:
 

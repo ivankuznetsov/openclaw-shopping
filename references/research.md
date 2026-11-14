@@ -126,8 +126,8 @@ recommending a candidate whose compare or resume entry is
 link at the source and re-record it with `wants candidate add` (the
 same candidate updates in place and the old price moves into its
 `history`). Otherwise, re-check only when the user asks ("check
-again", "has anything changed"). There are no price watches or
-scheduled re-checks in this version.
+again", "has anything changed"). Explicit price watches follow `SKILL.md`;
+purchase requests require an immediate refresh per `purchase.md`.
 
 ## 9. Decisions
 
@@ -158,7 +158,8 @@ with `wants decision add`:
   anything. Only then accept a concrete offer — the CLI refuses an
   offer acceptance while its product rejection stands.
 - Accepting an offer shortlists the item and makes that offer the
-  chosen candidate. It never buys anything; checkout is out of scope.
+  chosen candidate. It never buys anything; purchase preparation and explicit
+  approval are separate steps in `purchase.md`.
 - Never re-record an offer under a tweaked identity to route around a
   rejection: archiving and re-recording keep the same candidate and
   its decisions.

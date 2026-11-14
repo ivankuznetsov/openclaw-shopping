@@ -2,8 +2,8 @@ import assert from 'node:assert/strict';
 import path from 'node:path';
 import { makeTempDir, runCli } from '../helpers.mjs';
 export const NOW='2026-11-14T12:00:00.000Z';
-export function session() {
-  const db=path.join(makeTempDir(),'purchase.sqlite3');
+export function session(existingDb) {
+  const db=existingDb??path.join(makeTempDir(),'purchase.sqlite3');
   const call=(args,now=NOW)=>runCli(args,{db,env:{OPENCLAW_SHOPPING_NOW:now}});
   const ok=(args,now)=>{const r=call(args,now);assert.equal(r.status,0,r.stdout);return r.json.data;};
   const seed=(title='Coat',extra=[])=>{

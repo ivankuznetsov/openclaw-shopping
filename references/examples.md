@@ -96,3 +96,12 @@ wants export --out shopping-export.json
 wants --db fresh-store.sqlite3 import shopping-export.json
 wants --db fresh-store.sqlite3 item list
 ```
+
+## Purchase assistance
+
+The complete synthetic local purchase recording example, including explicit
+approval, one attempted completion, unknown-outcome recovery and manual order
+references, is in [purchase.md](purchase.md#executable-local-recording-example).
+It runs under the examples harness with its named deterministic fixture; it
+makes no real checkout. Live preparation and user approval remain separate from
+these recording commands. File and stdout exports include private checkout links.

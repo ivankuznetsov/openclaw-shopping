@@ -139,7 +139,8 @@ references resolve as described under "Reference resolution".
 | `export [--out <path>]` | Export the whole store as versioned JSON. |
 | `import <path>` / `import -` | Import an export into an empty store. |
 | `delete-all --confirm-delete-all` | Delete the whole store permanently. |
-| `info` | Canonical `db_path`, `schema_version`, `default_list_id`, and counts (`lists`, `items`, `active_items`, `candidates`, `decisions`). |
+| `info` | Canonical `db_path`, `schema_version`, `default_list_id`, and counts (`lists`, `items`, `active_items`, `candidates`, `decisions`, `purchase_attempts`, `purchase_approvals`,
+`purchase_attempt_events`, `order_references`), plus `purchase_states`. |
 | `help [command]` | Command catalogue, or one command's flags. |
 | `--version` | `{version, schema_version}`. |
 
@@ -434,7 +435,7 @@ warning.
 
 `export` produces a versioned JSON document
 (`{"format":"openclaw-shopping-export","format_version":1,
-"schema_version":3,"exported_at":...,"data":{...}}`) containing every
+"schema_version":4,"exported_at":...,"data":{...}}`) containing every
 entity: lists, items (including `chosen_candidate_id`), candidates in
 storage form (the candidate view without the computed
 `delivered_total`, with `evidence`, points, and `history`), decisions
@@ -442,8 +443,10 @@ in insertion order (the order that carries latest-wins timestamp
 ties — never reorder them), watches with their check runs,
 observations, notifications, and notification offers in the
 `watch_check_runs`, `watch_observations`, `watch_notifications`, and
-`watch_notification_offers` arrays, and the reserved
-order_references and todero_mappings arrays. Export validates the document with the
+`watch_notification_offers` arrays, typed order_references and reserved todero_mappings arrays. Purchase attempts
+include nested lines/approvals/events (original history order breaks equal-clock
+ties); computed expiry/current flags and line open flags are excluded. Locks are
+reconstructed from state on import. Export validates the document with the
 importer's rules before succeeding: a store that could not be
 restored (for example, a legacy candidate missing seller, link,
 evidence, or a valid `checked_at`) makes export fail with
@@ -533,8 +536,9 @@ real watch needs are simply never due.
 
 ## Not in this version
 
-Purchase/checkout, order tracking, and account sync do not exist in
-this version; there are no commands for them. Price-watch checks and
+Order tracking, returns/refunds, confirmed-purchase reversal and account/Todero
+sync remain deferred. Purchase commands record local procedure only; live
+Shop calls belong to the agent workflow in `references/purchase.md`. Price-watch checks and
 product research happen in the agent workflow (see `SKILL.md` and
 `references/research.md`) — the CLI itself makes no network calls
 and runs no scheduler: `watch due` is evaluated when the agent's
@@ -578,3 +582,52 @@ synchronous complete-call provider-error-code. Later reads never qualify.
 the user explicitly says they bought it. Attempted/unresolved and provider-confirmed
 items refuse manual marking. Prepared/approved groups close locally; only the
 explicitly reported item is marked purchased. Provider-confirmed reopen is refused.
+
+## Purchase data and migration
+
+Schema v4 adds attempts, fixed member lines, approvals, append-only events,
+preflight metadata and manual order references; order_references is now typed.
+Opening an older store creates a private pre-v4 migration backup. Older binaries
+refuse v4 stores/exports with newer_schema. Restoring a pre-v4 backup/downgrading
+loses subsequent purchase guards/history: first inspect open,
+completion_attempted and unresolved attempts and warn of duplicate-charge risk.
+No lossless downgrade exists. Explicit delete-all removes recovery history and
+backups, never cancels a remote order; exports elsewhere survive.
+
+File and stdout exports contain sensitive complete checkout/order links,
+including opaque access tokens. Keep links out of chat except when giving the
+continue_url to the user. Files use exclusive creation mode 0600 regardless of
+umask; DB/sidecars/backups are owner-only. Redirected stdout permissions are the
+caller's responsibility. Import checks all purchase relationships/history/proof,
+retains original approval expiry and rebuilds open locks atomically.
+
+Attempt views always expose identity/state/shop, checkout_id/continue_url,
+price/delivery/total `{amount_minor,currency}` or null, safe address/delivery
+fields, keys, timestamps, lines, approval plus history, events, was_unresolved,
+warning and canonical order_references. Pending states never assert purchase.
+`item resume.purchase` carries open/latest attempts, approval expiry, checkout
+link and confirmed references; buy_suggestion_allowed is false for open or
+provider-confirmed purchases. Watch views/notifications carry current open
+purchase state and an unknown-outcome warning where relevant.
+
+Additional prepare --line JSON fields: item_ref, candidate_ref, product_id,
+variant_id, selected_options (ordered name/label pairs), quantity, checked_at,
+observation_id, price_minor, currency, nullable checkout_unit_minor,
+checkout_line_minor, attributable_total_minor. Unknown fields are refused.
+All additional members must belong to the same merchant; no implicit acceptance.
+An omitted observation-id uses the accepted candidate's current identity, while
+an explicitly supplied identity must match exactly. Fresh agent context and
+remote ID/seller/stock verification remain mandatory.
+
+Update --line-update permits only id (existing local member), shop_line_id,
+quantity and returned checkout_unit_minor/checkout_line_minor/
+attributable_total_minor. It never changes member/candidate/variant identity.
+Address input is only address-id/address-label; full address/instrument objects
+are unsupported. UUIDs are canonical, money and quantities safe integers,
+text bounded; credential-like human prose is refused without echo. Typed exact
+provider IDs/URLs/manual references are exempt from token/PAN heuristics.
+PAN checking covers Luhn-valid bounded 13–19 contiguous digits or four-digit
+space/hyphen groups with a final 1–4 digits, using Visa (13/16/19), Mastercard
+(16), Amex (15), Discover (16/19), JCB (16–19), Diners (14) and their documented
+IIN ranges in `src/purchase-records.mjs`. Arbitrary order-number separators are
+never collapsed. These checks cannot recognize every secret/address.
