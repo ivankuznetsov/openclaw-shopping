@@ -1,0 +1,8 @@
+{
+  "ok": false,
+  "error": {
+    "category": "complete_expired",
+    "code": "checkout_expired",
+    "synchronous_complete_refusal": true
+  }
+}

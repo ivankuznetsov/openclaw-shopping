@@ -397,7 +397,7 @@ export async function main(argv, env = process.env) {
     }
     const found = findCommand(args);
     if (!found) {
-      throw new CliError("unknown_command", `unknown command: ${args.join(" ")}`);
+      throw new CliError("unknown_command", "unknown command; use wants help");
     }
     const { spec, rest } = found;
     if (spec.name === "--version") {
