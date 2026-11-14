@@ -5,13 +5,14 @@ import { CliError } from "./errors.mjs";
 import { isUlid } from "./ids.mjs";
 import { acquireLifecycleLease } from "./lifecycle-lock.mjs";
 import { canonicalizeDbPath, resolveDbPath } from "./paths.mjs";
-import { CANDIDATE_AVAILABILITIES, CANDIDATE_CONDITIONS, RESERVED_TABLES } from "./schema.mjs";
+import { CANDIDATE_AVAILABILITIES, CANDIDATE_CONDITIONS, CURRENT_SCHEMA_VERSION, RESERVED_TABLES } from "./schema.mjs";
 
 export const FIRST_CLASS_TABLES = ["candidate_offers", "decisions"];
-const COUNT_TABLES = [...FIRST_CLASS_TABLES, ...RESERVED_TABLES];
+export const WATCH_HISTORY_TABLES = ["watch_check_runs", "watch_observations", "watch_notifications", "watch_notification_offers"];
+const COUNT_TABLES = [...FIRST_CLASS_TABLES, ...RESERVED_TABLES, ...WATCH_HISTORY_TABLES];
 import { mapSqliteError } from "./store.mjs";
 import {
-  canonicalTimestamp, invalid, isValidDate, isValidMoney, nameCi, validateCurrency, validateDate, validateEnum, validateMoney, validateName, validateQuantity,
+  canonicalTimestamp, CONDITIONS, FREQUENCIES, invalid, isValidDate, isValidMoney, nameCi, validateCurrency, validateDate, validateEnum, validateMoney, validateName, validateQuantity,
 } from "./validate.mjs";
 
 function sortByCreatedId(a, b) {
@@ -45,6 +46,11 @@ export function exportStore(ctx, { hooks = {} } = {}) {
         reason: r.reason ?? null, created_at: r.created_at,
       }));
     for (const t of RESERVED_TABLES) {
+      const rows = db.prepare(`SELECT * FROM ${t}`).all().map((r) => ({ ...r }));
+      rows.sort(sortByCreatedId);
+      data[t] = rows;
+    }
+    for (const t of WATCH_HISTORY_TABLES) {
       const rows = db.prepare(`SELECT * FROM ${t}`).all().map((r) => ({ ...r }));
       rows.sort(sortByCreatedId);
       data[t] = rows;
@@ -208,9 +214,16 @@ function badImport(message, details) {
 }
 
 const RESERVED_COLUMNS = {
-  watches: ["id", "item_id", "target_amount", "target_currency", "include_shipping", "acceptable_condition", "sources", "frequency", "expires_at", "notification_destination", "status", "created_at", "updated_at"],
+  watches: ["id", "item_id", "target_amount", "target_currency", "include_shipping", "acceptable_condition", "sources", "frequency", "expires_at", "notification_destination", "status", "created_at", "updated_at", "model", "variant", "next_due_at", "last_checked_at", "last_alert_at", "stop_reason", "alert_generation"],
   order_references: ["id", "item_id", "provider", "order_ref", "status", "placed_at", "notes", "created_at", "updated_at"],
   todero_mappings: ["id", "local_entity_type", "local_id", "todero_id", "created_at"],
+};
+
+const WATCH_HISTORY_COLUMNS = {
+  watch_check_runs: ["id", "watch_id", "checked_at", "sources_checked", "sources_failed", "all_sources_failed", "created_at"],
+  watch_observations: ["id", "watch_id", "check_run_id", "source", "seller", "link", "model", "variant", "condition", "availability", "price_amount", "price_currency", "delivery_amount", "total_amount", "compared_amount", "matched", "non_match_reason", "checked_at", "created_at"],
+  watch_notifications: ["id", "watch_id", "check_run_id", "kind", "alert_generation", "status", "payload", "created_at", "delivered_at"],
+  watch_notification_offers: ["id", "notification_id", "observation_id", "seller", "link", "variant", "condition", "compared_amount", "created_at"],
 };
 
 function isPlainObject(v) {
@@ -247,7 +260,7 @@ function validateDocument(doc) {
     if (doc[vf] === undefined || doc[vf] === null) badImport(`import document is missing ${vf}`, { field: vf });
     if (!Number.isInteger(doc[vf]) || doc[vf] < 1) badImport(`import document ${vf} must be a positive integer`, { field: vf });
   }
-  if (doc.format_version > 1 || doc.schema_version > 2) {
+  if (doc.format_version > 1 || doc.schema_version > CURRENT_SCHEMA_VERSION) {
     throw new CliError("newer_schema", `import document version is newer than supported (format_version ${doc.format_version}, schema_version ${doc.schema_version})`);
   }
   const data = doc.data;
@@ -450,8 +463,16 @@ function validateDocument(doc) {
       for (const cf of ["price_currency", "target_currency"]) {
         if (r[cf] !== null && r[cf] !== undefined) validateCurrency(r[cf], `${t}.${cf}`);
       }
-      for (const df of ["checked_at", "expires_at", "placed_at"]) {
-        if (r[df] !== null && r[df] !== undefined && (typeof r[df] !== "string" || Number.isNaN(Date.parse(r[df])))) {
+      for (const df of ["checked_at", "expires_at", "placed_at", "next_due_at", "last_checked_at", "last_alert_at"]) {
+        if (r[df] === null || r[df] === undefined) continue;
+        // Canonicalize to Z before storing: due/expiry checks compare
+        // timestamps as strings, so an offset form stored verbatim
+        // would order wrong. Watch timestamps must be full instants
+        // (like validateTimestamp); other reserved date fields keep
+        // the looser validity check when not a full instant.
+        const canonical = canonicalTimestamp(r[df]);
+        if (canonical !== null) { r[df] = canonical; continue; }
+        if (t === "watches" || typeof r[df] !== "string" || Number.isNaN(Date.parse(r[df]))) {
           badImport(`${t}.${df} is not a valid date`, { table: t, field: df });
         }
       }
@@ -460,6 +481,42 @@ function validateDocument(doc) {
       }
       if (t === "watches" && r.status !== null && r.status !== undefined && !["active", "paused", "stopped", "expired"].includes(r.status)) {
         badImport("watches.status is not a valid value", { table: t, field: "status" });
+      }
+      if (t === "watches") {
+        if (r.frequency !== null && r.frequency !== undefined && !FREQUENCIES.includes(r.frequency)) {
+          badImport("watches.frequency is not a valid value", { table: t, field: "frequency" });
+        }
+        if (r.stop_reason !== null && r.stop_reason !== undefined && !["user", "purchased", "archived"].includes(r.stop_reason)) {
+          badImport("watches.stop_reason is not a valid value", { table: t, field: "stop_reason" });
+        }
+        if (r.alert_generation !== null && r.alert_generation !== undefined && (!Number.isInteger(r.alert_generation) || r.alert_generation < 0)) {
+          badImport("watches.alert_generation must be a non-negative integer", { table: t, field: "alert_generation" });
+        }
+        // Lenient legacy encodings only (bare condition / null); malformed
+        // structured values stay invalid_input.
+        if (r.acceptable_condition !== null && r.acceptable_condition !== undefined) {
+          const v = r.acceptable_condition;
+          let ok = typeof v === "string" && CONDITIONS.includes(v.trim().toLowerCase());
+          if (!ok && typeof v === "string") {
+            try {
+              const p = JSON.parse(v);
+              ok = Array.isArray(p) && p.every((x) => typeof x === "string" && CONDITIONS.includes(x.trim().toLowerCase()));
+            } catch { ok = false; }
+          }
+          if (!ok) badImport("watches.acceptable_condition is not a valid value", { table: t, field: "acceptable_condition" });
+        }
+        if (r.sources !== null && r.sources !== undefined) {
+          let ok = false;
+          if (typeof r.sources === "string") {
+            try {
+              const p = JSON.parse(r.sources);
+              ok = p !== null && typeof p === "object" && !Array.isArray(p)
+                && Object.keys(p).every((k) => ["include", "exclude_sources", "exclude_sellers"].includes(k))
+                && ["include", "exclude_sources", "exclude_sellers"].every((k) => p[k] === undefined || (Array.isArray(p[k]) && p[k].every((x) => typeof x === "string")));
+            } catch { ok = false; }
+          }
+          if (!ok) badImport("watches.sources is not valid JSON of the expected shape", { table: t, field: "sources" });
+        }
       }
       if (t === "todero_mappings") {
         if (r.local_entity_type !== null && r.local_entity_type !== undefined && !["list", "item"].includes(r.local_entity_type)) {
@@ -471,6 +528,76 @@ function validateDocument(doc) {
         if (r[amountField] !== null && r[amountField] !== undefined && !isValidMoney(r[amountField])) {
           badImport(`${t}.${amountField} is not a valid amount`, { table: t, field: amountField });
         }
+      }
+    }
+  }
+  // Watch history tables
+  const watchIds = new Set((data.watches || []).map((r) => r.id));
+  const tableIds = {};
+  const jsonArrayOfStrings = (v) => {
+    if (typeof v !== "string") return false;
+    try { const p = JSON.parse(v); return Array.isArray(p) && p.every((x) => typeof x === "string"); } catch { return false; }
+  };
+  const jsonObject = (v) => {
+    if (typeof v !== "string") return false;
+    try { const p = JSON.parse(v); return p !== null && typeof p === "object" && !Array.isArray(p); } catch { return false; }
+  };
+  for (const t of WATCH_HISTORY_TABLES) {
+    const rows = data[t] || [];
+    const seen = new Set();
+    tableIds[t] = seen;
+    for (const r of rows) {
+      requireRow(r, t);
+      const fail = (field, msg) => badImport(msg, { table: t, field, ids: r.id ? [r.id] : [] });
+      for (const key of Object.keys(r)) {
+        if (!WATCH_HISTORY_COLUMNS[t].includes(key)) fail(key, `${t} row has unknown field ${key}`);
+        const v = r[key];
+        if (v !== null && v !== undefined && typeof v !== "string" && typeof v !== "number" && typeof v !== "boolean") fail(key, `${t}.${key} must be a scalar value`);
+      }
+      validateUlidField(r.id, t, "id");
+      if (seen.has(r.id)) fail("id", `duplicate ${t} id ${r.id}`);
+      seen.add(r.id);
+      validateAndCanonicalizeTimestamp(r, t, "created_at");
+      if (t === "watch_check_runs" || t === "watch_observations") validateAndCanonicalizeTimestamp(r, t, "checked_at");
+      if (t === "watch_notifications" && r.delivered_at !== null && r.delivered_at !== undefined) validateAndCanonicalizeTimestamp(r, t, "delivered_at");
+      if ("watch_id" in r || t !== "watch_notification_offers") {
+        if (r.watch_id !== undefined) {
+          validateUlidField(r.watch_id, t, "watch_id");
+          if (!watchIds.has(r.watch_id)) fail("watch_id", `${t} row references a watch absent from the document`);
+        } else if (t !== "watch_notification_offers") fail("watch_id", `${t}.watch_id is required`);
+      }
+      if (t === "watch_check_runs") {
+        if (!jsonArrayOfStrings(r.sources_checked)) fail("sources_checked", "watch_check_runs.sources_checked must be a JSON array of strings");
+        if (!jsonArrayOfStrings(r.sources_failed)) fail("sources_failed", "watch_check_runs.sources_failed must be a JSON array of strings");
+        if (r.all_sources_failed !== undefined && ![0, 1, true, false].includes(r.all_sources_failed)) fail("all_sources_failed", "watch_check_runs.all_sources_failed must be 0 or 1");
+      }
+      if (t === "watch_observations") {
+        validateUlidField(r.check_run_id, t, "check_run_id");
+        if (!tableIds.watch_check_runs.has(r.check_run_id)) fail("check_run_id", "watch_observations row references a check run absent from the document");
+        if (r.availability !== null && r.availability !== undefined && !["in_stock", "out_of_stock", "preorder", "backorder", "unknown"].includes(r.availability)) fail("availability", "watch_observations.availability is not a valid value");
+        if (r.non_match_reason !== null && r.non_match_reason !== undefined && !["model_mismatch", "variant_mismatch", "condition_mismatch", "currency_mismatch", "out_of_stock", "shipping_unknown", "excluded", "above_target"].includes(r.non_match_reason)) fail("non_match_reason", "watch_observations.non_match_reason is not a valid value");
+        if (r.matched !== undefined && ![0, 1, true, false].includes(r.matched)) fail("matched", "watch_observations.matched must be 0 or 1");
+        if (r.price_currency !== null && r.price_currency !== undefined) validateCurrency(r.price_currency, "watch_observations.price_currency");
+        for (const f of ["price_amount", "delivery_amount", "total_amount", "compared_amount"]) {
+          if (r[f] !== null && r[f] !== undefined && !isValidMoney(r[f])) fail(f, `watch_observations.${f} is not a valid amount`);
+        }
+      }
+      if (t === "watch_notifications") {
+        if (r.check_run_id !== null && r.check_run_id !== undefined) {
+          validateUlidField(r.check_run_id, t, "check_run_id");
+          if (!tableIds.watch_check_runs.has(r.check_run_id)) fail("check_run_id", "watch_notifications row references a check run absent from the document");
+        }
+        if (!["alert", "failing", "expired"].includes(r.kind)) fail("kind", "watch_notifications.kind is not a valid value");
+        if (!["pending", "delivered", "undelivered", "superseded"].includes(r.status)) fail("status", "watch_notifications.status is not a valid value");
+        if (r.alert_generation !== undefined && (!Number.isInteger(r.alert_generation) || r.alert_generation < 0)) fail("alert_generation", "watch_notifications.alert_generation must be a non-negative integer");
+        if (!jsonObject(r.payload)) fail("payload", "watch_notifications.payload must be a JSON object string");
+      }
+      if (t === "watch_notification_offers") {
+        validateUlidField(r.notification_id, t, "notification_id");
+        if (!tableIds.watch_notifications.has(r.notification_id)) fail("notification_id", "watch_notification_offers row references a notification absent from the document");
+        validateUlidField(r.observation_id, t, "observation_id");
+        if (!tableIds.watch_observations.has(r.observation_id)) fail("observation_id", "watch_notification_offers row references an observation absent from the document");
+        if (r.compared_amount !== null && r.compared_amount !== undefined && !isValidMoney(r.compared_amount)) fail("compared_amount", "watch_notification_offers.compared_amount is not a valid amount");
       }
     }
   }
@@ -581,6 +708,14 @@ export function importStore(ctx, rawDoc, { hooks = {} } = {}) {
     for (const t of RESERVED_TABLES) {
       for (const r of data[t] || []) {
         const cols = RESERVED_COLUMNS[t].filter((c) => c in r);
+        const sql = `INSERT INTO ${t}(${cols.join(",")}) VALUES (${cols.map(() => "?").join(",")})`;
+        db.prepare(sql).run(...cols.map((c) => (typeof r[c] === "boolean" ? (r[c] ? 1 : 0) : r[c])));
+      }
+    }
+    // Dependency order: runs, observations, notifications, offers.
+    for (const t of WATCH_HISTORY_TABLES) {
+      for (const r of data[t] || []) {
+        const cols = WATCH_HISTORY_COLUMNS[t].filter((c) => c in r);
         const sql = `INSERT INTO ${t}(${cols.join(",")}) VALUES (${cols.map(() => "?").join(",")})`;
         db.prepare(sql).run(...cols.map((c) => (typeof r[c] === "boolean" ? (r[c] ? 1 : 0) : r[c])));
       }

@@ -8,6 +8,7 @@ import { CURRENT_SCHEMA_VERSION } from "./schema.mjs";
 import { ensureSqliteOrReexec, UNAVAILABLE_MESSAGE } from "./sqlite.mjs";
 import { openStore } from "./store.mjs";
 import { deleteAll, exportStore, importStore } from "./transfer.mjs";
+import * as watches from "./watches.mjs";
 
 export const VERSION = "0.1.0";
 
@@ -76,6 +77,32 @@ export const COMMANDS = [
   { name: "decision list", summary: "List decisions for an item, newest first", positionals: ["item-ref"], flags: { candidate: V } },
   { name: "candidate compare", summary: "Compare live candidates for an item, grouped by price currency", positionals: ["item-ref"], flags: {} },
   { name: "item resume", summary: "Resume research on an item: requirements, live candidates, rejections", positionals: ["item-ref"], flags: {} },
+  {
+    name: "watch add", summary: "Create an active price watch for an item", positionals: ["item-ref"],
+    flags: {
+      "target-amount": V, "target-currency": V, "include-shipping": B, model: V, variant: V,
+      condition: M, source: M, "exclude-source": M, "exclude-seller": M,
+      frequency: V, "expires-at": V, destination: V,
+    },
+  },
+  { name: "watch list", summary: "List price watches (default: active and paused)", positionals: [], flags: { status: V, item: V } },
+  { name: "watch show", summary: "Show one price watch", positionals: ["watch-ref"], flags: {} },
+  {
+    name: "watch edit", summary: "Edit an active or paused price watch", positionals: ["watch-ref"],
+    flags: {
+      "target-amount": V, "target-currency": V, "include-shipping": B, "exclude-shipping": B,
+      condition: M, source: M, "exclude-source": M, "exclude-seller": M, "clear-sources": B,
+      frequency: V, "expires-at": V, "clear-expires-at": B, destination: V, "clear-destination": B,
+    },
+  },
+  { name: "watch pause", summary: "Pause a price watch", positionals: ["watch-ref"], flags: {} },
+  { name: "watch resume", summary: "Resume a paused price watch", positionals: ["watch-ref"], flags: {} },
+  { name: "watch stop", summary: "Stop a price watch (terminal)", positionals: ["watch-ref"], flags: {} },
+  { name: "watch due", summary: "List watches due for a check (also expires overdue watches)", positionals: [], flags: {} },
+  { name: "watch record-check", summary: "Record one agent-conducted check for a watch", positionals: ["watch-ref"], flags: { input: V, "input-json": V } },
+  { name: "watch notifications", summary: "List watch notifications (default: the delivery queue)", positionals: [], flags: { status: V, watch: V } },
+  { name: "watch confirm-delivery", summary: "Confirm a notification was delivered", positionals: ["notification-id"], flags: {} },
+  { name: "watch fail-delivery", summary: "Record that a notification delivery failed", positionals: ["notification-id"], flags: {} },
   { name: "export", summary: "Export the whole store as versioned JSON", positionals: [], flags: { out: V } },
   { name: "import", summary: "Import an export into an empty store (path or - for stdin)", positionals: ["path"], flags: {} },
   { name: "delete-all", summary: "Delete the whole store (requires --confirm-delete-all)", positionals: [], flags: { "confirm-delete-all": B } },
@@ -109,6 +136,18 @@ const HANDLERS = {
   "decision list": commands.decisionList,
   "candidate compare": commands.candidateCompare,
   "item resume": commands.itemResume,
+  "watch add": watches.watchAdd,
+  "watch list": watches.watchList,
+  "watch show": watches.watchShow,
+  "watch edit": watches.watchEdit,
+  "watch pause": watches.watchPause,
+  "watch resume": watches.watchResume,
+  "watch stop": watches.watchStop,
+  "watch due": watches.watchDue,
+  "watch record-check": watches.watchRecordCheck,
+  "watch notifications": watches.watchNotifications,
+  "watch confirm-delivery": watches.watchConfirmDelivery,
+  "watch fail-delivery": watches.watchFailDelivery,
   info: commands.info,
   export: exportCommand,
   import: importCommand,
@@ -267,7 +306,7 @@ function exportCommand(ctx, { flags }) {
       throw new CliError("io_error", `cannot write export to ${flags.out}: ${e.message}`);
     }
     const counts = { lists: doc.data.lists.length, items: doc.data.items.length };
-    for (const t of ["candidate_offers", "decisions", "watches", "order_references", "todero_mappings"]) counts[t] = doc.data[t].length;
+    for (const t of ["candidate_offers", "decisions", "watches", "watch_check_runs", "watch_observations", "watch_notifications", "watch_notification_offers", "order_references", "todero_mappings"]) counts[t] = (doc.data[t] || []).length;
     return { data: { path: flags.out, counts } };
   }
   return { data: doc };

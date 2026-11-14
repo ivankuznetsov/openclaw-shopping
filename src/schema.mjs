@@ -2,7 +2,7 @@ import { CliError } from "./errors.mjs";
 import { createIdGenerator } from "./ids.mjs";
 import { canonicalTimestamp } from "./validate.mjs";
 
-export const CURRENT_SCHEMA_VERSION = 2;
+export const CURRENT_SCHEMA_VERSION = 3;
 
 const V1_DDL = `
 CREATE TABLE lists (
@@ -307,6 +307,60 @@ CREATE INDEX decisions_item_id ON decisions(item_id);
   initializeChosenCandidates(db);
 }
 
+function upTo3(db) {
+  // Additive only: loose legacy watches rows survive untouched.
+  for (const col of [
+    "model TEXT", "variant TEXT", "next_due_at TEXT", "last_checked_at TEXT",
+    "last_alert_at TEXT", "stop_reason TEXT",
+    "alert_generation INTEGER NOT NULL DEFAULT 0",
+  ]) db.exec(`ALTER TABLE watches ADD COLUMN ${col}`);
+  db.exec(`
+CREATE TABLE watch_check_runs (
+  id TEXT PRIMARY KEY,
+  watch_id TEXT NOT NULL REFERENCES watches(id) ON DELETE CASCADE,
+  checked_at TEXT NOT NULL,
+  sources_checked TEXT NOT NULL,
+  sources_failed TEXT NOT NULL,
+  all_sources_failed INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL
+);
+CREATE TABLE watch_observations (
+  id TEXT PRIMARY KEY,
+  watch_id TEXT NOT NULL REFERENCES watches(id) ON DELETE CASCADE,
+  check_run_id TEXT NOT NULL REFERENCES watch_check_runs(id) ON DELETE CASCADE,
+  source TEXT, seller TEXT, link TEXT, model TEXT, variant TEXT,
+  condition TEXT, availability TEXT,
+  price_amount TEXT, price_currency TEXT,
+  delivery_amount TEXT, total_amount TEXT, compared_amount TEXT,
+  matched INTEGER NOT NULL DEFAULT 0,
+  non_match_reason TEXT,
+  checked_at TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
+CREATE TABLE watch_notifications (
+  id TEXT PRIMARY KEY,
+  watch_id TEXT NOT NULL REFERENCES watches(id) ON DELETE CASCADE,
+  check_run_id TEXT REFERENCES watch_check_runs(id) ON DELETE CASCADE,
+  kind TEXT NOT NULL CHECK(kind IN ('alert','failing','expired')),
+  alert_generation INTEGER NOT NULL DEFAULT 0,
+  status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','delivered','undelivered','superseded')),
+  payload TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  delivered_at TEXT
+);
+CREATE TABLE watch_notification_offers (
+  id TEXT PRIMARY KEY,
+  notification_id TEXT NOT NULL REFERENCES watch_notifications(id) ON DELETE CASCADE,
+  observation_id TEXT NOT NULL REFERENCES watch_observations(id) ON DELETE CASCADE,
+  seller TEXT, link TEXT, variant TEXT, condition TEXT, compared_amount TEXT,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX watch_check_runs_watch ON watch_check_runs(watch_id, created_at, id);
+CREATE INDEX watch_observations_watch ON watch_observations(watch_id, created_at, id);
+CREATE INDEX watch_notifications_watch ON watch_notifications(watch_id, status);
+`);
+}
+
 export const MIGRATIONS = [
   {
     to: 1,
@@ -318,6 +372,12 @@ export const MIGRATIONS = [
     to: 2,
     up(db) {
       upTo2(db);
+    },
+  },
+  {
+    to: 3,
+    up(db) {
+      upTo3(db);
     },
   },
 ];

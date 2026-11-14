@@ -1,6 +1,6 @@
 ---
 name: openclaw-shopping
-description: Save and manage shopping wants locally, research candidate offers with the Shop skill and web tools, compare them, and remember accept/reject decisions across sessions (lists, items, budgets, candidates, decisions, shortlists, purchases made elsewhere, export and deletion). Use when the user wants to remember something to buy later, review outstanding wants, research or compare offers for a saved item, or record a purchase. This skill does not watch prices, place orders, check out, or track orders.
+description: Save and manage shopping wants locally, research candidate offers with the Shop skill and web tools, compare them, remember accept/reject decisions across sessions, and run explicit user-requested price watches with alerts (lists, items, budgets, candidates, decisions, shortlists, price watches, purchases made elsewhere, export and deletion). Use when the user wants to remember something to buy later, review outstanding wants, research or compare offers for a saved item, watch a price, or record a purchase. This skill does not place orders, check out, or track orders.
 metadata: {"openclaw":{"requires":{"bins":["wants"]},"install":[{"kind":"node","package":"openclaw-shopping","bins":["wants"]}]}}
 ---
 
@@ -30,14 +30,12 @@ compare offers for a saved item, record that they accepted or rejected
 an option, record a purchase they made elsewhere, export their shopping
 data, or delete it.
 
-Do not use it to watch prices, buy anything, or track orders: those
-capabilities do not exist in this version. If the user asks for a price
-watch, say watches are not available yet and offer to note the target
-price in the item's notes or budget instead. Accepting an offer in this
-skill shortlists and chooses it; it never buys anything.
+Do not use it to buy anything or track orders: those capabilities do
+not exist in this version. Accepting an offer in this skill shortlists
+and chooses it; it never buys anything.
 
-Saving an item never starts research. Research runs only when the user
-asks to research or compare an item.
+Saving an item never starts research and never starts a price watch.
+Research and watches run only when the user explicitly asks for them.
 
 ## Capture workflow
 
@@ -119,11 +117,119 @@ If a command fails with `ambiguous`, do not guess. Ask a clarifying
 question naming the candidates, then retry with the exact title (or
 the identifier from the candidates) once the user chooses.
 
+## Price watches
+
+A watch belongs to exactly one saved item and needs an exact product
+and variant. The `wants` CLI never checks retailers itself: during a
+scheduled run you (the agent) do the live check and record the
+findings; the CLI decides matching, deduplication, and what is ready
+to send. See `references/check-format.md` for the check document.
+
+### Create a watch
+
+1. The watch needs a saved item. Save the item first only when the
+   user asked to watch it (saving alone never starts a watch). An
+   open-ended need cannot be watched; help the user pick the exact
+   product and variant first.
+2. Parse the request into flags: "below £120 delivered" means
+   `--target-amount 120 --target-currency GBP --include-shipping`;
+   without "delivered"/"including shipping" the target is the item
+   price only. Defaults: condition `new`, frequency daily, no expiry,
+   sources = the sources already checked for the item's comparison
+   (snapshotted verbatim into the watch's `sources.include` — these
+   exact strings are the source names later checks must use),
+   destination = the current conversation/channel (pass it as
+   `--destination`).
+3. Create it active immediately with `wants watch add` — the explicit
+   request is the consent. Ask the user only when the CLI reports a
+   blocker: target amount, variant, or currency (item budget
+   currency first, then a remembered preference, else ask once).
+4. Confirm back the stored fields, which defaults were used, the
+   frequency, and that they can say pause or stop any time.
+5. Then find-or-create-or-re-enable the one shared automation: find
+   the OpenClaw automation named `openclaw-shopping price watches`;
+   create it (never a duplicate) when absent, re-enable it when
+   disabled, and leave it when already enabled. It runs the
+   scheduled-run workflow below every 6 hours. Use whatever
+   automation tools the host provides; if this host cannot manage
+   automations from a skill, tell the user the one manual setup step
+   in `references/smoke.md` is needed, as part of the confirm-back.
+
+### Manage watches
+
+Use `wants watch list [--item <item-ref>]` to find a watch (and its
+ULID when an item has several), `wants watch show` for last check,
+last alert, next due, and status, and `wants watch pause|resume|stop`
+and `wants watch edit` for changes. Stop is terminal; pause is
+reversible. Recording a purchase of, or archiving, the item stops its
+watches automatically — mention that in those confirmations.
+
+### Scheduled run ("check my watches now" runs the same steps)
+
+1. Run `wants watch due`.
+2. For each due watch, research the exact model and variant with the
+   Shop skill first, then web tools, honouring the watch's source
+   include/exclude lists. Copy each `source` name in the check
+   document verbatim from the watch's `sources.include` strings as
+   shown in the `wants watch due` output (when `include` is empty,
+   any consistent source name works). Never substitute a channel or
+   retailer paraphrase: a name that does not match an `include`
+   string lands every offer `excluded` and never counts toward
+   failing-streak coverage, so no alert ever fires. Write the
+   findings to a temp file in the
+   `record-check` format (`references/check-format.md`): a source
+   that errored or blocked is `failed`, a source checked with
+   nothing suitable is `no_matching_offer`, unknown delivery is
+   `delivery_amount: null`. Omit `checked_at` — the CLI stamps the
+   time.
+3. Run `wants watch record-check <watch-id> --input <file>`. A
+   `watch_not_active` result means the user paused or stopped it
+   mid-run; move on silently.
+4. Run `wants watch notifications` and deliver each queued payload's
+   `text` verbatim through OpenClaw messaging to its destination,
+   then run `wants watch confirm-delivery <id>` on success or
+   `wants watch fail-delivery <id>` on any send failure.
+5. Deliver `failing` and `expired` notices the same way. The default
+   queue already includes undelivered `expired` notices awaiting
+   retry; deliver or retry them here, once per tick.
+6. End-of-run bookkeeping: re-run `wants watch list` and
+   `wants watch notifications`, and disable the shared automation
+   only when no active or paused watch remains and the delivery
+   queue is empty (no pending notification and no undelivered
+   `expired` notice). Expiry that happened during this run is handled
+   here, and unresolved final notices keep their retry ticks.
+
+Only the CLI decides matches and alerts. Never announce a price drop
+from your own research without a pending notification saying so.
+
+Watch-specific hard rules:
+
+- Saving an item never starts a watch.
+- Never invent a price, shipping cost, or availability. Unknown
+  shipping is recorded as unknown (`delivery_amount: null`), never
+  zero.
+- Never convert currencies. A delivery cost or total stated in a
+  different currency than the price is recorded as `null`.
+- When a listing is the watch's exact product, copy the watch's
+  `model` and `variant` strings from the `wants watch due` output
+  into the offer exactly. When it is a different model or variant,
+  record the listing's actual model and variant so the CLI records
+  the mismatch. Never use near-enough wording for the right product,
+  and never the watch's strings for the wrong one.
+- Copy each check document `source` name verbatim from the watch's
+  `sources.include` strings (the same copy-exactly rule as
+  model/variant). Do not invent a channel name such as `shop` unless
+  that exact string is in `include` (or `include` is empty).
+- Never claim more than the best offer found among the sources
+  checked. Copy seller links exactly. A failed source is recorded as
+  failed, never as a price.
+
 ## Purchases made elsewhere
 
 When the user says they bought something, record it with
 `wants item purchase`, including the price and where they bought it
-when they mention them. This removes it from outstanding wants.
+when they mention them. This removes it from outstanding wants and
+stops any price watches on the item (say so when confirming).
 
 ## Export and deletion
 

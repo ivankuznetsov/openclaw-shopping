@@ -61,7 +61,7 @@ Test-only environment hooks (never needed by users):
 | 2 | `invalid_input`, `unknown_command` | usage or validation failure; nothing written |
 | 3 | `not_found` | referenced list or item does not exist |
 | 4 | `ambiguous` | text reference matches several items; `error.details.candidates` lists them; nothing changed |
-| 5 | `name_exists`, `list_not_empty`, `store_not_empty`, `newer_schema`, `default_list`, `output_exists` | conflicts with current state |
+| 5 | `name_exists`, `list_not_empty`, `store_not_empty`, `newer_schema`, `default_list`, `output_exists`, `watch_not_active` | conflicts with current state; `watch_not_active` is a watch in the wrong lifecycle state (or an incomplete legacy watch row) |
 | 6 | `busy` | another session holds the store or lifecycle lease; retry shortly |
 | 7 | `corrupt_db`, `io_error` | unreadable/corrupt database or filesystem failure |
 | 8 | `confirmation_required` | `delete-all` without `--confirm-delete-all`; nothing touched |
@@ -124,6 +124,18 @@ references resolve as described under "Reference resolution".
 | `candidate compare <item-ref>` | Compare live candidates: currency groups, ranking, violations, warnings, exclusions. |
 | `decision add <item-ref> [flags]` | Append an `accepted`/`rejected` decision (offer or product scope). |
 | `decision list <item-ref> [--candidate <candidate-ref>]` | Decision history for an item, newest first. |
+| `watch add <item-ref> [flags]` | Create an active price watch for an item. |
+| `watch list [--status ...] [--item <item-ref>]` | List watches; default active and paused. |
+| `watch show <watch-ref>` | Show one watch, with `last_alert`. |
+| `watch edit <watch-ref> [flags]` | Edit an active or paused watch. |
+| `watch pause <watch-ref>` | Pause a watch (idempotent). |
+| `watch resume <watch-ref>` | Resume a paused watch (due on the next run). |
+| `watch stop <watch-ref>` | Stop a watch terminally; history is kept. |
+| `watch due` | Expire overdue watches, then list active watches due for a check. |
+| `watch record-check <watch-ref> [--input <path\|-> \| --input-json <json>]` | Record one agent-conducted check; may queue a notification. |
+| `watch notifications [--status ...] [--watch <watch-ref>]` | List notifications; default is the delivery queue. |
+| `watch confirm-delivery <notification-id>` | Mark a notification delivered. |
+| `watch fail-delivery <notification-id>` | Mark a notification undelivered. |
 | `export [--out <path>]` | Export the whole store as versioned JSON. |
 | `import <path>` / `import -` | Import an export into an empty store. |
 | `delete-all --confirm-delete-all` | Delete the whole store permanently. |
@@ -278,6 +290,97 @@ and product rejections (`candidate: null` with `model`/`variant`);
 `needs_rereview` marks rejections made before the item last changed.
 No new error codes were introduced for any of these commands.
 
+## Price watches
+
+A watch belongs to exactly one existing item and snapshots the exact
+model and variant to match. The fixed watch view is `{id, item_id,
+item_title, model, variant, target, include_shipping, conditions,
+sources, frequency, expires_at, destination, status, stop_reason,
+alert_generation, next_due_at, last_checked_at, last_alert_at,
+last_check, created_at, updated_at}`; `target` is `{amount,
+currency}` or `null`, `conditions` a list drawn from `new`, `used`,
+`refurbished`, `open-box`, `sources` is `{include, exclude_sources,
+exclude_sellers}`, `frequency` is `6h`, `12h`, `daily`, or `weekly`,
+and `last_check` is `{checked_at, sources_checked, sources_failed}`
+or `null`. `watch show` adds `last_alert`. A watch reference is a
+ULID, or an item reference that resolves to that item's single
+active/paused watch (`ambiguous`, exit 4, when it has several;
+`watch show` considers every status). When an item has no
+active/paused watch, the management and `record-check` commands
+fall back to its terminal watch so a stopped/expired watch
+addressed by item title fails with `watch_not_active`, not
+`not_found`.
+
+`watch add` requires `--target-amount`; the currency is
+`--target-currency` or the item's budget currency, else
+`invalid_input`. The item must be active and a specific product
+(`kind: need` is refused), with a model and variant from `--model` /
+`--variant` or the item. Defaults: conditions `["new"]`, frequency
+`daily`, item price only unless `--include-shipping`, sources
+snapshotted from the item comparison's checked sources (its
+candidate evidence labels) unless `--source` is given. The watch is
+created `active` and due immediately. Several watches per item are
+allowed and never merged; `item add` never creates a watch.
+
+`watch edit` (active/paused only, else `watch_not_active`, exit 5)
+merges `--target-amount`/`--target-currency` as a pair, replaces the
+condition set and each source list wholesale when given, and accepts
+`--include-shipping`/`--exclude-shipping`, `--clear-sources`,
+`--frequency`, `--expires-at`/`--clear-expires-at`, and
+`--destination`/`--clear-destination`. Omitting a flag never clears.
+Changing the target, conditions, or shipping rule resets the alert
+baseline (`alert_generation`); changing target, conditions, shipping,
+sources, or destination supersedes queued alert/failing
+notifications. Item, model, and variant are not editable.
+
+`watch pause` is reversible; `watch resume` makes the watch due on
+the next run; `watch stop` is terminal (`stop_reason: user`) and
+keeps history. Pause and stop supersede queued alert/failing
+notifications. Recording a purchase of, or archiving, the item stops
+its active/paused watches (`stop_reason: purchased` / `archived`),
+including the items archived by `list delete --archive-items`.
+There is no per-watch delete; `item remove` and `delete-all` remove
+watch history with everything else.
+
+`watch due` first expires active/paused watches whose `expires_at`
+has passed (each gets exactly one `expired` notification), then
+returns active watches with `next_due_at` reached. Legacy watch rows
+missing required fields are never due and never alert.
+
+`watch record-check` takes exactly one of `--input <path|->` or
+`--input-json <json>`: the versioned check document in
+`references/check-format.md`. It records one check run and one
+observation per offer from non-failed sources, verdicts each offer
+in fixed precedence (`model_mismatch`, `variant_mismatch`,
+`condition_mismatch`, `currency_mismatch`, `out_of_stock`,
+`excluded`, `shipping_unknown`, `above_target`), and advances
+`next_due_at` by one frequency interval from the check time. The
+compared total is the stated total, else price plus delivery, when
+shipping is included — unknown delivery is `shipping_unknown`,
+never zero — and the item price alone otherwise. Recording against
+a non-active or incomplete watch is `watch_not_active` and writes
+nothing; a watch past its expiry is expired (with its final notice)
+and the check refused.
+
+Notifications are a delivery handoff: a check that should alert
+creates a `pending` notification `{id, watch_id, kind, status,
+payload, created_at, delivered_at}` with `kind` `alert`, `failing`,
+or `expired`. The agent sends `payload.text` through OpenClaw
+messaging, then calls `watch confirm-delivery` or
+`watch fail-delivery`. Only `delivered` alerts count for
+deduplication: the same offer at the same or a higher total stays
+silent, a total at least 5% below the lowest alerted re-alerts, a
+new offer re-alerts, and an offer that rose above target and dropped
+back re-alerts. `watch notifications` with no `--status` is the
+delivery queue: every `pending` notification plus undelivered
+`expired` notices awaiting retry. Three consecutive checks where
+every expected source failed queue one `failing` notice per streak.
+Confirming a stale notification (watch no longer active, baseline
+reset, or destination changed since it was queued) supersedes it and
+fails with `invalid_input`; an `expired` notice can be confirmed
+from `pending` or `undelivered` (the same notice retried, never
+duplicated).
+
 ## Lifecycle
 
 Status moves `active -> purchased` or `active -> archived`;
@@ -331,13 +434,16 @@ warning.
 
 `export` produces a versioned JSON document
 (`{"format":"openclaw-shopping-export","format_version":1,
-"schema_version":2,"exported_at":...,"data":{...}}`) containing every
+"schema_version":3,"exported_at":...,"data":{...}}`) containing every
 entity: lists, items (including `chosen_candidate_id`), candidates in
 storage form (the candidate view without the computed
 `delivered_total`, with `evidence`, points, and `history`), decisions
 in insertion order (the order that carries latest-wins timestamp
-ties — never reorder them), and the reserved watches, order_references,
-and todero_mappings arrays. Export validates the document with the
+ties — never reorder them), watches with their check runs,
+observations, notifications, and notification offers in the
+`watch_check_runs`, `watch_observations`, `watch_notifications`, and
+`watch_notification_offers` arrays, and the reserved
+order_references and todero_mappings arrays. Export validates the document with the
 importer's rules before succeeding: a store that could not be
 restored (for example, a legacy candidate missing seller, link,
 evidence, or a valid `checked_at`) makes export fail with
@@ -416,11 +522,22 @@ candidates missing seller/link/evidence/`checked_at` do migrate, but
 they read as stale (`checked_at_unknown`) and export refuses until
 they are repaired with `candidate edit`.
 
+## Schema v3 migration
+
+Opening a v2 store migrates it to schema 3 automatically (with the
+usual pre-migration backup): watches gain model/variant snapshots,
+scheduling fields, and an alert generation, and the watch check-run,
+observation, and notification history tables are created empty.
+Loose legacy watch rows survive untouched; rows missing the fields a
+real watch needs are simply never due.
+
 ## Not in this version
 
-Price watches and scheduled re-checks, purchase/checkout, order
-tracking, and account sync do not exist in this version; there are no
-commands for them. Product research and comparison happen in the
-agent workflow (see `references/research.md`) — the CLI itself makes
-no network calls. There is no human-readable output mode and no
+Purchase/checkout, order tracking, and account sync do not exist in
+this version; there are no commands for them. Price-watch checks and
+product research happen in the agent workflow (see `SKILL.md` and
+`references/research.md`) — the CLI itself makes no network calls
+and runs no scheduler: `watch due` is evaluated when the agent's
+automation next runs. There is no currency conversion, no
+email/SMS notification, and no human-readable output mode or
 Markdown/CSV export.

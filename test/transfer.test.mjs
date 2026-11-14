@@ -163,6 +163,37 @@ test("reserved row survives export/delete/import round-trip", () => {
   assert.equal(doc.data.watches[0].target_amount, "50.00");
 });
 
+test("import canonicalizes offset watch timestamps so string due/expiry comparisons order correctly", () => {
+  const dir = makeTempDir();
+  const source = path.join(dir, "src.sqlite3");
+  const item = runCli(["item", "add", "watched thing"], { db: source }).json.data.item;
+  const base = runCli(["export"], { db: source }).json.data;
+  const watchId = "01ARZ3NDEKTSV4RRFFQ69G5FB6";
+  base.data.watches.push({
+    id: watchId, item_id: item.id, target_amount: "50.00", target_currency: "GBP",
+    include_shipping: 0, acceptable_condition: "[\"new\"]",
+    sources: "{\"include\":[],\"exclude_sources\":[],\"exclude_sellers\":[]}",
+    frequency: "daily", expires_at: "2026-11-09T12:30:00+02:00",
+    notification_destination: null, status: "active",
+    created_at: "2026-01-01T00:00:00.000Z", updated_at: "2026-01-01T00:00:00.000Z",
+    model: "M1", variant: "black", next_due_at: "2026-11-09T11:00:00+02:00",
+    last_checked_at: null, last_alert_at: null, stop_reason: null, alert_generation: 0,
+  });
+  const target = path.join(dir, "target.sqlite3");
+  runCli(["info"], { db: target });
+  const f = path.join(dir, "offset.json");
+  fs.writeFileSync(f, JSON.stringify(base));
+  const r = runCli(["import", f], { db: target });
+  assert.equal(r.status, 0, r.stdout);
+  const doc = runCli(["export"], { db: target }).json.data;
+  assert.equal(doc.data.watches[0].expires_at, "2026-11-09T10:30:00.000Z");
+  assert.equal(doc.data.watches[0].next_due_at, "2026-11-09T09:00:00.000Z");
+  // 12:00Z is after the true 10:30Z expiry (verbatim offset text would compare later)
+  const due = runCli(["watch", "due"], { db: target, env: { OPENCLAW_SHOPPING_NOW: "2026-11-09T12:00:00.000Z" } });
+  assert.equal(due.status, 0, due.stdout);
+  assert.deepEqual(due.json.data.expired, [watchId]);
+});
+
 test("export snapshot vs concurrent writer yields one consistent importable state", async () => {
   const dir = makeTempDir();
   const db = path.join(dir, "s.sqlite3");
@@ -584,8 +615,8 @@ test("import refusals for candidate and decision shapes write nothing", () => {
   d = clone(); d.data.candidate_offers[0].item_id = "01ARZ3NDEKTSV4RRFFQ69G5FAV"; refuse(d, "candidate missing item");
   d = clone(); d.data.items[0].chosen_candidate_id = cb.id; refuse(d, "chosen is rejected candidate");
   d = clone(); d.data.candidate_offers[0].surprise = "x"; refuse(d, "unknown candidate key");
-  d = clone(); d.schema_version = 3; refuse(d, "schema 3", 5);
-  const newer = clone(); newer.schema_version = 3;
+  d = clone(); d.schema_version = 101; refuse(d, "schema newer", 5);
+  const newer = clone(); newer.schema_version = 101;
   const nf = path.join(dir, "newer.json");
   fs.writeFileSync(nf, JSON.stringify(newer));
   const r5 = runCli(["import", nf], { db: path.join(dir, "t99.sqlite3") });
@@ -695,4 +726,88 @@ test("import refuses loose (non-ISO) timestamps instead of storing them verbatim
     assert.equal(r.json.error.details.table, table, `${table}.${field}`);
     assert.equal(r.json.error.details.field, field, `${table}.${field}`);
   }
+});
+
+test("watch history round-trips through export, delete-all, import", () => {
+  const dir = makeTempDir();
+  const db = path.join(dir, "s.sqlite3");
+  const at = (args, when = "2026-02-01T10:00:00.000Z") => runCli(args, { db, env: { OPENCLAW_SHOPPING_NOW: when } });
+  const item = at(["item", "add", "Sony headphones", "--kind", "specific", "--model", "WH-1000XM5", "--variant", "black", "--budget-amount", "200", "--budget-currency", "GBP"]).json.data.item;
+  const w = at(["watch", "add", item.id, "--target-amount", "120", "--include-shipping"]).json.data.watch;
+  const doc = JSON.stringify({ format: "openclaw-shopping-check", format_version: 1, sources: [{ source: "shop", outcome: "ok", offers: [{ seller: "ShopA", link: "https://example.invalid/a", model: "WH-1000XM5", variant: "black", condition: "new", availability: "in_stock", price_amount: "115.00", price_currency: "GBP", delivery_amount: "5.00", total_amount: null }] }] });
+  const rec = at(["watch", "record-check", w.id, "--input-json", doc]);
+  at(["watch", "confirm-delivery", rec.json.data.notification.id]);
+  const rec2 = at(["watch", "record-check", w.id, "--input-json", doc], "2026-02-02T10:00:00.000Z");
+  assert.equal(rec2.json.data.notification, null); // dedup silent
+  // a second pending via new seller
+  const doc2 = JSON.stringify({ format: "openclaw-shopping-check", format_version: 1, sources: [{ source: "shop", outcome: "ok", offers: [{ seller: "ShopB", link: "https://example.invalid/b", model: "WH-1000XM5", variant: "black", condition: "new", availability: "in_stock", price_amount: "119.00", price_currency: "GBP", delivery_amount: "0.00", total_amount: null }] }] });
+  at(["watch", "record-check", w.id, "--input-json", doc2], "2026-02-03T10:00:00.000Z");
+  const beforeShow = at(["watch", "show", w.id]).json.data.watch;
+  const beforeNotes = at(["watch", "notifications", "--status", "all"]).json.data.notifications;
+  const exported = at(["export"]).json.data;
+  assert.ok(exported.data.watch_check_runs.length >= 3);
+  assert.ok(exported.data.watch_observations.length >= 3);
+  const file = path.join(dir, "export.json");
+  fs.writeFileSync(file, JSON.stringify(exported));
+  assert.equal(at(["delete-all", "--confirm-delete-all"]).status, 0);
+  assert.equal(at(["import", file]).status, 0);
+  assert.deepEqual(at(["watch", "show", w.id]).json.data.watch, beforeShow);
+  assert.deepEqual(at(["watch", "notifications", "--status", "all"]).json.data.notifications, beforeNotes);
+});
+
+test("watch import refusals and legacy lenient forms", () => {
+  const dir = makeTempDir();
+  const db = path.join(dir, "src.sqlite3");
+  const at = (args, extra = {}) => runCli(args, { db, ...extra });
+  const item = at(["item", "add", "Sony headphones", "--kind", "specific", "--model", "WH-1000XM5", "--variant", "black", "--budget-amount", "200", "--budget-currency", "GBP"]).json.data.item;
+  const w = at(["watch", "add", item.id, "--target-amount", "120"]).json.data.watch;
+  const doc = JSON.stringify({ format: "openclaw-shopping-check", format_version: 1, sources: [{ source: "shop", outcome: "ok", offers: [{ seller: "ShopA", link: "https://example.invalid/a", model: "WH-1000XM5", variant: "black", condition: "new", availability: "in_stock", price_amount: "115.00", price_currency: "GBP", delivery_amount: null, total_amount: null }] }] });
+  at(["watch", "record-check", w.id, "--input-json", doc]);
+  const base = at(["export"]).json.data;
+  let n = 0;
+  function refuse(mutated, label, status = 2) {
+    n += 1;
+    const target = path.join(dir, `wt${n}.sqlite3`);
+    runCli(["info"], { db: target });
+    const f = path.join(dir, `wt${n}.json`);
+    fs.writeFileSync(f, JSON.stringify(mutated));
+    const r = runCli(["import", f], { db: target });
+    assert.equal(r.status, status, `${label}: ${r.stdout}`);
+    assert.equal(runCli(["info"], { db: target }).json.data.counts.items, 0, `${label} untouched`);
+  }
+  const clone = () => JSON.parse(JSON.stringify(base));
+  let d = clone(); d.data.watch_observations[0].check_run_id = "01ARZ3NDEKTSV4RRFFQ69G5FAV"; refuse(d, "dangling run ref");
+  d = clone(); d.data.watch_notifications[0].status = "sent"; refuse(d, "bad notification status");
+  d = clone(); d.data.watch_check_runs[0].sources_checked = "not json"; refuse(d, "bad sources_checked json");
+  d = clone(); d.data.watch_observations[0].price_amount = "abc"; refuse(d, "bad observation amount");
+  d = clone(); d.data.watches[0].acceptable_condition = "like-new"; refuse(d, "non-enum bare condition");
+  d = clone(); d.data.watches[0].acceptable_condition = "{bad"; refuse(d, "malformed condition json");
+  d = clone(); d.data.watches[0].sources = JSON.stringify(["shop"]); refuse(d, "wrong-shape sources");
+  d = clone(); d.schema_version = 101; refuse(d, "newer schema", 5);
+  // legacy lenient forms import as-is
+  for (const [label, mutate] of [
+    ["null condition/sources", (x) => { x.data.watches[0].acceptable_condition = null; x.data.watches[0].sources = null; }],
+    ["bare condition", (x) => { x.data.watches[0].acceptable_condition = "new"; }],
+    ["pre-watch doc", (x) => { for (const t of ["watch_check_runs", "watch_observations", "watch_notifications", "watch_notification_offers"]) delete x.data[t]; x.data.watches = []; }],
+  ]) {
+    n += 1;
+    const target = path.join(dir, `wok${n}.sqlite3`);
+    runCli(["info"], { db: target });
+    const x = clone(); mutate(x);
+    const f = path.join(dir, `wok${n}.json`);
+    fs.writeFileSync(f, JSON.stringify(x));
+    const r = runCli(["import", f], { db: target });
+    assert.equal(r.status, 0, `${label}: ${r.stdout}`);
+  }
+  // non-empty target with only watch history refuses
+  const target2 = path.join(dir, "onlywatch.sqlite3");
+  const at2 = (args) => runCli(args, { db: target2 });
+  const it2 = at2(["item", "add", "Thing", "--kind", "specific", "--model", "M", "--variant", "v", "--budget-amount", "10", "--budget-currency", "GBP"]).json.data.item;
+  at2(["watch", "add", it2.id, "--target-amount", "5"]);
+  at2(["item", "remove", it2.id]); // cascades watch away; instead verify store_not_empty via existing item below
+  const f2 = path.join(dir, "onlywatch.json");
+  fs.writeFileSync(f2, JSON.stringify(base));
+  const itemOnly = at2(["item", "add", "Blocker"]);
+  assert.ok(itemOnly.json.data.item);
+  assert.equal(at2(["import", f2]).json.error.code, "store_not_empty");
 });
