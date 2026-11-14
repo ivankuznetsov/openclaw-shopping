@@ -1,6 +1,8 @@
+import { PURCHASE_COLUMNS, PURCHASE_STATES, allowFields, insertPurchaseRow, parsePurchaseJson, purchaseCurrency, purchaseDigest, purchaseMinor, purchaseOptions, purchaseQuantity, purchaseRef, purchaseShop, purchaseText, purchaseTimestamp, purchaseUuid, purchaseUrl, purchaseTermsDigest, validApprovalFor, validatePurchaseRow } from './purchase-records.mjs';
+import { randomUUID } from "node:crypto";
 import { CliError } from "./errors.mjs";
-import { compareItems, findItems, getDefaultList, resolveCandidateRef, resolveItemRef, resolveListRef } from "./resolve.mjs";
-import { compareMoney, deliveredTotal, moneyPair } from "./money.mjs";
+import { compareItems, findItems, getDefaultList, resolveAttemptRef, resolveCandidateRef, resolveItemRef, resolveListRef } from "./resolve.mjs";
+import { catalogMinorText, decimalToPurchaseMinor, compareMoney, deliveredTotal, moneyPair } from "./money.mjs";
 import { CANDIDATE_AVAILABILITIES, CANDIDATE_CONDITIONS } from "./schema.mjs";
 import { mapSqliteError } from "./store.mjs";
 import {
@@ -77,6 +79,7 @@ export function txn(db, fn) {
     if (e instanceof CliError) throw e;
     const mapped = mapSqliteError(e, "store");
     if (mapped) throw mapped;
+    if (/UNIQUE constraint failed: (purchase_attempt_lines|purchase_attempts)/i.test(e.message || '')) throw new CliError('invalid_transition','purchase checkout or item already belongs to an attempt');
     // Unique name_ci violations surface as constraint errors.
     if (/UNIQUE constraint failed: lists\.name_ci/i.test(e.message || "")) {
       throw new CliError("name_exists", "a list with that name already exists");
@@ -528,6 +531,10 @@ export function buildCandidateView(db, row) {
     evidence: evidenceFor(db, row.id),
     notes: row.notes ?? null,
     checked_at: row.checked_at ?? null,
+    current_observation_id: row.current_observation_id ?? null,
+    purchase_flow_status: row.purchase_flow_status ?? null,
+    purchase_flow_reason: row.purchase_flow_reason ?? null,
+    purchase_flow_checked_at: row.purchase_flow_checked_at ?? null,
     archived: row.archived_at !== null && row.archived_at !== undefined,
     history: historyFor(db, row.id),
     created_at: row.created_at,
@@ -648,6 +655,7 @@ export function candidateAdd(ctx, { positionals, flags }) {
           fields.price ? fields.price.amount : null, fields.price ? fields.price.currency : null,
           fields.delivery ? fields.delivery.amount : null, fields.delivery ? fields.delivery.currency : null,
           fields.availability, checkedAt, supplied.notes ?? null, null, ts, ts);
+      ctx.db.prepare("UPDATE candidate_offers SET current_observation_id=? WHERE id=?").run(ctx.idgen(),id);
       setPoints(ctx, id, "pro", pros ?? []);
       setPoints(ctx, id, "con", cons ?? []);
       setPoints(ctx, id, "unknown", applyAutoUnknowns(userUnknowns ?? [], fields));
@@ -663,7 +671,7 @@ export function candidateAdd(ctx, { positionals, flags }) {
     }
     // Retain the previous observation before applying the new one.
     ctx.db.prepare("INSERT INTO candidate_observations(id,candidate_id,price_amount,price_currency,delivery_amount,delivery_currency,checked_at,created_at) VALUES (?,?,?,?,?,?,?,?)")
-      .run(ctx.idgen(), target.id, target.price_amount ?? null, target.price_currency ?? null,
+      .run(target.current_observation_id ?? ctx.idgen(), target.id, target.price_amount ?? null, target.price_currency ?? null,
         target.delivery_amount ?? null, target.delivery_currency ?? null,
         previousCheckedAt, ts);
     // A re-record is a new observation: omitted volatile facts become unknown.
@@ -682,6 +690,7 @@ export function candidateAdd(ctx, { positionals, flags }) {
         fields.price ? fields.price.amount : null, fields.price ? fields.price.currency : null,
         fields.delivery ? fields.delivery.amount : null, fields.delivery ? fields.delivery.currency : null,
         fields.availability, checkedAt, supplied.notes !== undefined ? supplied.notes : (target.notes ?? null), ts, target.id);
+    ctx.db.prepare("UPDATE candidate_offers SET current_observation_id=? WHERE id=?").run(ctx.idgen(),target.id);
     if (pros !== undefined) setPoints(ctx, target.id, "pro", pros);
     if (cons !== undefined) setPoints(ctx, target.id, "con", cons);
     const baseUnknowns = userUnknowns !== undefined ? userUnknowns : pointsFor(ctx.db, target.id).unknowns;
@@ -1194,3 +1203,170 @@ export function itemResume(ctx, { positionals }) {
     };
   });
 }
+
+// --- Purchase assistance: local records only ---
+export const UNKNOWN_PURCHASE_WARNING = 'not confirmed, outcome unknown; do not buy again until checked';
+function purchaseTransitionError(a, message='action refused') {
+  throw new CliError('invalid_transition',`purchase attempt ${a.id} (${a.state}): ${message}`);
+}
+function requirePurchaseState(a,states) { if (!states.includes(a.state)) purchaseTransitionError(a); }
+function purchaseLines(db,id) {
+  return db.prepare('SELECT * FROM purchase_attempt_lines WHERE attempt_id=? ORDER BY created_at,id').all(id).map(l=>({...l,selected_options:JSON.parse(l.selected_options)}));
+}
+function approvalHistory(db,id) { return db.prepare('SELECT * FROM purchase_approvals WHERE attempt_id=? ORDER BY approved_at,rowid').all(id); }
+export function buildAttemptView(db,a,now) {
+  const approvals=approvalHistory(db,a.id);
+  const approval=[...approvals].reverse().find(p=>!p.voided_at)??null;
+  const money=f=>a[f]===null?null:{amount_minor:a[f],currency:a.currency};
+  return {...a,was_unresolved:Boolean(a.was_unresolved),price:money('price_minor'),delivery:money('delivery_minor'),total:money('total_minor'),
+    lines:purchaseLines(db,a.id).map(l=>({...l,open:Boolean(l.open)})),
+    approval:approval?{...approval,expires_at:new Date(Date.parse(approval.approved_at)+900000).toISOString(),valid:validApprovalFor(approval,now)}:null,
+    approvals,events:db.prepare('SELECT * FROM purchase_attempt_events WHERE attempt_id=? ORDER BY recorded_at,rowid').all(a.id),
+    order_references:db.prepare('SELECT * FROM order_references WHERE attempt_id=? ORDER BY created_at,id').all(a.id),
+    warning:['completion_attempted','unresolved'].includes(a.state)?UNKNOWN_PURCHASE_WARNING:null};
+}
+export function recordAttemptEvent(ctx,a,kind,extra={}) {
+  const row={id:ctx.idgen(),attempt_id:a.id,kind,prior_state:a.state,new_state:a.state,checked_at:null,recorded_at:ctx.now(),note:null,provider_status:null,error_category:null,provider_error_code:null,user_requested:0,accept_duplicate_risk:0,utterance:null,...extra};
+  insertPurchaseRow(ctx.db,'purchase_attempt_events',row);
+  return row;
+}
+function patchPurchaseRow(db,table,id,patch) {
+  const row=db.prepare(`SELECT * FROM ${table} WHERE id=?`).get(id);
+  if (table==='purchase_attempt_lines') row.selected_options=JSON.parse(row.selected_options);
+  validatePurchaseRow(table,{...row,...patch});
+  const keys=Object.keys(patch);
+  db.prepare(`UPDATE ${table} SET ${keys.map(k=>k+'=?').join(',')} WHERE id=?`).run(...keys.map(k=>k==='selected_options'?JSON.stringify(patch[k]):patch[k]),id);
+}
+function voidPurchaseApprovals(ctx,a,reason) {
+  for (const p of approvalHistory(ctx.db,a.id).filter(p=>!p.voided_at)) patchPurchaseRow(ctx.db,'purchase_approvals',p.id,{voided_at:ctx.now(),void_reason:reason});
+}
+function finishAttempt(ctx,a,state,reason,extra={}) {
+  voidPurchaseApprovals(ctx,a,reason);
+  patchPurchaseRow(ctx.db,'purchase_attempts',a.id,{state,reason,updated_at:ctx.now()});
+  ctx.db.prepare('UPDATE purchase_attempt_lines SET open=0 WHERE attempt_id=?').run(a.id);
+  recordAttemptEvent(ctx,a,state,{new_state:state,note:reason,...extra});
+  // A closed attempt returns still-active members to their shortlist.
+  ctx.db.prepare("UPDATE items SET shortlisted=1 WHERE status='active' AND id IN (SELECT item_id FROM purchase_attempt_lines WHERE attempt_id=?)").run(a.id);
+}
+function purchaseResult(ctx,id) { return {data:{attempt:buildAttemptView(ctx.db,ctx.db.prepare('SELECT * FROM purchase_attempts WHERE id=?').get(id),ctx.now())}}; }
+function purchaseWrite(ctx,ref,fn) {
+  return txn(ctx.db,()=>{
+    const a=resolveAttemptRef(ctx.db,ref);
+    fn(a);
+    return purchaseResult(ctx,a.id);
+  });
+}
+function assertPurchaseMembers(ctx,a,lines,{baseline=false}={}) {
+  for (const l of lines) {
+    const item=ctx.db.prepare('SELECT * FROM items WHERE id=?').get(l.item_id);
+    const c=ctx.db.prepare('SELECT * FROM candidate_offers WHERE id=?').get(l.candidate_id);
+    if (!item || item.status!=='active' || !c || c.item_id!==item.id || item.chosen_candidate_id!==c.id || c.archived_at || c.availability!=='in_stock' || effectiveRejection(c,currentDecisionsFor(ctx.db,item.id)).rejected) purchaseTransitionError(a,'each member must be active with its accepted, available chosen candidate');
+    if (c.purchase_flow_status==='unsupported') purchaseTransitionError(a,`${c.purchase_flow_reason} (checked ${c.purchase_flow_checked_at})`);
+    if (c.seller!==a.shop) purchaseTransitionError(a,'seller domain changed; re-research and explicitly accept');
+    if (baseline && (c.current_observation_id!==l.observation_id || c.checked_at!==l.checked_at || c.price_currency!==l.currency || c.price_amount===null || decimalToPurchaseMinor(c.price_amount,c.price_currency)!==BigInt(l.price_minor))) purchaseTransitionError(a,'catalog baseline is stale or mismatched');
+    catalogMinorText(l.price_minor,l.currency); // Research supports at most 2dp.
+  }
+}
+function purchaseBudgetCheck(db,a,lines,{complete=false,acknowledge=false}={}) {
+  let mismatch=false;
+  for (const l of lines) {
+    const item=db.prepare('SELECT * FROM items WHERE id=?').get(l.item_id);
+    if (item.budget_kind!=='firm_max' || item.budget_amount===null) continue;
+    const max=decimalToPurchaseMinor(item.budget_amount,item.budget_currency);
+    if (item.budget_currency!==a.currency) { mismatch=true; continue; }
+    let amount;
+    if (lines.length===1) amount=a.total_minor??(complete?null:(l.currency===a.currency?BigInt(l.price_minor)*BigInt(l.quantity):null));
+    else amount=l.attributable_total_minor??(complete||a.total_minor!==null?null:(l.currency===a.currency?BigInt(l.price_minor)*BigInt(l.quantity):null));
+    if (amount===null) purchaseTransitionError(a,'firm maximum cannot be checked without allocating totals; use individually reviewable checkouts');
+    if (BigInt(amount)>max) purchaseTransitionError(a,'firm maximum exceeded');
+  }
+  if (complete && mismatch && !acknowledge) purchaseTransitionError(a,'currency mismatch requires explicit acknowledgement');
+  return mismatch;
+}
+export function purchasePrepare(ctx,{positionals,flags}) {
+  return txn(ctx.db,()=>{
+    const item=resolveItemRef(ctx.db,positionals[0]);
+    const c=resolveCandidateRef(ctx.db,flags.candidate);
+    const ts=ctx.now(), id=ctx.idgen();
+    const a=Object.fromEntries(PURCHASE_COLUMNS.purchase_attempts.map(k=>[k,null]));
+    Object.assign(a,{id,state:'prepared',shop:purchaseShop(flags.shop),currency:purchaseCurrency(flags.currency),address_country:flags.country,mode:flags.mode??'agent',create_idempotency_key:flags['idempotency-key']??randomUUID(),was_unresolved:0,created_at:ts,updated_at:ts});
+    for (const [f,k] of [['price-minor','price_minor'],['delivery-minor','delivery_minor'],['total-minor','total_minor'],['checkout-id','checkout_id'],['continue-url','continue_url']]) if (flags[f]!==undefined) a[k]=flags[f];
+    const primary={item_ref:item.id,candidate_ref:c.id,product_id:flags['product-id'],variant_id:flags['variant-id'],selected_options:(flags.option??[]).map(v=>parsePurchaseJson(v,'option')),quantity:flags.quantity??item.quantity,checked_at:flags['checked-at'],observation_id:flags['observation-id']??c.current_observation_id,price_minor:flags['price-minor'],currency:flags.currency};
+    const inputs=[primary,...(flags.line??[]).map(v=>parsePurchaseJson(v,'line'))];
+    const lines=inputs.map(v=>{
+      allowFields(v,['item_ref','candidate_ref','product_id','variant_id','selected_options','quantity','checked_at','observation_id','price_minor','currency','checkout_unit_minor','checkout_line_minor','attributable_total_minor'],'line');
+      const member=resolveItemRef(ctx.db,v.item_ref),candidate=resolveCandidateRef(ctx.db,v.candidate_ref);
+      const open=ctx.db.prepare('SELECT a.id,a.state FROM purchase_attempts a JOIN purchase_attempt_lines l ON l.attempt_id=a.id WHERE l.item_id=? AND l.open=1').get(member.id);
+      if (open) purchaseTransitionError(open,'item already has an open attempt');
+      return validatePurchaseRow('purchase_attempt_lines',{id:ctx.idgen(),attempt_id:id,item_id:member.id,candidate_id:candidate.id,product_id:v.product_id,variant_id:v.variant_id,shop_line_id:null,selected_options:v.selected_options??[],condition:candidate.condition??null,quantity:v.quantity??member.quantity,observation_id:v.observation_id??candidate.current_observation_id,checked_at:v.checked_at,price_minor:v.price_minor,currency:v.currency,checkout_unit_minor:v.checkout_unit_minor??null,checkout_line_minor:v.checkout_line_minor??null,attributable_total_minor:v.attributable_total_minor??null,open:1,created_at:ts});
+    });
+    validatePurchaseRow('purchase_attempts',a);
+    if (new Set(lines.map(l=>l.item_id)).size!==lines.length) invalid('line membership must be unique');
+    assertPurchaseMembers(ctx,a,lines,{baseline:true});
+    purchaseBudgetCheck(ctx.db,a,lines);
+    insertPurchaseRow(ctx.db,'purchase_attempts',a);
+    for (const l of lines) insertPurchaseRow(ctx.db,'purchase_attempt_lines',l);
+    recordAttemptEvent(ctx,a,'prepared',{prior_state:null});
+    return purchaseResult(ctx,id);
+  });
+}
+export function purchaseShow(ctx,{positionals}) { return readSnapshot(ctx.db,()=>purchaseResult(ctx,resolveAttemptRef(ctx.db,positionals[0]).id)); }
+export function purchaseList(ctx,{positionals,flags}) {
+  return readSnapshot(ctx.db,()=>{
+    const item=resolveItemRef(ctx.db,positionals[0]);
+    if (flags.state!==undefined) validateEnum(flags.state,PURCHASE_STATES,'state');
+    const rows=ctx.db.prepare('SELECT a.* FROM purchase_attempts a JOIN purchase_attempt_lines l ON l.attempt_id=a.id WHERE l.item_id=? ORDER BY a.created_at DESC,a.rowid DESC').all(item.id).filter(a=>flags.state===undefined||a.state===flags.state);
+    return {data:{attempts:rows.map(a=>buildAttemptView(ctx.db,a,ctx.now()))}};
+  });
+}
+export function purchaseUpdate(ctx,{positionals,flags}) {
+  if (!Object.keys(flags).length) invalid('purchase update requires supplied change fields');
+  return purchaseWrite(ctx,positionals[0],a=>{
+    requirePurchaseState(a,['prepared','approved']);
+    const patch={updated_at:ctx.now()};
+    for (const key of ['checkout-id','continue-url','provider-status','mode','price-minor','delivery-minor','total-minor','currency','address-id','address-label','delivery-option-id','delivery-option-label','delivery-date','private-terms-digest']) if (flags[key]!==undefined) patch[key.replaceAll('-','_')]=flags[key];
+    if (flags['idempotency-key']!==undefined) patch.update_idempotency_key=flags['idempotency-key'];
+    if (flags['clear-delivery']) Object.assign(patch,{delivery_minor:null,delivery_option_id:null,delivery_option_label:null,delivery_date:null});
+    if (flags['clear-address']) Object.assign(patch,{address_id:null,address_label:null});
+    if (a.checkout_id && patch.checkout_id!==undefined && patch.checkout_id!==a.checkout_id) purchaseTransitionError(a,'attached checkout ID is immutable');
+    for (const raw of flags['line-update']??[]) {
+      const p=allowFields(parsePurchaseJson(raw,'line-update'),['id','shop_line_id','quantity','checkout_unit_minor','checkout_line_minor','attributable_total_minor'],'line-update');
+      const l=purchaseLines(ctx.db,a.id).find(l=>l.id===p.id);
+      if (!l) invalid('line-update must name an existing member');
+      if (Object.keys(p).length<2) invalid('line-update requires a supplied change');
+      const {id,...change}=p; patchPurchaseRow(ctx.db,'purchase_attempt_lines',id,change);
+    }
+    voidPurchaseApprovals(ctx,a,'checkout update');
+    patch.state='prepared';
+    patchPurchaseRow(ctx.db,'purchase_attempts',a.id,patch);
+    recordAttemptEvent(ctx,a,'updated',{new_state:'prepared'});
+  });
+}
+export function purchasePreflight(ctx,{positionals,flags}) {
+  return txn(ctx.db,()=>{
+    const item=resolveItemRef(ctx.db,positionals[0]),c=resolveCandidateRef(ctx.db,flags.candidate);
+    if (c.item_id!==item.id) invalid('candidate belongs to another item');
+    const status=validateEnum(flags.status,['supported','unsupported'],'status');
+    const reason=flags.reason===undefined?null:purchaseText(flags.reason,'reason');
+    if (status==='unsupported'&&!reason) invalid('unsupported preflight requires a reason');
+    const checked=purchaseTimestamp(flags['checked-at'],'checked_at');
+    ctx.db.prepare('UPDATE candidate_offers SET purchase_flow_status=?,purchase_flow_reason=?,purchase_flow_checked_at=? WHERE id=?').run(status,reason,checked,c.id);
+    return {data:{candidate:buildCandidateView(ctx.db,ctx.db.prepare('SELECT * FROM candidate_offers WHERE id=?').get(c.id))}};
+  });
+}
+export function purchaseNote(ctx,{positionals,flags}) {
+  return purchaseWrite(ctx,positionals[0],a=>{
+    const note=purchaseText(flags.note,'note');
+    if (flags['user-requested'] && !flags['checked-at']) invalid('recheck requires checked_at');
+    recordAttemptEvent(ctx,a,flags['checked-at']?'recheck':'note',{note,checked_at:flags['checked-at']??null,provider_status:flags['provider-status']??null,error_category:flags['error-category']??null,user_requested:flags['user-requested']?1:0});
+  });
+}
+function closePurchase(ctx,args,state) {
+  return purchaseWrite(ctx,args.positionals[0],a=>{
+    requirePurchaseState(a,['prepared','approved']);
+    finishAttempt(ctx,a,state,purchaseText(args.flags.reason,'reason'));
+  });
+}
+export function purchaseAbandon(ctx,args) { return closePurchase(ctx,args,'abandoned'); }
+export function purchaseExpire(ctx,args) { return closePurchase(ctx,args,'expired'); }
+export function purchaseFail(ctx,args) { return closePurchase(ctx,args,'failed'); }

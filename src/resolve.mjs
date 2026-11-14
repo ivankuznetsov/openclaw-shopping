@@ -100,3 +100,16 @@ export function resolveCandidateRef(db, ref) {
   }
   throw new CliError("not_found", `candidate not found: ${ref}`);
 }
+
+export function resolveAttemptRef(db, ref) {
+  const s=String(ref??'');
+  if (isUlid(s)) {
+    const a=db.prepare('SELECT * FROM purchase_attempts WHERE id=?').get(s.toUpperCase());
+    if (a) return a;
+    throw new CliError('not_found','purchase attempt not found');
+  }
+  const item=resolveItemRef(db,ref);
+  const a=db.prepare('SELECT a.* FROM purchase_attempts a JOIN purchase_attempt_lines l ON l.attempt_id=a.id WHERE l.item_id=? AND l.open=1').get(item.id);
+  if (!a) throw new CliError('not_found','item has no open purchase attempt; use purchase list for history');
+  return a;
+}

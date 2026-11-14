@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import path from "node:path";
 import test from "node:test";
+import { CURRENT_SCHEMA_VERSION } from "../src/schema.mjs";
 import { createIdGenerator, isUlid } from "../src/ids.mjs";
 import { ensureSqliteOrReexec } from "../src/sqlite.mjs";
 import { makeTempDir, runCli, runSqliteChild } from "./helpers.mjs";
@@ -10,7 +11,7 @@ test("version returns JSON with current schema", () => {
   assert.equal(r.status, 0);
   assert.equal(r.stderr, "");
   assert.equal(r.json.ok, true);
-  assert.equal(r.json.data.schema_version, 3);
+  assert.equal(r.json.data.schema_version, CURRENT_SCHEMA_VERSION);
   assert.ok(r.json.data.version);
 });
 

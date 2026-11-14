@@ -543,3 +543,21 @@ email/SMS notification, and no human-readable output mode or
 Markdown/CSV export.
 
 `invalid_transition` (exit 5): a purchase state or lifecycle guard refuses the action.
+
+Purchase recording commands (all local, no Shop invocation):
+
+| Command | Purpose |
+| --- | --- |
+| purchase prepare | Reserve accepted/chosen active items, refreshed catalog baseline and create UUID before checkout create. Requires candidate/shop/product-id/variant-id/price-minor/currency/country/checked-at; optional observation-id, options, quantity, money, checkout-id/continue-url and repeatable allowlisted line JSON. |
+| purchase show | Attempt, lines, approval history, events and exact provider references. |
+| purchase list | Item history; optional state filter. |
+| purchase update | Attach immutable checkout ID, patch supplied safe terms or line-update members; explicit clear-delivery/clear-address. Always voids approval, even identical values. Persist update idempotency-key before an external update. |
+| purchase preflight | Candidate status supported/unsupported, reason and canonical checked-at; no attempt needed. |
+| purchase note | Append note or checked-at recheck/provider-status/error-category; user-requested records read intent. |
+| purchase abandon | Close prepared/approved locally with required reason. |
+| purchase expire | Record expiry with required reason. |
+| purchase fail | Record refusal with required reason. |
+
+Purchase timestamps are canonical ISO instants such as `2026-11-14T12:00:00.000Z`.
+Money is nonnegative safe integer minor units plus explicit uppercase currency.
+Unknown delivery is null. Typed opaque provider IDs and complete URLs remain exact.

@@ -84,7 +84,7 @@ export function exportStore(ctx, { hooks = {} } = {}) {
   }
 }
 
-const CANDIDATE_KEYS = ["id", "item_id", "title", "model", "variant", "condition", "seller", "link", "price", "delivery", "availability", "pros", "cons", "unknowns", "evidence", "notes", "checked_at", "archived", "history", "created_at", "updated_at"];
+const CANDIDATE_KEYS = ["id", "item_id", "title", "model", "variant", "condition", "seller", "link", "price", "delivery", "availability", "pros", "cons", "unknowns", "evidence", "notes", "checked_at", "archived", "history", "created_at", "updated_at", "current_observation_id", "purchase_flow_status", "purchase_flow_reason", "purchase_flow_checked_at"];
 const DECISION_KEYS = ["id", "item_id", "candidate_id", "scope", "model", "variant", "decision", "reason", "created_at"];
 
 function validateMoneyPairField(value, table, field, rowId) {
@@ -684,6 +684,7 @@ export function importStore(ctx, rawDoc, { hooks = {} } = {}) {
           c.price ? c.price.amount : null, c.price ? c.price.currency : null,
           c.delivery ? c.delivery.amount : null, c.delivery ? c.delivery.currency : null,
           c.availability, c.checked_at, c.notes ?? null, c.archived ? c.updated_at : null, c.created_at, c.updated_at);
+      db.prepare('UPDATE candidate_offers SET current_observation_id=?,purchase_flow_status=?,purchase_flow_reason=?,purchase_flow_checked_at=? WHERE id=?').run(c.current_observation_id??c.id,c.purchase_flow_status??null,c.purchase_flow_reason??null,c.purchase_flow_checked_at??null,c.id);
       const pointKinds = [["pros", "pro"], ["cons", "con"], ["unknowns", "unknown"]];
       for (const [field, kind] of pointKinds) {
         (c[field] || []).forEach((text, i) => {
