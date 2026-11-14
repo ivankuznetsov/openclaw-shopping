@@ -1,3 +1,4 @@
+import { purchaseCollectionCounts } from "./purchase-transfer.mjs";
 import fs from "node:fs";
 import * as commands from "./commands.mjs";
 import { CliError, EXIT_CODES } from "./errors.mjs";
@@ -330,13 +331,14 @@ function exportCommand(ctx, { flags }) {
   const doc = exportStore(ctx);
   if (flags.out !== undefined) {
     try {
-      fs.writeFileSync(flags.out, `${JSON.stringify(doc, null, 2)}\n`, { flag: "wx" });
+      fs.writeFileSync(flags.out, `${JSON.stringify(doc, null, 2)}\n`, { flag: "wx", mode: 0o600 });
     } catch (e) {
       if (e.code === "EEXIST") throw new CliError("output_exists", `output file already exists: ${flags.out}`);
       throw new CliError("io_error", `cannot write export to ${flags.out}: ${e.message}`);
     }
     const counts = { lists: doc.data.lists.length, items: doc.data.items.length };
     for (const t of ["candidate_offers", "decisions", "watches", "watch_check_runs", "watch_observations", "watch_notifications", "watch_notification_offers", "order_references", "todero_mappings"]) counts[t] = (doc.data[t] || []).length;
+    Object.assign(counts,purchaseCollectionCounts(doc.data));
     return { data: { path: flags.out, counts } };
   }
   return { data: doc };

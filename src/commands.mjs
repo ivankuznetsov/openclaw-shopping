@@ -24,7 +24,7 @@ export function buildItemView(db, row) {
     ? { amount: row.budget_amount, currency: row.budget_currency, kind: row.budget_kind }
     : null;
   const hasPurchase =
-    row.purchase_date !== null || row.purchase_amount !== null || row.purchase_currency !== null || row.purchase_where !== null;
+    row.purchase_date !== null || row.purchase_amount !== null || row.purchase_currency !== null || row.purchase_where !== null || row.purchase_order_ref != null;
   const purchase = row.status === "active" || !hasPurchase
     ? (row.status === "purchased" || (row.status === "archived" && hasPurchase)
         ? { date: row.purchase_date ?? null, amount: row.purchase_amount ?? null, currency: row.purchase_currency ?? null, where: row.purchase_where ?? null }
@@ -426,6 +426,11 @@ export function itemRemove(ctx, { positionals }) {
     const open=openAttemptsForItem(ctx.db,row.id)[0];
     if (open) purchaseTransitionError(open,'open purchase history prevents item removal');
     const attempts=ctx.db.prepare('SELECT attempt_id FROM purchase_attempt_lines WHERE item_id=?').all(row.id);
+    for (const {attempt_id} of attempts) {
+      const a=ctx.db.prepare('SELECT * FROM purchase_attempts WHERE id=?').get(attempt_id);
+      voidPurchaseApprovals(ctx,a,'terminal member permanently removed');
+      recordAttemptEvent(ctx,a,'note',{note:'Terminal member permanently removed'});
+    }
     ctx.db.prepare("DELETE FROM items WHERE id=?").run(row.id);
     // Remove orphaned checkout history only after its last terminal member.
     for (const a of attempts) ctx.db.prepare('DELETE FROM purchase_attempts WHERE id=? AND NOT EXISTS (SELECT 1 FROM purchase_attempt_lines WHERE attempt_id=?)').run(a.attempt_id,a.attempt_id);
@@ -440,13 +445,16 @@ export function info(ctx) {
   const active = ctx.db.prepare("SELECT COUNT(*) AS c FROM items WHERE status='active'").get().c;
   const candidates = ctx.db.prepare("SELECT COUNT(*) AS c FROM candidate_offers").get().c;
   const decisions = ctx.db.prepare("SELECT COUNT(*) AS c FROM decisions").get().c;
+  const purchaseCounts=Object.fromEntries(['purchase_attempts','purchase_approvals','purchase_attempt_events','order_references'].map(t=>[t,ctx.db.prepare(`SELECT COUNT(*) AS n FROM ${t}`).get().n]));
+  const purchaseStates=Object.fromEntries(PURCHASE_STATES.map(state=>[state,ctx.db.prepare('SELECT COUNT(*) AS n FROM purchase_attempts WHERE state=?').get(state).n]));
   const versionRow = ctx.db.prepare("PRAGMA user_version").get();
   return {
     data: {
       db_path: ctx.dbPath,
       schema_version: versionRow.user_version,
       default_list_id: def.id,
-      counts: { lists, items, active_items: active, candidates, decisions },
+      counts: { lists, items, active_items: active, candidates, decisions, ...purchaseCounts },
+      purchase_states: purchaseStates,
     },
   };
 }
@@ -1133,7 +1141,8 @@ export function candidateCompare(ctx, { positionals }) {
     const itemRow = resolveItemRef(ctx.db, positionals[0]);
     const { itemView, evaluated, sources_checked, checked_at_oldest, checked_at_newest } =
       evaluateCandidates(ctx.db, itemRow, nowIso);
-    const live = evaluated.filter((e) => e.exclusionReasons.length === 0);
+    const purchase=purchaseContextForItem(ctx.db,itemRow,nowIso);
+    const live = evaluated.filter((e) => e.exclusionReasons.length === 0 && purchase.buy_suggestion_allowed);
     const excluded = evaluated.filter((e) => e.exclusionReasons.length > 0)
       .sort((a, b) => {
         const c = compareCheckedDesc(a.row, b.row);
@@ -1161,7 +1170,7 @@ export function candidateCompare(ctx, { positionals }) {
       candidates: byCurrency.get(currency).sort(rankComparator)
         .map((e) => ({ ...e.view, violations: e.violations, warnings: e.warnings, stale: e.stale })),
     }));
-    return { data: { item: itemView, sources_checked, checked_at_oldest, checked_at_newest, groups, excluded } };
+    return { data: { item: itemView, sources_checked, checked_at_oldest, checked_at_newest, groups, excluded, purchase } };
   });
 }
 
@@ -1202,6 +1211,7 @@ export function itemResume(ctx, { positionals }) {
     return {
       data: {
         item: itemView,
+        purchase: purchaseContextForItem(ctx.db,itemRow,nowIso),
         chosen_candidate: chosenCandidate,
         live_candidates: liveCandidates,
         rejected,
@@ -1484,4 +1494,15 @@ function guardManualPurchase(ctx,id) {
     if (['completion_attempted','unresolved'].includes(a.state)) purchaseTransitionError(a,UNKNOWN_PURCHASE_WARNING);
     finishAttempt(ctx,a,'abandoned','User explicitly reported a manual purchase');
   }
+}
+
+export function purchaseContextForItem(db,item,now) {
+  const rows=db.prepare('SELECT a.* FROM purchase_attempts a JOIN purchase_attempt_lines l ON l.attempt_id=a.id WHERE l.item_id=? ORDER BY a.created_at DESC,a.rowid DESC').all(item.id);
+  const open=rows.find(a=>['prepared','approved','completion_attempted','unresolved'].includes(a.state));
+  const refs=db.prepare('SELECT * FROM order_references WHERE item_id=? AND attempt_id IS NOT NULL ORDER BY created_at,id').all(item.id);
+  return {open_attempt:open?buildAttemptView(db,open,now):null,latest_attempt:rows[0]?buildAttemptView(db,rows[0],now):null,confirmed_references:refs,buy_suggestion_allowed:item.status==='active'&&!open&&!refs.length};
+}
+export function openPurchaseSummary(db,itemId) {
+  const a=openAttemptsForItem(db,itemId)[0];
+  return a?{id:a.id,state:a.state,warning:['completion_attempted','unresolved'].includes(a.state)?UNKNOWN_PURCHASE_WARNING:null}:null;
 }

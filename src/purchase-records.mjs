@@ -111,7 +111,7 @@ export const PURCHASE_FIELDS = {
     user_requested:bool, accept_duplicate_risk:bool, utterance:purchaseText,
   },
   order_references: {
-    id, item_id:id, provider:purchaseRef, order_ref:purchaseRef, status:purchaseText, placed_at:purchaseTimestamp,
+    id, item_id:id, provider:purchaseRef, order_ref:purchaseRef, status:purchaseText, placed_at:purchaseRef,
     notes:purchaseText, created_at:purchaseTimestamp, updated_at:purchaseTimestamp, attempt_id:id, checkout_id:purchaseRef,
     shop:purchaseShop, paid_total_minor:purchaseMinor, currency:purchaseCurrency, permalink_url:purchaseUrl,
     confirmation_source:en(['complete','get']),

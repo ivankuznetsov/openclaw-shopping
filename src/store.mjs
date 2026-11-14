@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import path from "node:path";
 import { CliError } from "./errors.mjs";
 import { createIdGenerator } from "./ids.mjs";
 import { CURRENT_SCHEMA_VERSION, MIGRATIONS } from "./schema.mjs";
@@ -116,8 +117,10 @@ export function runMigrationsWithBackup(db, dbPath, opts = {}) {
 }
 
 function secureStoreFiles(dbPath) {
-  for (const suffix of ['', '-wal', '-shm', '-journal']) {
-    const file=dbPath+suffix;
+  const dir=path.dirname(dbPath),base=path.basename(dbPath);
+  const files=['', '-wal', '-shm', '-journal'].map(s=>dbPath+s);
+  try { for (const name of fs.readdirSync(dir)) if(name.startsWith(base+'.backup-v'))files.push(path.join(dir,name)); } catch { throw new CliError('io_error','cannot enumerate private store files'); }
+  for (const file of files) {
     try {
       const st=fs.statSync(file);
       if (!st.isFile() || (process.getuid && st.uid!==process.getuid())) throw new Error('ownership');
