@@ -37,14 +37,27 @@ Key modules:
   watches with model/variant snapshots and scheduling fields and adds
   watch_check_runs, watch_observations, watch_notifications,
   watch_notification_offers. Reserved tables are now
-  order_references, todero_mappings.
+  todero_mappings. Schema v4 promotes order_references and adds purchase_attempts,
+  fixed purchase_attempt_lines, purchase_approvals and append-only
+  purchase_attempt_events; candidate preflight/current-observation identity and
+  manual item order references are additive. A partial unique open-member index
+  protects every item in a grouped checkout.
 - `src/resolve.mjs` — item reference resolution: ULID, exact title,
   one combined substring tier; `ambiguous` changes nothing.
 - `src/validate.mjs` — single validation point (enums, money as
   2dp decimal text + currency, dates, quantity), shared by
   add/edit/purchase/import.
-- `src/money.mjs` — integer minor-unit money arithmetic over
-  canonical 2dp text (no floats, no conversion).
+- `src/money.mjs` — preserves research's canonical 2dp text arithmetic and
+  adds exact currency-exponent-aware purchase conversion/comparison using the
+  checked-in SIX ISO List One metadata in `src/currency-exponents.json`.
+  Unknown exponents/unrepresentable values fail; no rounding or FX.
+- `src/purchase-records.mjs` — shared field allowlists/validators, purchase
+  state constants, canonical safe-terms digest, original approval expiry,
+  typed insert validation. Provider IDs/URLs/manual references stay exact;
+  human prose gets bounded credential/PAN checks with safe errors.
+- `src/purchase-transfer.mjs` — nested purchase export/import, ownership,
+  event-transition/approval/order-proof validation, original approval retention
+  and reconstructed open locks. Legacy order rows gain no invented proof.
 - `src/commands.mjs` — list/item/candidate/decision commands and the
   snapshot-coherent compare/resume reads (shared evaluator:
   effective rejection, budget, compliance, staleness); writes run under
@@ -52,7 +65,15 @@ Key modules:
   fields (budget, purchase) re-read and merge the current row inside
   that transaction so concurrent commits are not overwritten. Item
   purchase/archive (and list delete with archive-items) stop active/
-  paused watches in the same transaction.
+  paused watches in the same transaction. Purchase commands reserve locally
+  before Shop writes, attach immutable checkout IDs, bind one approval to the
+  merchant checkout and allow one begin-completion. Separate persisted create,
+  update and completion UUIDs identify separate intended writes. Any update
+  voids approval. Completion attempts stay locked until completed+order proof,
+  typed synchronous complete refusal or unresolved → warned user closure.
+  Confirming a group atomically purchases all members and stops/supersedes
+  watches/notices. Manual marking and removal cannot bypass open/uncertain
+  history, and provider-confirmed purchases cannot be reopened.
 - `src/watches.mjs` — price watches: lifecycle, due/expiry sweep,
   `record-check` document validation and the pure offer matcher,
   alert dedup/re-arm against delivered-only baselines (scoped by
@@ -83,3 +104,29 @@ SQLite access goes only through the spawned
 runner process. `test/examples.test.mjs` executes every documented
 `wants` invocation verbatim; `test/offline.test.mjs` forbids network
 and third-party imports.
+
+Purchase data flow: OpenClaw agent → external Shop CLI (live operations) →
+allowlisted safe local recording commands. Wants never parses Shop response
+bodies, invokes Shop/browser tools, or implements payment/eligibility. One
+merchant attempt may include several items/quantities; each item has at most one
+open member. Attempt states are prepared, approved, completion_attempted,
+unresolved, confirmed, failed, abandoned, expired. The last four are terminal;
+notes remain appendable. Attempted/unresolved warn “not confirmed, outcome
+unknown; do not buy again until checked”. Resume exposes open/latest attempts,
+original approval expiry and exact references; compare suppresses buy suggestions
+for inactive/open/confirmed items.
+
+`references/private-terms-digest.mjs` is an agent-side, stdlib private-file helper,
+outside the wants CLI. It projects a strict versioned checkout response profile,
+including complete destinations transiently, hashes recursively sorted JSON,
+and outputs only a digest. Stored data has at most saved address ID/label and
+instrument display. The response profile is illustrative until live-verified.
+
+Store connections retain a restrictive creation umask until close, secure
+existing DB/sidecars/backups and refuse if that fails. New migration backups
+and exclusive file exports are 0600. Stdout export permissions belong to the
+caller. Exports intentionally contain private complete checkout/order links.
+Export is one snapshot; import validates all relationships before its locked
+single transaction and checks emptiness against every purchase table.
+Delete-all removes DB/sidecars/backups without opening SQLite, including purchase
+recovery history; it never cancels remote orders.

@@ -76,9 +76,10 @@ test('confirmed group round-trips with historical candidate ownership and exact 
   target.ok(['item','remove','Coat']);assert.equal(target.ok(['export']).data.purchase_attempts[0].lines.length,1);
   const old=session();old.seed('Legacy');const legacy=old.ok(['export']);legacy.schema_version=3;delete legacy.data.purchase_attempts;
   for(const c of legacy.data.candidate_offers)for(const k of ['current_observation_id','purchase_flow_status','purchase_flow_reason','purchase_flow_checked_at'])delete c[k];
-  legacy.data.order_references=[{id:'01ARZ3NDEKTSV4RRFFQ69G5FA9',item_id:legacy.data.items[0].id,provider:'manual',order_ref:'123-1234567-1234567',placed_at:'2026-11-14',created_at:NOW,updated_at:NOW}];
+  legacy.data.order_references=[{id:'01ARZ3NDEKTSV4RRFFQ69G5FA9',item_id:legacy.data.items[0].id,provider:'manual',order_ref:'123-1234567-1234567',placed_at:'Sat, 14 Nov 2026 12:00:00 GMT',created_at:NOW,updated_at:NOW}];
   const migrated=session();const result=runCli(['import','-'],{db:migrated.db,input:JSON.stringify(legacy)});assert.equal(result.status,0,result.stdout);
   assert.equal(migrated.ok(['export']).data.order_references[0].order_ref,'123-1234567-1234567');
+  assert.equal(migrated.ok(['export']).data.order_references[0].placed_at,'Sat, 14 Nov 2026 12:00:00 GMT');
 });
 
 test('malformed child shapes and a late insertion failure never leave a partial import',()=>{

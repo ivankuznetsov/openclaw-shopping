@@ -122,3 +122,21 @@ test('unknown purchase commands refuse without reflecting credential arguments',
   const s=session();const r=s.call(['purchase','unsupported','--instrument','token=PRIVATE_CREDENTIAL_SENTINEL']);
   assert.equal(r.status,2);assert.ok(!r.stdout.includes('PRIVATE_CREDENTIAL_SENTINEL'));assert.equal(r.stderr,'');
 });
+
+test('lost create response retains keyed reservation with no automatic replacement',()=>{
+  const s=session(),{candidate}=s.seed(),w=new Workflow(s),fresh=w.refresh('Coat',candidate),a=w.reserve('Coat',fresh);
+  const result=w.create(a,fixture('timeout'));
+  assert.equal(result.state,'prepared');assert.equal(result.checkout_id,null);
+  assert.equal(w.actions.filter(a=>a.command==='shop checkout create').length,1);assert.equal(w.ledger.length,0);
+  assert.throws(()=>w.reserve('Coat',fresh),/open attempt/);
+});
+
+test('purchase references refuse credential prose without resolver reflection',()=>{
+  const s=session(),secret='token=PRIVATE_REFERENCE_SENTINEL';
+  assert.equal(s.call(['purchase','show','01A4111111111111111BCDEFGH']).status,3,'typed ULID references are exempt from prose heuristics');
+  for(const args of [['purchase','show',secret],['purchase','list',secret],['purchase','note',secret,'--note','Safe note']]){
+    const r=s.call(args);assert.equal(r.status,2,r.stdout);assert.ok(!r.stdout.includes('PRIVATE_REFERENCE_SENTINEL'));assert.equal(r.stderr,'');
+  }
+  const {candidate}=s.seed();
+  const r=s.call(['purchase','preflight','Coat','--candidate',secret,'--status','supported','--checked-at',NOW]);assert.equal(r.status,2);assert.ok(!r.stdout.includes('PRIVATE_REFERENCE_SENTINEL'));
+});

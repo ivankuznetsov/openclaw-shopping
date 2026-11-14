@@ -570,7 +570,7 @@ Unknown delivery is null. Typed opaque provider IDs and complete URLs remain exa
 | --- | --- |
 | purchase approve | Ready agent checkout, complete terms, explicit utterance and safe instrument-description or instrument-brand + instrument-last-digits (2–4). Optional acknowledge-currency-mismatch. Records one whole-checkout approval, valid for 15 minutes. |
 | purchase void-approval | Required reason; approved → prepared. |
-| purchase begin-completion | Fresh checkout-id, provider-status ready_for_complete and independently recomputed terms-digest must match the current approval. Records attempted state before one external send; persisted state never authorises another send. |
+| purchase begin-completion | Fresh checkout-id, provider-status ready_for_complete and independently recomputed terms-digest must match the current approval. Generates/persists a distinct completion UUID (optional idempotency-key) and records attempted state before one external send; persisted state never authorises another send. |
 | purchase confirm | Exact checkout-id, provider-status completed, returned order-id, source complete/get; optional returned paid-total-minor/currency/permalink-url. A get needs user-requested plus a recorded completed recheck. Atomically marks all members purchased and stops watches. |
 | purchase mark-unresolved | Required reason; completion_attempted → unresolved. Outcome unknown, never a safe failure. |
 | purchase close-unresolved | Required reason, utterance and accept-duplicate-risk; warned decision → abandoned, preserving history. |
@@ -631,3 +631,10 @@ space/hyphen groups with a final 1–4 digits, using Visa (13/16/19), Mastercard
 (16), Amex (15), Discover (16/19), JCB (16–19), Diners (14) and their documented
 IIN ranges in `src/purchase-records.mjs`. Arbitrary order-number separators are
 never collapsed. These checks cannot recognize every secret/address.
+
+Create, update and completion UUIDs belong to distinct operations. Begin-completion
+persists completion_idempotency_key before the one allowed external send; copying
+the key after a restart never authorises a replay. Purchase/preflight clocks cannot
+precede recorded history, and checked-at cannot be future-dated. Seller display
+labels may differ from shop domain; grouped candidates need the same recorded
+seller and the agent separately verifies their exact shared domain.

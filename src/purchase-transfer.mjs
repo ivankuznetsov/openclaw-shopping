@@ -1,4 +1,4 @@
-import { invalid, canonicalTimestamp, isValidDate } from './validate.mjs';
+import { invalid } from './validate.mjs';
 import { isUlid } from './ids.mjs';
 import { PURCHASE_COLUMNS, PURCHASE_TABLES, allowFields, insertPurchaseRow, isOpenPurchase, purchaseTimestamp, purchaseTermsDigest, validatePurchaseRow } from './purchase-records.mjs';
 
@@ -97,7 +97,7 @@ export function validatePurchaseDocument(data) {
     if(live.length && purchaseTermsDigest(a,lines,live[0])!==live[0].terms_digest)invalid('purchase approval terms digest is inconsistent');
     checkEvents(a);
     if(a.completion_attempted_at){
-      if(a.mode!=='agent'||!a.checkout_id||!approvals.length)invalid('completion evidence is incomplete');
+      if(a.mode!=='agent'||!a.checkout_id||!a.completion_idempotency_key||!approvals.length)invalid('completion evidence is incomplete');
       const approval=approvals.filter(p=>p.approved_at<=a.completion_attempted_at&&(!p.voided_at||p.voided_at>=a.completion_attempted_at)).at(-1);
       if(!approval||Date.parse(a.completion_attempted_at)-Date.parse(approval.approved_at)>=900000)invalid('completion lacks a valid original approval');
     }
@@ -107,7 +107,7 @@ export function validatePurchaseDocument(data) {
     validateUnique('order_references',r);
     if(r.item_id!=null&&!items.has(r.item_id))invalid('order reference item is absent');
     if(!r.attempt_id){
-      if(r.placed_at!=null&&!canonicalTimestamp(r.placed_at)&&!isValidDate(r.placed_at))invalid('legacy order placed_at is invalid');
+      if(r.placed_at!=null&&Number.isNaN(Date.parse(r.placed_at)))invalid('legacy order placed_at is invalid');
       if(['checkout_id','shop','paid_total_minor','currency','permalink_url','confirmation_source'].some(f=>r[f]!=null))invalid('legacy order has unproven purchase fields');
       continue;
     }

@@ -87,7 +87,7 @@ export const PURCHASE_FIELDS = {
     address_country:(v,f)=>{if(typeof v!=='string'||! /^[A-Z]{2}$/.test(v)) invalid(`${f} must be ISO2`);return v;},
     provider_status:purchaseText, mode:en(['agent','handoff']), address_id:purchaseRef, address_label:purchaseText,
     delivery_option_id:purchaseRef, delivery_option_label:purchaseText, delivery_date:purchaseText,
-    private_terms_digest:purchaseDigest, create_idempotency_key:purchaseUuid, update_idempotency_key:purchaseUuid,
+    private_terms_digest:purchaseDigest, create_idempotency_key:purchaseUuid, update_idempotency_key:purchaseUuid, completion_idempotency_key:purchaseUuid,
     was_unresolved:bool, reason:purchaseText, completion_attempted_at:purchaseTimestamp, confirmed_at:purchaseTimestamp,
     created_at:purchaseTimestamp, updated_at:purchaseTimestamp,
   },
@@ -107,7 +107,7 @@ export const PURCHASE_FIELDS = {
   purchase_attempt_events: {
     id, attempt_id:id, kind:en(['prepared','updated','approved','voided','begin_completion','confirmed','unresolved','failed','expired','abandoned','closed_unresolved','note','recheck']),
     prior_state:en(PURCHASE_STATES), new_state:en(PURCHASE_STATES), checked_at:purchaseTimestamp, recorded_at:purchaseTimestamp,
-    note:purchaseText, provider_status:purchaseText, error_category:purchaseText, provider_error_code:purchaseRef,
+    note:purchaseText, provider_status:purchaseText, error_category:purchaseText, provider_error_code:purchaseText,
     user_requested:bool, accept_duplicate_risk:bool, utterance:purchaseText,
   },
   order_references: {
@@ -128,8 +128,15 @@ const REQUIRED = {
 export function validatePurchaseRow(table,row) {
   allowFields(row,PURCHASE_COLUMNS[table],table);
   for (const f of REQUIRED[table]) if (row[f]===undefined||row[f]===null) invalid(`${table}.${f} is required`);
-  for (const [f,validator] of Object.entries(PURCHASE_FIELDS[table])) if (row[f]!==null&&row[f]!==undefined) row[f]=validator(row[f],`${table}.${f}`);
+  const legacyOrder=table==='order_references'&&row.attempt_id==null;
+  for (const [f,validator] of Object.entries(PURCHASE_FIELDS[table])) if (row[f]!==null&&row[f]!==undefined) {
+    if(legacyOrder&&['provider','order_ref','status','notes'].includes(f)&&row[f]==='') continue;
+    if(legacyOrder&&['created_at','updated_at'].includes(f)) {
+      const canonical=canonicalTimestamp(row[f]);if(!canonical)invalid(`order_references.${f} must be an ISO instant`);row[f]=canonical;
+    } else row[f]=validator(row[f],`${table}.${f}`);
+  }
   for (const f of ['price_minor','delivery_minor','total_minor','paid_total_minor']) if (row[f]!=null && row.currency==null) invalid(`${table}.currency is required with money`);
+  if (table==='purchase_attempts' && ((row.update_idempotency_key!=null && row.update_idempotency_key===row.create_idempotency_key) || (row.completion_idempotency_key!=null && [row.create_idempotency_key,row.update_idempotency_key].includes(row.completion_idempotency_key)))) invalid('idempotency keys must identify distinct operations');
   if (table==='purchase_approvals' && !(row.instrument_description || (row.instrument_brand && row.instrument_last_digits))) invalid('instrument display is required');
   return row;
 }

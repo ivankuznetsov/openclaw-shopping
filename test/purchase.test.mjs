@@ -161,6 +161,13 @@ test('confirmed multi-line checkout atomically purchases every member and stops 
   const a=s.prepare('Coat',one.candidate,['--line',JSON.stringify({item_ref:'Hat',candidate_ref:two.candidate.id,product_id:'p2',variant_id:'v2',quantity:2,checked_at:NOW,price_minor:2000,currency:'GBP',selected_options:[]})]);
   s.ok(['purchase','update',a.id,'--checkout-id','group-checkout','--provider-status','ready_for_complete','--total-minor','6000','--address-id','home','--private-terms-digest','a'.repeat(64),...a.lines.flatMap((l,i)=>['--line-update',JSON.stringify({id:l.id,shop_line_id:`line-${i}`,checkout_unit_minor:2000,checkout_line_minor:i?4000:2000})])]);
   const approved=approve(s,{...a,checkout_id:'group-checkout'});assert.equal(begin(s,approved).status,0);
+  const second=a.lines[1].item_id;
+  assert.equal(runSqliteChild('exec',{db:s.db,sql:`CREATE TRIGGER reject_second BEFORE INSERT ON order_references WHEN NEW.item_id='${second}' BEGIN SELECT RAISE(ABORT,'injected'); END`}).json.ok,true);
+  assert.notEqual(s.call(['purchase','confirm',a.id,'--checkout-id','group-checkout','--provider-status','completed','--order-id','group-order','--source','complete']).status,0);
+  for(const title of ['Coat','Hat'])assert.equal(s.ok(['item','show',title]).item.status,'active');
+  assert.equal(s.ok(['purchase','show',a.id]).attempt.state,'completion_attempted');
+  assert.equal(runSqliteChild('query',{db:s.db,sql:'SELECT COUNT(*) AS n FROM order_references'}).json.rows[0].n,0);
+  assert.equal(runSqliteChild('exec',{db:s.db,sql:'DROP TRIGGER reject_second'}).json.ok,true);
   const c=s.ok(['purchase','confirm',a.id,'--checkout-id','group-checkout','--provider-status','completed','--order-id','group-order','--source','complete','--paid-total-minor','6000','--currency','GBP']).attempt;
   assert.equal(c.order_references.length,2);
   for(const title of ['Coat','Hat']) assert.equal(s.ok(['item','show',title]).item.status,'purchased');
@@ -168,4 +175,37 @@ test('confirmed multi-line checkout atomically purchases every member and stops 
   for(const n of s.ok(['watch','notifications','--status','all']).notifications) assert.equal(n.status,'superseded');
   s.ok(['item','remove','Coat']);s.ok(['item','remove','Hat']);
   assert.equal(s.call(['purchase','show',a.id]).status,3);
+});
+
+test('seller display labels are distinct from exact Shop domain; completion UUID is persisted before sending',()=>{
+  const s=session(),{candidate}=s.seed();
+  const corrected=s.ok(['candidate','edit',candidate.id,'--seller','Fixture Merchant']).candidate;
+  const a=s.prepare('Coat',corrected);
+  s.ok(['purchase','update',a.id,'--checkout-id','label-checkout','--provider-status','ready_for_complete','--total-minor','2000','--address-id','home','--private-terms-digest','a'.repeat(64),'--line-update',JSON.stringify({id:a.lines[0].id,shop_line_id:'label-line',checkout_unit_minor:2000,checkout_line_minor:2000})]);
+  const approved=approve(s,{...a,checkout_id:'label-checkout'});assert.equal(begin(s,approved).status,0);
+  const attempted=s.ok(['purchase','show',a.id]).attempt;
+  assert.match(attempted.completion_idempotency_key,/^[a-f0-9-]{36}$/);
+  assert.notEqual(attempted.completion_idempotency_key,attempted.create_idempotency_key);
+  assert.equal(begin(s,approved).status,5);
+  assert.equal(s.ok(['purchase','show',a.id]).attempt.completion_idempotency_key,attempted.completion_idempotency_key);
+});
+
+test('SQLite open index rejects a second attempt through a different member line',()=>{
+  const s=session(),{candidate}=s.seed(),a=s.prepare('Coat',candidate);
+  const parent=runSqliteChild('query',{db:s.db,sql:'SELECT * FROM purchase_attempts WHERE id=?',params:[a.id]}).json.rows[0];
+  const line=runSqliteChild('query',{db:s.db,sql:'SELECT * FROM purchase_attempt_lines WHERE attempt_id=?',params:[a.id]}).json.rows[0];
+  const other='01ARZ3NDEKTSV4RRFFQ69G5FA8';
+  assert.equal(runSqliteChild('insert-reserved',{db:s.db,table:'purchase_attempts',row:{...parent,id:other}}).json.ok,true);
+  const rejected=runSqliteChild('insert-reserved',{db:s.db,table:'purchase_attempt_lines',row:{...line,id:'01ARZ3NDEKTSV4RRFFQ69G5FA9',attempt_id:other}});
+  assert.equal(rejected.json.ok,false);assert.match(rejected.json.error,/purchase_attempt_lines.item_id/);
+});
+
+test('clock and baseline refusals leave history unchanged; visibility changes never release an open slot',()=>{
+  const s=session(),{candidate}=s.seed(),a=s.prepare('Coat',candidate);
+  const before=s.ok(['purchase','show',a.id]).attempt;
+  assert.equal(s.call(['purchase','note',a.id,'--note','Future observation','--checked-at','2026-11-14T12:01:00.000Z']).status,2);
+  assert.equal(s.call(['purchase','note',a.id,'--note','Clock went backwards'],'2026-11-14T11:59:00.000Z').status,2);
+  assert.deepEqual(s.ok(['purchase','show',a.id]).attempt,before);
+  s.ok(['item','archive','Coat']);assert.equal(s.call(['item','remove','Coat']).status,5);
+  s.ok(['item','reopen','Coat']);assert.throws(()=>s.prepare('Coat',candidate),/open attempt/);
 });

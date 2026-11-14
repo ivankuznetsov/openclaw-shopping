@@ -470,3 +470,22 @@ test('purchase store and migration backups are private under a permissive umask'
     for (const suffix of ['-wal','-shm','-journal']) if (fs.existsSync(db+suffix)) assert.equal(fs.statSync(db+suffix).mode & 0o777, 0o600);
   } finally { process.umask(oldMask); }
 });
+
+test('live SQLite sidecars are owner-only under umask 000 and existing sidecars/backups are secured', async () => {
+  const dir=makeTempDir(),db=path.join(dir,'live.sqlite3');
+  const child=spawnSqliteChild('hold-private-store',{db,readyFile:path.join(dir,'ready'),releaseFile:path.join(dir,'release')});
+  try {
+    await child.waitReady();
+    for(const suffix of ['','-wal','-shm']){assert.ok(fs.existsSync(db+suffix));assert.equal(fs.statSync(db+suffix).mode&0o777,0o600);fs.chmodSync(db+suffix,0o666);}
+    const backup=db+'.backup-v3-existing';fs.writeFileSync(backup,'private fixture',{mode:0o666});fs.chmodSync(backup,0o666);
+    assert.equal(runCli(['info'],{db}).status,0);
+    for(const file of [db,db+'-wal',db+'-shm',backup])assert.equal(fs.statSync(file).mode&0o777,0o600);
+  } finally {child.release();await child.exitPromise;}
+});
+
+test('an unsecured sidecar prevents opening the store for purchase data',()=>{
+  const dir=makeTempDir(),db=path.join(dir,'refuse.sqlite3');
+  assert.equal(runCli(['info'],{db}).status,0);
+  fs.mkdirSync(db+'-wal');
+  const r=runCli(['info'],{db});assert.equal(r.status,7,r.stdout);assert.equal(r.json.error.code,'io_error');
+});

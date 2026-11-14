@@ -1,3 +1,4 @@
+import { purchaseText } from './purchase-records.mjs';
 import { CliError } from "./errors.mjs";
 import { isUlid } from "./ids.mjs";
 import { nameCi } from "./validate.mjs";
@@ -103,6 +104,7 @@ export function resolveCandidateRef(db, ref) {
 
 export function resolveAttemptRef(db, ref) {
   const s=String(ref??'');
+  if(!isUlid(s))purchaseText(s,'purchase attempt reference',500);
   if (isUlid(s)) {
     const a=db.prepare('SELECT * FROM purchase_attempts WHERE id=?').get(s.toUpperCase());
     if (a) return a;

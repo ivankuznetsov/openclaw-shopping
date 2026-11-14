@@ -163,7 +163,9 @@ multiple items or quantity greater than one. Separate merchants have separate
 attempts/approvals. Reserve with purchase prepare before the external write:
 accepted candidates, exact product/variant/options, quantity, current observation
 identity/time/catalog minor price/currency, country, and optionally extra --line
-records. Every member gets an open lock; a second prepare names the existing
+records. Member candidates must have the same recorded seller label; the agent must
+separately verify their exact common seller.domain (labels need not equal
+that domain). Every member gets an open lock; a second prepare names the existing
 attempt. Membership is immutable once attached; line-update cannot change it.
 
 Read the persisted create_idempotency_key, then call checkout create directly
@@ -236,8 +238,11 @@ If terms may have changed, re-read first. Independently compute the fresh safe
 digest from that read and the exact confirmed instrument display. Identical
 terms need no update; changed terms require update and another approval.
 Run purchase begin-completion with exact checkout ID, ready_for_complete and
-the fresh digest. Send the external completion only if this command succeeded
-**in this invocation**. Its persistent attempted state never authorises a send.
+the fresh digest. It generates/persists a distinct completion_idempotency_key
+(or validates a supplied --idempotency-key) before any send. Copy that UUID to
+Shop complete --idempotency-key; never reuse a create/update key for completion. Send the external completion only if this command succeeded
+**in this invocation**. Its persistent attempted state never authorises a send or a replay, even with
+that stored completion UUID.
 
 Pass the entire exact offered instrument, preserving every field and extension;
 Shop adds only root selected:true. Use Shop-supported stdin/@FILE for secrets,

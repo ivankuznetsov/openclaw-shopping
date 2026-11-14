@@ -36,6 +36,7 @@ export class Workflow {
     // The exact persisted create key precedes the simulated external write.
     const stored=this.show(a.id);
     this.actions.push({command:'shop checkout create',arguments:{shop:a.shop,checkout:{context:{address_country:'GB',currency:a.currency},line_items:a.lines.map(l=>({item:{id:l.variant_id},quantity:l.quantity}))},meta:{'idempotency-key':stored.create_idempotency_key}}});
+    if(!result.ok){this.messages.push('Create outcome unknown; retain keyed reservation and do not replace');return stored;}
     return this.record(a,result.data.checkout);
   }
   record(a,c) {
@@ -47,6 +48,7 @@ export class Workflow {
     if(o?.delivery_date)args.push('--delivery-date',o.delivery_date);
     c.line_items.forEach((l,i)=>args.push('--line-update',JSON.stringify({id:a.lines[i].id,shop_line_id:l.id,quantity:l.quantity,checkout_unit_minor:l.item.price,checkout_line_minor:amount(l.totals,'total')})));
     this.messages.push(...c.messages.map(m=>m.content),c.continue_url);
+    if(c.status==='requires_escalation')this.s.ok(['purchase','preflight',a.lines[0].item_id,'--candidate',a.lines[0].candidate_id,'--status','unsupported','--reason','Requires escalation; user finishes at the returned link','--checked-at',NOW]);
     this.offered=c.payment.instruments[0]; // Transient; never in wants args/output.
     return this.s.ok(args).attempt;
   }
@@ -66,7 +68,7 @@ export class Workflow {
     if(r.status!==0)return {refused:true};
     if(!this.offered){this.s.ok(['purchase','mark-unresolved',a.id,'--reason','Exact instrument object lost after begin-completion']);return {refused:true};}
     if(crash==='before_send')return {crashed:true};
-    this.ledger.push({command:'shop checkout complete',checkout_id:a.checkout_id});
+    this.ledger.push({command:'shop checkout complete',checkout_id:a.checkout_id,meta:{'idempotency-key':r.json.data.attempt.completion_idempotency_key}});
     this.sentInstrument={...this.offered,selected:true};
     if(crash==='after_send')return {crashed:true};
     if(result.ok&&result.data.checkout.status==='completed'&&result.data.checkout.order){

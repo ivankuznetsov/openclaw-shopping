@@ -374,7 +374,7 @@ CREATE TABLE purchase_attempts (
  price_minor INTEGER, delivery_minor INTEGER, total_minor INTEGER, currency TEXT NOT NULL, address_country TEXT NOT NULL,
  provider_status TEXT, mode TEXT NOT NULL CHECK(mode IN ('agent','handoff')),
  address_id TEXT, address_label TEXT, delivery_option_id TEXT, delivery_option_label TEXT, delivery_date TEXT,
- private_terms_digest TEXT, create_idempotency_key TEXT NOT NULL, update_idempotency_key TEXT,
+ private_terms_digest TEXT, create_idempotency_key TEXT NOT NULL, update_idempotency_key TEXT, completion_idempotency_key TEXT,
  was_unresolved INTEGER NOT NULL DEFAULT 0 CHECK(was_unresolved IN (0,1)), reason TEXT,
  completion_attempted_at TEXT, confirmed_at TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
 );
