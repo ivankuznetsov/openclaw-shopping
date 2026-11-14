@@ -203,6 +203,7 @@ function migratePurchaseDocument(doc) {
   if (!doc || !Number.isInteger(doc.schema_version) || doc.schema_version<1 || doc.schema_version>=4 || !doc.data) return doc;
   // Never replace any supplied history while migrating an older document.
   doc.data.purchase_attempts ??= [];
+  doc.data.order_references ??= [];
   for (const c of Array.isArray(doc.data.candidate_offers)?doc.data.candidate_offers:[]) if (c && typeof c==='object') {
     c.current_observation_id ??= c.id;
     c.purchase_flow_status ??= null;c.purchase_flow_reason ??= null;c.purchase_flow_checked_at ??= null;

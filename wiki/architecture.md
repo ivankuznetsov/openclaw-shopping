@@ -52,12 +52,18 @@ Key modules:
   checked-in SIX ISO List One metadata in `src/currency-exponents.json`.
   Unknown exponents/unrepresentable values fail; no rounding or FX.
 - `src/purchase-records.mjs` — shared field allowlists/validators, purchase
-  state constants, canonical safe-terms digest, original approval expiry,
+  state constants, shared event transition map and approval TTL, canonical
+  safe-terms digest, original approval expiry,
   typed insert validation. Provider IDs/URLs/manual references stay exact;
-  human prose gets bounded credential/PAN checks with safe errors.
+  human prose gets bounded credential/PAN checks with safe errors, including
+  card-number prefixes before pasted expiry/CVV digits. Item title references
+  retain foundation matching; optional manual purchase locations retain
+  blank-to-null clearing.
 - `src/purchase-transfer.mjs` — nested purchase export/import, ownership,
   event-transition/approval/order-proof validation, original approval retention
-  and reconstructed open locks. Legacy order rows gain no invented proof.
+  and reconstructed open locks. Current-schema documents require both purchase
+  attempts and order-reference arrays; only older-schema migrations default missing
+  collections to empty. Legacy order rows gain no invented proof.
 - `src/commands.mjs` — list/item/candidate/decision commands and the
   snapshot-coherent compare/resume reads (shared evaluator:
   effective rejection, budget, compliance, staleness); writes run under
@@ -130,3 +136,12 @@ Export is one snapshot; import validates all relationships before its locked
 single transaction and checks emptiness against every purchase table.
 Delete-all removes DB/sidecars/backups without opening SQLite, including purchase
 recovery history; it never cancels remote orders.
+
+Each CLI invocation captures one canonical timestamp for its reads and writes,
+so purchase row, approval and event timestamps agree under the production clock.
+Deterministic tests cover illegal state/action combinations without mutation,
+confirmation evidence, the exact re-approval expiry boundary, independent import
+refusal guards and CLI currency-exponent validation. A real-clock purchase
+prepare/approve/begin/confirm/export/delete/import test covers restorable history.
+Installed purchase digest recipes resolve helpers from `WANTS_SKILL_DIR`, the
+absolute directory containing the loaded skill, including symlink installations.

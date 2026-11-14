@@ -44,16 +44,20 @@ amounts, then JSON.stringify without whitespace or newline and SHA-256 UTF-8
 to lowercase hex. No trimming, Unicode or money normalization. The executable
 helper prints only the digest and errors never print input values.
 
-Private file recipe (agent shell, no live request in this example):
+Private file recipe (agent shell, no live request in this example). Set
+`WANTS_SKILL_DIR` to the absolute directory containing the installed shopping
+skill’s `SKILL.md`, using the path from which the skill was loaded. Both recipes
+resolve helpers from that directory and work from any current directory:
 
 ```sh
+: "${WANTS_SKILL_DIR:?Set WANTS_SKILL_DIR to the absolute installed shopping skill directory}"
 umask 077
 terms_dir=$(mktemp -d)
 chmod 700 "$terms_dir"
 trap 'rm -rf -- "$terms_dir"' EXIT HUP INT TERM
 # Save only the current returned checkout object privately to "$terms_dir/checkout.json".
 # Use Shop-supported private file/stdin handling, never put a payload on argv.
-node references/private-terms-digest.mjs "$terms_dir/checkout.json"
+node "$WANTS_SKILL_DIR/references/private-terms-digest.mjs" "$terms_dir/checkout.json"
 ```
 
 The separate safe-terms digest is `purchaseTermsDigest` in
@@ -74,10 +78,20 @@ selected display and current acknowledgement, then compute the safe digest.
 Do not substitute the stored approval digest. An identical read needs no local
 update; any difference is recorded by update, which voids approval, followed by
 review and new explicit consent. This Node-stdlib recipe can read that safe
-projection privately:
+projection privately. The JSON keys must be exactly `attempt`, `lines` and
+`instrument`. Project these exact field names:
+
+| Object | Fields |
+| --- | --- |
+| `attempt` | `checkout_id`, `shop`, `price_minor`, `delivery_minor`, `total_minor`, `currency`, `address_country`, `address_id`, `delivery_option_id`, `delivery_date`, `private_terms_digest` |
+| Each entry in `lines` | `id`, `item_id`, `candidate_id`, `product_id`, `variant_id`, `shop_line_id`, `selected_options` (array of `{name,label}`), `condition`, `quantity`, `price_minor`, `currency`, `checkout_unit_minor`, `checkout_line_minor`, `attributable_total_minor` |
+| `instrument` | `instrument_brand`, `instrument_last_digits`, `instrument_description`, `acknowledge_currency_mismatch` |
+
+Use null for unknown fields and an explicit boolean for the acknowledgement.
+These are persisted column names; project fresh values into them before hashing.
 
 ```sh
-node --input-type=module -e 'import fs from "node:fs"; import {purchaseTermsDigest} from "./src/purchase-records.mjs"; const {attempt,lines,instrument}=JSON.parse(fs.readFileSync(process.argv[1],"utf8")); process.stdout.write(purchaseTermsDigest(attempt,lines,instrument)+"\n")' "$terms_dir/safe.json"
+node --input-type=module -e 'import fs from "node:fs"; import {pathToFileURL} from "node:url"; const {purchaseTermsDigest}=await import(pathToFileURL(process.argv[1])); const {attempt,lines,instrument}=JSON.parse(fs.readFileSync(process.argv[2],"utf8")); process.stdout.write(purchaseTermsDigest(attempt,lines,instrument)+"\n")' "$WANTS_SKILL_DIR/src/purchase-records.mjs" "$terms_dir/safe.json"
 ```
 
 The CLI verifies recorded terms, not the fact that the agent fetched them or

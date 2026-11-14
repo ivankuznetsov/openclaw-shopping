@@ -3,7 +3,17 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { runCli, runSqliteChild, makeTempDir } from './helpers.mjs';
+import { generateUlid } from '../src/ids.mjs';
+import { purchaseTermsDigest } from '../src/purchase-records.mjs';
 import { NOW,session,ready,approve,begin } from './support/purchase-session.mjs';
+
+function assertImportRefused(doc,message) {
+  const target=session(),before=target.ok(['export']).data;
+  const r=runCli(['import','-'],{db:target.db,input:JSON.stringify(doc)});
+  assert.equal(r.status,2,r.stdout);assert.equal(r.json.error.message,message);
+  assert.ok(!r.stdout.includes('private-sentinel'));
+  assert.deepEqual(target.ok(['export']).data,before,'refused import changed the target store');
+}
 
 test('all purchase states, exact links, approval expiry and manual references survive export/delete/import',()=>{
   const s=session();
@@ -39,24 +49,43 @@ test('all purchase states, exact links, approval expiry and manual references su
 test('purchase import rejects ownership, open-slot, digest, order proof, unsafe and uncertainty tampering atomically',()=>{
   const s=session(),a=approve(s,ready(s));const base=s.ok(['export']);
   const cases=[
-    d=>d.data.purchase_attempts[0].lines[0].candidate_id='01ARZ3NDEKTSV4RRFFQ69G5FA9',
-    d=>d.data.purchase_attempts[0].approvals[0].terms_digest='b'.repeat(64),
-    d=>d.data.purchase_attempts[0].checkout_id='wrong',
-    d=>d.data.purchase_attempts[0].lines[0].quantity=2,
-    d=>d.data.purchase_attempts[0].lines[0].instrument={credential:'private-sentinel'},
-    d=>d.data.purchase_attempts[0].events[0].note='token=private-sentinel',
-    d=>{const copy=structuredClone(d.data.purchase_attempts[0]);copy.id='01ARZ3NDEKTSV4RRFFQ69G5FA8';d.data.purchase_attempts.push(copy);},
-    d=>{d.data.purchase_attempts[0].state='confirmed';d.data.items[0].status='purchased';},
+    ['purchase line ownership or membership is invalid',d=>d.data.purchase_attempts[0].lines[0].candidate_id='01ARZ3NDEKTSV4RRFFQ69G5FA9'],
+    ['purchase approval terms digest is inconsistent',d=>d.data.purchase_attempts[0].approvals[0].terms_digest='b'.repeat(64)],
+    ['purchase approval checkout or parent is inconsistent',d=>d.data.purchase_attempts[0].checkout_id='wrong'],
+    ['purchase approval terms digest is inconsistent',d=>d.data.purchase_attempts[0].lines[0].quantity=2],
+    ['purchase_attempt_lines contains an unsupported field',d=>d.data.purchase_attempts[0].lines[0].instrument={credential:'private-sentinel'}],
+    ['purchase_attempt_events.note contains disallowed credential data',d=>d.data.purchase_attempts[0].events[0].note='token=private-sentinel'],
+    ['item has multiple open purchase attempts',d=>{
+      const copy=structuredClone(d.data.purchase_attempts[0]);copy.id=generateUlid();copy.checkout_id='independent-checkout';
+      for(const child of [...copy.lines,...copy.approvals,...copy.events]){child.id=generateUlid();child.attempt_id=copy.id;}
+      for(const approval of copy.approvals){approval.checkout_id=copy.checkout_id;approval.terms_digest=purchaseTermsDigest(copy,copy.lines,approval);}
+      d.data.purchase_attempts.push(copy);
+    }],
+    ['purchase state/timestamps disagree with event history',d=>{d.data.purchase_attempts[0].state='confirmed';d.data.items[0].status='purchased';}],
+    ['purchase approval void metadata must be paired',d=>d.data.purchase_attempts[0].approvals[0].void_reason='Changed selection'],
+    ['purchase approval lacks a recorded approval event',d=>d.data.purchase_attempts[0].events.pop()],
+    ['approval history disagrees with approval events',d=>{const e=structuredClone(d.data.purchase_attempts[0].events.at(-1));e.id=generateUlid();d.data.purchase_attempts[0].events.push(e);}],
+    ['purchase event parent or prior state is inconsistent',d=>d.data.purchase_attempts[0].events[0].attempt_id=generateUlid()],
+    ['purchase event parent or prior state is inconsistent',d=>d.data.purchase_attempts[0].events[0].prior_state='prepared'],
+    ['purchase event timestamp order is invalid',d=>d.data.purchase_attempts[0].events[0].recorded_at='2026-11-14T11:59:59.000Z'],
+    ['purchase recheck timestamp order is invalid',d=>d.data.purchase_attempts[0].events[0].checked_at='2026-11-14T12:00:01.000Z'],
+    ['purchase update timestamp order is invalid',d=>d.data.purchase_attempts[0].events.at(-1).recorded_at=d.data.purchase_attempts[0].approvals[0].approved_at='2026-11-14T12:00:01.000Z'],
+    ['purchase state/timestamps disagree with event history',d=>d.data.purchase_attempts[0].was_unresolved=1],
+    ['purchase state/timestamps disagree with event history',d=>d.data.purchase_attempts[0].completion_attempted_at=NOW],
+    ['purchase children must be nested in their attempt',d=>d.data.purchase_attempt_events=[]],
+    ['duplicate merchant checkout',d=>{const copy=structuredClone(d.data.purchase_attempts[0]);copy.id=generateUlid();d.data.purchase_attempts.push(copy);}],
+    ['purchase_attempts must be an array',d=>delete d.data.purchase_attempts],
+    ['order_references must be an array',d=>delete d.data.order_references],
   ];
-  for(const edit of cases){
-    const doc=structuredClone(base);edit(doc);
-    const db=path.join(makeTempDir(),'target.sqlite3');
-    const r=runCli(['import','-'],{db,input:JSON.stringify(doc)});
-    assert.equal(r.status,2,r.stdout);assert.ok(!r.stdout.includes('private-sentinel'));
-    assert.equal(runCli(['info'],{db}).json.data.counts.items,0);
+  for(const [message,edit] of cases){
+    const doc=structuredClone(base);edit(doc);assertImportRefused(doc,message);
   }
   assert.equal(begin(s,a).status,0);s.ok(['purchase','mark-unresolved',a.id,'--reason','Unknown']);
-  const unresolved=s.ok(['export']);unresolved.data.purchase_attempts[0].lines[0].open=0;
+  const unresolved=s.ok(['export']);
+  for(const field of ['purchase_attempts','order_references']) {
+    const missing=structuredClone(unresolved);delete missing.data[field];assertImportRefused(missing,`${field} must be an array`);
+  }
+  unresolved.data.purchase_attempts[0].lines[0].open=0;
   const target=session();const imported=runCli(['import','-'],{db:target.db,input:JSON.stringify(unresolved)});assert.equal(imported.status,0,imported.stdout);assert.equal(target.call(['item','purchase','Coat']).status,5);
 });
 
@@ -71,7 +100,11 @@ test('confirmed group round-trips with historical candidate ownership and exact 
   assert.equal(runCli(['import','-'],{db:target.db,input:JSON.stringify(base)}).status,0);
   assert.deepEqual(target.ok(['export']).data,base.data);
   const missing=structuredClone(base);missing.data.order_references.pop();
-  assert.equal(runCli(['import','-'],{db:path.join(makeTempDir(),'missing.sqlite3'),input:JSON.stringify(missing)}).status,2);
+  assertImportRefused(missing,'confirmed attempt lacks an order reference for every member');
+  const disagree=structuredClone(base);disagree.data.order_references[1].paid_total_minor=6001;
+  assertImportRefused(disagree,'shared checkout order references disagree');
+  const wrongCheckout=structuredClone(base);wrongCheckout.data.order_references[0].checkout_id='other';
+  assertImportRefused(wrongCheckout,'confirmed order reference proof is inconsistent');
   // Removing a terminal member retains an exportable shared checkout history.
   target.ok(['item','remove','Coat']);assert.equal(target.ok(['export']).data.purchase_attempts[0].lines.length,1);
   const old=session();old.seed('Legacy');const legacy=old.ok(['export']);legacy.schema_version=3;delete legacy.data.purchase_attempts;
@@ -84,11 +117,58 @@ test('confirmed group round-trips with historical candidate ownership and exact 
 
 test('malformed child shapes and a late insertion failure never leave a partial import',()=>{
   const s=session();approve(s,ready(s));const base=s.ok(['export']);
-  for(const edit of [d=>d.data.purchase_attempts[0].events=[null],d=>d.data.purchase_attempts[0].events={},d=>d.data.purchase_attempts[0].lines=[null],d=>d.data.purchase_attempts[0].approvals=[null]]){
-    const doc=structuredClone(base);edit(doc);const target=session();
-    const r=runCli(['import','-'],{db:target.db,input:JSON.stringify(doc)});assert.equal(r.status,2,r.stdout);assert.equal(target.ok(['info']).counts.items,0);
-  }
+  for(const [message,edit] of [
+    ['purchase_attempt_events must be an object',d=>d.data.purchase_attempts[0].events=[null]],
+    ['purchase events must be an array',d=>d.data.purchase_attempts[0].events={}],
+    ['purchase_attempt_lines must be an object',d=>d.data.purchase_attempts[0].lines=[null]],
+    ['purchase_approvals must be an object',d=>d.data.purchase_attempts[0].approvals=[null]],
+  ]) {const doc=structuredClone(base);edit(doc);assertImportRefused(doc,message);}
   const target=session();target.ok(['info']);
   assert.equal(runSqliteChild('exec',{db:target.db,sql:"CREATE TRIGGER reject_purchase BEFORE INSERT ON purchase_attempts BEGIN SELECT RAISE(ABORT,'injected failure'); END"}).json.ok,true);
   const result=runCli(['import','-'],{db:target.db,input:JSON.stringify(base)});assert.equal(result.status,2,result.stdout);assert.equal(target.ok(['info']).counts.items,0);
+});
+
+test('production clock purchase writes stay restorable through prepare, approval and completion',()=>{
+  const s=session(undefined,{now:null,checkedAt:new Date().toISOString()});
+  const {candidate}=s.seed();let a=s.prepare('Coat',candidate);
+  s.ok(['export']);
+  a=s.ok(['purchase','update',a.id,'--checkout-id','real-clock','--provider-status','ready_for_complete','--total-minor','2000','--address-id','home','--private-terms-digest','a'.repeat(64),'--line-update',JSON.stringify({id:a.lines[0].id,shop_line_id:'line',checkout_unit_minor:2000,checkout_line_minor:2000})]).attempt;
+  a=approve(s,a);s.ok(['export']);
+  assert.equal(begin(s,a,null).status,0);s.ok(['export']);
+  s.ok(['purchase','confirm',a.id,'--checkout-id',a.checkout_id,'--provider-status','completed','--order-id','real-clock-order','--source','complete']);
+  const doc=s.ok(['export']),file=path.join(makeTempDir(),'real-clock.json');
+  s.ok(['export','--out',file]);s.ok(['delete-all','--confirm-delete-all']);s.ok(['import',file]);
+  assert.deepEqual(s.ok(['export']).data,doc.data);
+});
+
+test('import independently validates completion TTL, event evidence and warned closure',()=>{
+  const s=session(),a=approve(s,ready(s));assert.equal(begin(s,a).status,0);
+  const attempted=s.ok(['export']);
+  for(const [message,edit] of [
+    ['completion lacks a valid original approval',d=>{const a=d.data.purchase_attempts[0];a.updated_at=a.completion_attempted_at=a.events.at(-1).recorded_at='2026-11-14T12:15:00.000Z';}],
+    ['purchase event history has an invalid transition or evidence',d=>d.data.purchase_attempts[0].events.at(-1).provider_status='incomplete'],
+    ['purchase state/timestamps disagree with event history',d=>d.data.purchase_attempts[0].completion_attempted_at='2026-11-14T12:00:01.000Z'],
+  ]) {const doc=structuredClone(attempted);edit(doc);assertImportRefused(doc,message);}
+  s.ok(['purchase','mark-unresolved',a.id,'--reason','Unknown']);
+  s.ok(['purchase','note',a.id,'--note','User asked to check','--checked-at',NOW,'--provider-status','completed','--user-requested']);
+  s.ok(['purchase','confirm',a.id,'--checkout-id',a.checkout_id,'--provider-status','completed','--source','get','--user-requested','--order-id','order-1']);
+  const confirmed=s.ok(['export']);
+  for(const [message,edit] of [
+    ['purchase event history has an invalid transition or evidence',d=>d.data.purchase_attempts[0].events.find(e=>e.kind==='recheck').provider_status='incomplete'],
+    ['purchase event history has an invalid transition or evidence',d=>d.data.purchase_attempts[0].events.at(-1).user_requested=0],
+    ['purchase event history has an invalid transition or evidence',d=>{
+      const a=d.data.purchase_attempts[0],later='2026-11-14T12:01:00.000Z';
+      a.completion_attempted_at=a.confirmed_at=a.updated_at=later;
+      for(const e of a.events.slice(3)) {e.recorded_at=later;if(e.kind==='confirmed')e.checked_at=later;}
+      d.data.order_references[0].placed_at=later;
+    }],
+    ['purchase state/timestamps disagree with event history',d=>d.data.purchase_attempts[0].was_unresolved=0],
+    ['purchase state/timestamps disagree with event history',d=>d.data.purchase_attempts[0].confirmed_at='2026-11-14T12:00:01.000Z'],
+    ['unresolved order confirmation needs get evidence',d=>d.data.order_references[0].confirmation_source='complete'],
+  ]) {const doc=structuredClone(confirmed);edit(doc);assertImportRefused(doc,message);}
+  const other=session(),b=approve(other,ready(other));assert.equal(begin(other,b).status,0);
+  other.ok(['purchase','mark-unresolved',b.id,'--reason','Unknown']);
+  other.ok(['purchase','close-unresolved',b.id,'--reason','Stop','--utterance','I accept duplicate risk','--accept-duplicate-risk']);
+  const closed=other.ok(['export']);closed.data.purchase_attempts[0].events.at(-1).accept_duplicate_risk=0;
+  assertImportRefused(closed,'purchase event history has an invalid transition or evidence');
 });

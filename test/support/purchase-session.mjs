@@ -2,17 +2,17 @@ import assert from 'node:assert/strict';
 import path from 'node:path';
 import { makeTempDir, runCli } from '../helpers.mjs';
 export const NOW='2026-11-14T12:00:00.000Z';
-export function session(existingDb) {
+export function session(existingDb,{now=NOW,checkedAt=NOW}={}) {
   const db=existingDb??path.join(makeTempDir(),'purchase.sqlite3');
-  const call=(args,now=NOW)=>runCli(args,{db,env:{OPENCLAW_SHOPPING_NOW:now}});
+  const call=(args,at=now)=>runCli(args,{db,env:{OPENCLAW_SHOPPING_NOW:at??undefined}});
   const ok=(args,now)=>{const r=call(args,now);assert.equal(r.status,0,r.stdout);return r.json.data;};
   const seed=(title='Coat',extra=[])=>{
     const item=ok(['item','add',title,...extra]).item;
-    const candidate=ok(['candidate','add',title,'--seller','fixture.example','--link',`https://fixture.example/${title}`,'--variant','M','--condition','new','--availability','in_stock','--price-amount','20','--price-currency','GBP','--checked-at',NOW,'--evidence','catalog']).candidate;
+    const candidate=ok(['candidate','add',title,'--seller','fixture.example','--link',`https://fixture.example/${title}`,'--variant','M','--condition','new','--availability','in_stock','--price-amount','20','--price-currency','GBP','--checked-at',checkedAt,'--evidence','catalog']).candidate;
     ok(['decision','add',title,'--candidate',candidate.id,'--decision','accepted']);
     return {item,candidate};
   };
-  const prepare=(title,candidate,extra=[])=>ok(['purchase','prepare',title,'--candidate',candidate.id,'--shop','fixture.example','--product-id','product-1','--variant-id','variant-1','--checked-at',NOW,'--price-minor','2000','--currency','GBP','--country','GB',...extra]).attempt;
+  const prepare=(title,candidate,extra=[])=>ok(['purchase','prepare',title,'--candidate',candidate.id,'--shop','fixture.example','--product-id','product-1','--variant-id','variant-1','--checked-at',checkedAt,'--price-minor','2000','--currency','GBP','--country','GB',...extra]).attempt;
   return {db,call,ok,seed,prepare};
 }
 

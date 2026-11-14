@@ -61,10 +61,10 @@ Test-only environment hooks (never needed by users):
 | 2 | `invalid_input`, `unknown_command` | usage or validation failure; nothing written |
 | 3 | `not_found` | referenced list or item does not exist |
 | 4 | `ambiguous` | text reference matches several items; `error.details.candidates` lists them; nothing changed |
-| 5 | `name_exists`, `list_not_empty`, `store_not_empty`, `newer_schema`, `default_list`, `output_exists`, `watch_not_active` | conflicts with current state; `watch_not_active` is a watch in the wrong lifecycle state (or an incomplete legacy watch row) |
+| 5 | `name_exists`, `list_not_empty`, `store_not_empty`, `newer_schema`, `default_list`, `output_exists`, `watch_not_active`, `invalid_transition` | conflicts with current state; `watch_not_active` is a watch in the wrong lifecycle state (or an incomplete legacy watch row); `invalid_transition` refuses a purchase action from the current state or with mismatched evidence |
 | 6 | `busy` | another session holds the store or lifecycle lease; retry shortly |
 | 7 | `corrupt_db`, `io_error` | unreadable/corrupt database or filesystem failure |
-| 8 | `confirmation_required` | `delete-all` without `--confirm-delete-all`; nothing touched |
+| 8 | `confirmation_required` | `delete-all` without `--confirm-delete-all`, or `purchase close-unresolved` without `--accept-duplicate-risk`; nothing touched |
 | 1 | `internal` | unexpected internal error (still one JSON envelope, no stack trace) |
 
 ## Item view shape
@@ -78,7 +78,7 @@ updated_at}` where `chosen_candidate_id` is the currently chosen
 candidate (see Decisions) or `null`,
 `budget` is `{amount, currency, kind}` or `null`, `requirements` is
 `{must: [], prefer: [], avoid: []}`, and `purchase` is
-`{date, amount, currency, where}` or `null`. Money amounts are canonical
+`{date, amount, currency, where, order_ref}` or `null`. Money amounts are canonical
 decimal strings with two places (for example `70.00`) plus a separate
 3-letter uppercase currency code; zero-decimal currencies are stored
 with `.00`.
@@ -111,8 +111,8 @@ references resolve as described under "Reference resolution".
 | `item edit <item-ref> [flags]` | Edit fields, budget, requirements, shortlist flag. |
 | `item move <item-ref> --to <list-ref>` | Move an item to another list (same list is a no-op success with `moved:false`). |
 | `item archive <item-ref>` | Move active or purchased item to archived (idempotent). |
-| `item reopen <item-ref>` | Return archived or purchased item to active; always clears purchase fields. |
-| `item purchase <item-ref> [--date YYYY-MM-DD] [--price <decimal> --currency <ISO3>] [--where <text>]` | Record a purchase made elsewhere. |
+| `item reopen <item-ref>` | Return archived or manually purchased item to active and clear purchase fields; provider-confirmed purchases refuse with `invalid_transition`. |
+| `item purchase <item-ref> [--date YYYY-MM-DD] [--price <decimal> --currency <ISO3>] [--where <text>] [--order-ref <reference>]` | Record a purchase made elsewhere. |
 | `item remove <item-ref>` | Permanently delete one item; returns its final view. |
 | `item resume <item-ref>` | Resume research: item, chosen candidate, live candidates with staleness, current rejections with reasons. |
 | `candidate add <item-ref> [flags]` | Record a candidate offer (or re-record the same seller/link/variant/condition as a new observation). |

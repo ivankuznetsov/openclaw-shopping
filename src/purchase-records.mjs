@@ -4,6 +4,26 @@ import { isUlid } from './ids.mjs';
 import { invalid, canonicalTimestamp, validateCurrency, validateEnum } from './validate.mjs';
 
 export const PURCHASE_STATES = ['prepared','approved','completion_attempted','unresolved','confirmed','failed','abandoned','expired'];
+export const APPROVAL_TTL_MS = 15 * 60 * 1000;
+// Event kind -> prior state -> resulting state, shared by writes and import.
+export const PURCHASE_TRANSITIONS = {
+  prepared: {null:'prepared'},
+  updated: {prepared:'prepared',approved:'prepared'},
+  approved: {prepared:'approved',approved:'approved'},
+  voided: {approved:'prepared'},
+  begin_completion: {approved:'completion_attempted'},
+  unresolved: {completion_attempted:'unresolved'},
+  confirmed: {completion_attempted:'confirmed',unresolved:'confirmed'},
+  failed: {prepared:'failed',approved:'failed',completion_attempted:'failed'},
+  expired: {prepared:'expired',approved:'expired',completion_attempted:'expired'},
+  abandoned: {prepared:'abandoned',approved:'abandoned'},
+  closed_unresolved: {unresolved:'abandoned'},
+  note: Object.fromEntries(PURCHASE_STATES.map(s=>[s,s])),
+  recheck: Object.fromEntries(PURCHASE_STATES.map(s=>[s,s])),
+};
+export function validPurchaseTransition(kind,prior,next) {
+  return Object.hasOwn(PURCHASE_TRANSITIONS[kind]??{},prior) && PURCHASE_TRANSITIONS[kind][prior]===next;
+}
 export const TERMINAL_PURCHASE_STATES = ['confirmed','failed','abandoned','expired'];
 export const PURCHASE_TABLES = ['purchase_attempts','purchase_attempt_lines','purchase_approvals','purchase_attempt_events','order_references'];
 export const isOpenPurchase = state => !TERMINAL_PURCHASE_STATES.includes(state);
@@ -30,12 +50,20 @@ function cardNetwork(s) {
 }
 export function purchaseText(v, field = 'text', max = 1000) {
   purchaseRef(v,field,max);
-  // Bounded contiguous PAN or four-digit groups (final group 1–4 digits).
-  // Only documented network IIN/length combinations with a valid Luhn check
-  // count. Never collapse arbitrary separators in order references.
-  const runs = v.match(/(?<![\d-])(?:\d{13,19}|\d{4}(?:[ -]\d{4}){2,3}[ -]\d{1,4})(?![\d-])/g) || [];
-  if (runs.some(r => { const s=r.replace(/[ -]/g,''); return cardNetwork(s) && luhn(s); }) ||
-      /(?:bearer\s+|(?:token|password|secret|credential|api[_ -]?key|cvv|cvc|pan)\s*[:=]|-----BEGIN .*PRIVATE KEY)/i.test(v)) invalid(`${field} contains disallowed credential data`);
+  // Check every plausible prefix before expiry/CVV digits can mask a PAN.
+  // Group boundaries stay significant: never join arbitrary order references.
+  const contiguous = v.match(/(?<![\d-])\d{13,}(?!\d)/g) || [];
+  const grouped = v.match(/(?<![\d-])\d{4}(?:[ -]\d{1,4})+(?!\d)/g) || [];
+  const pan = s => cardNetwork(s) && luhn(s);
+  const hasPan = contiguous.some(r => {
+    for (let n=13;n<=Math.min(19,r.length);n++) if (pan(r.slice(0,n))) return true;
+    return false;
+  }) || grouped.some(r => {
+    let prefix='';
+    for (const group of r.split(/[ -]/)) { prefix+=group; if (pan(prefix)) return true; }
+    return false;
+  });
+  if (hasPan || /(?:\bbearer\s+|\b(?:token|password|secret|credential|api[_ -]?key|cvv|cvc|pan)\s*[:=]|-----BEGIN .*PRIVATE KEY)/i.test(v)) invalid(`${field} contains disallowed credential data`);
   return v;
 }
 export function purchaseMinor(v, field = 'amount_minor') {
@@ -157,5 +185,5 @@ export function purchaseTermsDigest(attempt,lines,instrument) {
 export function validApprovalFor(approval, now) {
   if (!approval || approval.voided_at) return false;
   const age=Date.parse(now)-Date.parse(approval.approved_at);
-  return age>=0 && age<15*60*1000;
+  return age>=0 && age<APPROVAL_TTL_MS;
 }

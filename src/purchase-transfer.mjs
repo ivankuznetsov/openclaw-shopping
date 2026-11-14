@@ -1,6 +1,6 @@
 import { invalid } from './validate.mjs';
 import { isUlid } from './ids.mjs';
-import { PURCHASE_COLUMNS, PURCHASE_TABLES, allowFields, insertPurchaseRow, isOpenPurchase, purchaseTimestamp, purchaseTermsDigest, validatePurchaseRow } from './purchase-records.mjs';
+import { APPROVAL_TTL_MS, validPurchaseTransition, PURCHASE_COLUMNS, PURCHASE_TABLES, allowFields, insertPurchaseRow, isOpenPurchase, purchaseTimestamp, purchaseTermsDigest, validatePurchaseRow } from './purchase-records.mjs';
 
 const children={lines:'purchase_attempt_lines',approvals:'purchase_approvals',events:'purchase_attempt_events'};
 export function exportPurchases(db,data) {
@@ -23,25 +23,20 @@ function checkEvents(a) {
     checkTimeOrder(lastTime,e.recorded_at,'purchase event');lastTime=e.recorded_at;
     if(e.checked_at) checkTimeOrder(e.checked_at,e.recorded_at,'purchase recheck');
     const old=state,newState=e.new_state;
-    let allowed=false;
+    let allowed=validPurchaseTransition(e.kind,old,newState);
     switch(e.kind){
-      case 'prepared': allowed=old===null&&newState==='prepared';break;
-      case 'updated': allowed=['prepared','approved'].includes(old)&&newState==='prepared';break;
-      case 'approved': allowed=['prepared','approved'].includes(old)&&newState==='approved';break;
-      case 'voided': allowed=old==='approved'&&newState==='prepared';break;
       case 'begin_completion':
-        allowed=old==='approved'&&newState==='completion_attempted'&&e.provider_status==='ready_for_complete';attemptedAt=e.recorded_at;beginCount++;break;
-      case 'unresolved': allowed=old==='completion_attempted'&&newState==='unresolved';wasUnresolved=true;break;
+        allowed=allowed&&e.provider_status==='ready_for_complete';attemptedAt=e.recorded_at;beginCount++;break;
+      case 'unresolved': wasUnresolved=true;break;
       case 'confirmed':
-        allowed=['completion_attempted','unresolved'].includes(old)&&newState==='confirmed'&&e.provider_status==='completed'&&(old!=='unresolved'||(e.user_requested===1&&requestedCompletedRead));confirmedAt=e.recorded_at;break;
+        allowed=allowed&&e.provider_status==='completed'&&(old!=='unresolved'||(e.user_requested===1&&requestedCompletedRead));confirmedAt=e.recorded_at;break;
       case 'failed':case 'expired':
-        allowed=['prepared','approved'].includes(old)&&newState===e.kind;
-        if(old==='completion_attempted') allowed=newState===e.kind&&!!e.provider_error_code&&(e.kind==='expired'?e.error_category==='complete_expired':['complete_declined','complete_validation_refused'].includes(e.error_category));
+        if(old==='completion_attempted') allowed=allowed&&!!e.provider_error_code&&(e.kind==='expired'?e.error_category==='complete_expired':['complete_declined','complete_validation_refused'].includes(e.error_category));
         break;
-      case 'abandoned': allowed=['prepared','approved'].includes(old)&&newState==='abandoned';break;
-      case 'closed_unresolved': allowed=old==='unresolved'&&newState==='abandoned'&&e.accept_duplicate_risk===1&&!!e.utterance;break;
-      case 'note':case 'recheck': allowed=old!==null&&newState===old;
-        if(e.kind==='recheck') {allowed=allowed&&!!e.checked_at;if(e.user_requested===1)requestedCompletedRead=e.provider_status==='completed'&&e.checked_at>=attemptedAt;}
+      case 'closed_unresolved': allowed=allowed&&e.accept_duplicate_risk===1&&!!e.utterance;break;
+      case 'recheck':
+        allowed=allowed&&!!e.checked_at;
+        if(e.user_requested===1)requestedCompletedRead=e.provider_status==='completed'&&e.checked_at>=attemptedAt;
         break;
     }
     if(!allowed) invalid('purchase event history has an invalid transition or evidence');
@@ -58,7 +53,7 @@ export function validatePurchaseDocument(data) {
     validatePurchaseRow(t,r);
     if(ids.get(t).has(r.id)) invalid(`${t} has a duplicate id`);ids.get(t).add(r.id);
   };
-  for(const a of array(data.purchase_attempts??[],'purchase_attempts')) {
+  for(const a of array(data.purchase_attempts,'purchase_attempts')) {
     allowFields(a,[...PURCHASE_COLUMNS.purchase_attempts,...Object.keys(children)],'purchase_attempts');
     const {lines,approvals,events,...row}=a;validateUnique('purchase_attempts',row);Object.assign(a,row);
     checkTimeOrder(a.created_at,a.updated_at,'purchase attempt');
@@ -99,11 +94,11 @@ export function validatePurchaseDocument(data) {
     if(a.completion_attempted_at){
       if(a.mode!=='agent'||!a.checkout_id||!a.completion_idempotency_key||!approvals.length)invalid('completion evidence is incomplete');
       const approval=approvals.filter(p=>p.approved_at<=a.completion_attempted_at&&(!p.voided_at||p.voided_at>=a.completion_attempted_at)).at(-1);
-      if(!approval||Date.parse(a.completion_attempted_at)-Date.parse(approval.approved_at)>=900000)invalid('completion lacks a valid original approval');
+      if(!approval||Date.parse(a.completion_attempted_at)-Date.parse(approval.approved_at)>=APPROVAL_TTL_MS)invalid('completion lacks a valid original approval');
     }
   }
   const refsByAttempt=new Map();
-  for(const r of array(data.order_references??[],'order_references')){
+  for(const r of array(data.order_references,'order_references')){
     validateUnique('order_references',r);
     if(r.item_id!=null&&!items.has(r.item_id))invalid('order reference item is absent');
     if(!r.attempt_id){

@@ -69,7 +69,7 @@ test('private fixture payloads never enter rows, exports or output; human creden
   const dbBytes=fs.readFileSync(s.db).toString('latin1');
   for(const forbidden of ['PRIVATE_INSTRUMENT_SENTINEL','Synthetic Address Sentinel Lane','fixture@example.invalid'])for(const text of [output,rows,dbBytes])assert.ok(!text.includes(forbidden),'private payload absent');
   assert.ok(output.includes('PRIVATE_LINK_SENTINEL'),'complete private link deliberately survives');
-  for(const secret of ['4111-1111-1111-1111','token=PRIVATE_CREDENTIAL_SENTINEL']){
+  for(const secret of ['4111-1111-1111-1111','card 4111 1111 1111 1111 12/29','4111111111111111-12/29','token=PRIVATE_CREDENTIAL_SENTINEL']){
     const r=s.call(['purchase','note',a.id,'--note',secret]);assert.equal(r.status,2);assert.ok(!r.stdout.includes(secret));assert.equal(r.stderr,'');
   }
   const r=s.call(['purchase','update',a.id,'--line-update',JSON.stringify({id:a.lines[0].id,instrument:{token:'PRIVATE_INSTRUMENT_SENTINEL'}})]);assert.equal(r.status,2);assert.ok(!r.stdout.includes('PRIVATE_INSTRUMENT_SENTINEL'));
@@ -131,11 +131,11 @@ test('lost create response retains keyed reservation with no automatic replaceme
   assert.throws(()=>w.reserve('Coat',fresh),/open attempt/);
 });
 
-test('purchase references refuse credential prose without resolver reflection',()=>{
+test('purchase references preserve foundation lookup without reflecting missing credential-like references',()=>{
   const s=session(),secret='token=PRIVATE_REFERENCE_SENTINEL';
   assert.equal(s.call(['purchase','show','01A4111111111111111BCDEFGH']).status,3,'typed ULID references are exempt from prose heuristics');
   for(const args of [['purchase','show',secret],['purchase','list',secret],['purchase','note',secret,'--note','Safe note']]){
-    const r=s.call(args);assert.equal(r.status,2,r.stdout);assert.ok(!r.stdout.includes('PRIVATE_REFERENCE_SENTINEL'));assert.equal(r.stderr,'');
+    const r=s.call(args);assert.equal(r.status,3,r.stdout);assert.ok(!r.stdout.includes('PRIVATE_REFERENCE_SENTINEL'));assert.equal(r.stderr,'');
   }
   const {candidate}=s.seed();
   const r=s.call(['purchase','preflight','Coat','--candidate',secret,'--status','supported','--checked-at',NOW]);assert.equal(r.status,2);assert.ok(!r.stdout.includes('PRIVATE_REFERENCE_SENTINEL'));

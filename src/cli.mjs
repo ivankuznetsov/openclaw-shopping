@@ -373,7 +373,8 @@ function makeNow(env) {
       return () => fixed;
     }
   }
-  return () => new Date().toISOString();
+  const fixed = new Date().toISOString();
+  return () => fixed;
 }
 
 export async function main(argv, env = process.env) {

@@ -134,7 +134,12 @@ test('terminal attempts refuse all exits while notes remain appendable; local ma
     const s=session();let a=ready(s);
     if(state==='confirmed'){a=approve(s,a);assert.equal(begin(s,a).status,0);s.ok(['purchase','confirm',a.id,'--checkout-id',a.checkout_id,'--provider-status','completed','--order-id','9876543210987654','--source','complete']);}
     else s.ok(['purchase',state==='failed'?'fail':state==='expired'?'expire':'abandon',a.id,'--reason','User ended attempt']);
-    for(const args of [['update','--total-minor','1'],['approve','--utterance','buy','--instrument-description','Selected card'],['void-approval','--reason','again'],['begin-completion','--checkout-id',a.checkout_id,'--provider-status','ready_for_complete','--terms-digest','a'.repeat(64)],['mark-unresolved','--reason','again'],['confirm','--checkout-id',a.checkout_id,'--provider-status','completed','--order-id','o','--source','complete'],['abandon','--reason','again'],['fail','--reason','again'],['expire','--reason','again'],['close-unresolved','--reason','again','--utterance','Close','--accept-duplicate-risk']]) assert.equal(s.call(['purchase',args[0],a.id,...args.slice(1)]).status,5,`${state} ${args[0]}`);
+    for(const args of [['update','--total-minor','1'],['approve','--utterance','buy','--instrument-description','Selected card'],['void-approval','--reason','again'],['begin-completion','--checkout-id',a.checkout_id,'--provider-status','ready_for_complete','--terms-digest','a'.repeat(64)],['mark-unresolved','--reason','again'],['confirm','--checkout-id',a.checkout_id,'--provider-status','completed','--order-id','o','--source','complete'],['abandon','--reason','again'],['fail','--reason','again'],['expire','--reason','again'],['close-unresolved','--reason','again','--utterance','Close','--accept-duplicate-risk']]) {
+      const before=s.ok(['purchase','show',a.id]);
+      const r=s.call(['purchase',args[0],a.id,...args.slice(1)]);
+      assert.equal(r.status,5,`${state} ${args[0]}`);assert.equal(r.json.error.code,'invalid_transition');
+      assert.deepEqual(s.ok(['purchase','show',a.id]),before);
+    }
     s.ok(['purchase','note',a.id,'--note','Historical note']);
   }
   const s=session(),one=s.seed('Coat'),two=s.seed('Hat');
@@ -208,4 +213,99 @@ test('clock and baseline refusals leave history unchanged; visibility changes ne
   assert.deepEqual(s.ok(['purchase','show',a.id]).attempt,before);
   s.ok(['item','archive','Coat']);assert.equal(s.call(['item','remove','Coat']).status,5);
   s.ok(['item','reopen','Coat']);assert.throws(()=>s.prepare('Coat',candidate),/open attempt/);
+});
+
+test('nonterminal state/action matrix refuses illegal actions without changing purchase show',()=>{
+  const actions={
+    update:['--total-minor','2000'],
+    approve:['--utterance','Buy this coat','--instrument-description','Selected card'],
+    'void-approval':['--reason','User changes selection'],
+    'begin-completion':['--checkout-id','checkout-Coat','--provider-status','ready_for_complete','--terms-digest','a'.repeat(64)],
+    'mark-unresolved':['--reason','Unknown response'],
+    confirm:['--checkout-id','checkout-Coat','--provider-status','completed','--order-id','order-1','--source','complete'],
+    abandon:['--reason','Stop'],fail:['--reason','Stop'],expire:['--reason','Stop'],
+    'close-unresolved':['--reason','Stop','--utterance','I accept duplicate risk','--accept-duplicate-risk'],
+  };
+  const allowed={
+    prepared:['update','approve','abandon','fail','expire'],
+    approved:['update','void-approval','begin-completion','abandon','fail','expire'],
+    completion_attempted:['mark-unresolved','confirm'], // fail/expire require synchronous refusal evidence.
+    unresolved:['confirm','close-unresolved'],
+  };
+  for(const [state,legal] of Object.entries(allowed)) {
+    const s=session();let a=ready(s);
+    if(state!=='prepared')a=approve(s,a);
+    if(['completion_attempted','unresolved'].includes(state))assert.equal(begin(s,a).status,0);
+    if(state==='unresolved')s.ok(['purchase','mark-unresolved',a.id,'--reason','Lost response']);
+    const before=s.ok(['purchase','show',a.id]);
+    for(const [action,args] of Object.entries(actions)) {
+      if(legal.includes(action))continue;
+      const r=s.call(['purchase',action,a.id,...args]);
+      assert.equal(r.status,5,`${state} ${action}: ${r.stdout}`);
+      assert.equal(r.json.error.code,'invalid_transition');
+      assert.deepEqual(s.ok(['purchase','show',a.id]),before,`${state} ${action} mutated history`);
+    }
+  }
+});
+
+test('unresolved confirmation requires a fresh completed requested recheck for the exact checkout',()=>{
+  for(const scenario of ['stale','not-completed','unrequested-read','unrequested-confirm','wrong-checkout']) {
+    const s=session(),a=approve(s,ready(s));
+    assert.equal(begin(s,a,'2026-11-14T12:01:00.000Z').status,0);
+    s.ok(['purchase','mark-unresolved',a.id,'--reason','Lost response'],'2026-11-14T12:01:01.000Z');
+    s.ok(['purchase','note',a.id,'--note','User asked to check',
+      '--checked-at',scenario==='stale'?NOW:'2026-11-14T12:01:01.000Z',
+      '--provider-status',scenario==='not-completed'?'incomplete':'completed',
+      ...(scenario==='unrequested-read'?[]:['--user-requested'])],'2026-11-14T12:01:02.000Z');
+    const before=s.ok(['purchase','show',a.id],'2026-11-14T12:01:02.000Z');
+    const r=s.call(['purchase','confirm',a.id,'--checkout-id',scenario==='wrong-checkout'?'other':a.checkout_id,
+      '--provider-status','completed','--order-id','order-1','--source','get',
+      ...(scenario==='unrequested-confirm'?[]:['--user-requested'])],'2026-11-14T12:01:03.000Z');
+    assert.equal(r.status,5,`${scenario}: ${r.stdout}`);assert.equal(r.json.error.code,'invalid_transition');
+    assert.deepEqual(s.ok(['purchase','show',a.id],'2026-11-14T12:01:02.000Z'),before);
+  }
+});
+
+test('re-approval refuses at 14:59 and voids the original at exactly 15:00',()=>{
+  const s=session(),a=approve(s,ready(s));
+  const args=['purchase','approve',a.id,'--utterance','Buy with my selected card','--instrument-description','Selected card'];
+  const before=s.ok(['purchase','show',a.id],'2026-11-14T12:14:59.000Z');
+  const r=s.call(args,'2026-11-14T12:14:59.000Z');
+  assert.equal(r.status,5);assert.equal(r.json.error.code,'invalid_transition');
+  assert.deepEqual(s.ok(['purchase','show',a.id],'2026-11-14T12:14:59.000Z'),before);
+  const next=s.ok(args,'2026-11-14T12:15:00.000Z').attempt;
+  assert.equal(next.approvals.length,2);
+  assert.equal(next.approvals[0].voided_at,'2026-11-14T12:15:00.000Z');
+  assert.equal(next.approvals[0].void_reason,'approval expired');
+  assert.equal(next.approval.approved_at,'2026-11-14T12:15:00.000Z');
+  assert.equal(next.approval.valid,true);assert.notEqual(next.approval.id,a.approval.id);
+  s.ok(['export'],'2026-11-14T12:15:00.000Z');
+});
+
+test('ordinary prose, foundation item references and blank manual purchase locations remain usable',()=>{
+  for(const title of ['Saucepan: 24cm','Japan: Tokyo store','token=existing-title','4111111111111111']) {
+    const s=session(),{candidate}=s.seed(title),a=s.prepare(title,candidate);
+    assert.equal(s.ok(['purchase','show',title]).attempt.id,a.id);
+    assert.equal(s.ok(['purchase','list',title]).attempts[0].id,a.id);
+    s.ok(['purchase','note',title,'--note','Saucepan: 24cm; Japan: Tokyo store']);
+    s.ok(['purchase','abandon',a.id,'--reason','Japan: Tokyo store']);
+    assert.equal(s.ok(['item','purchase',title,'--where','Japan: Tokyo store']).item.purchase.where,'Japan: Tokyo store');
+    assert.equal(s.ok(['item','purchase',title,'--where','']).item.purchase.where,null);
+    assert.equal(s.ok(['item','purchase',title,'--where','   ']).item.purchase.where,null);
+  }
+});
+
+test('CLI prepare uses exact JPY exponents and refuses unrepresentable KWD atomically',()=>{
+  for(const [currency,price,minor,expected] of [['KWD','1','1001','precision'],['JPY','123','12300','baseline'],['JPY','123','123',null]]) {
+    const s=session();s.ok(['item','add','Coat']);
+    const c=s.ok(['candidate','add','Coat','--seller','fixture.example','--link','https://fixture.example/Coat','--availability','in_stock','--price-amount',price,'--price-currency',currency,'--checked-at',NOW,'--evidence','catalog']).candidate;
+    s.ok(['decision','add','Coat','--candidate',c.id,'--decision','accepted']);
+    const before=s.ok(['export']).data;
+    const r=s.call(['purchase','prepare','Coat','--candidate',c.id,'--shop','fixture.example','--product-id','p','--variant-id','v','--checked-at',NOW,'--price-minor',minor,'--currency',currency,'--country','GB']);
+    if(expected) {
+      assert.equal(r.status,currency==='KWD'?2:5,r.stdout);assert.match(r.json.error.message,new RegExp(expected));
+      assert.deepEqual(s.ok(['export']).data,before);
+      assert.equal(s.ok(['purchase','list','Coat']).attempts.length,0);
+    } else {assert.equal(r.status,0,r.stdout);assert.equal(r.json.data.attempt.lines[0].price_minor,123);}
+  }
 });

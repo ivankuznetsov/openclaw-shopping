@@ -18,8 +18,8 @@ test('purchase amounts use ISO exponents exactly and never round catalog text', 
 });
 
 test('human prose rejects bounded Luhn PANs and credentials without rejecting order numbers', () => {
-  for (const value of ['Use 4111111111111111', 'Use 4111-1111-1111-1111', 'Use 378282246310005', 'token=private', 'Bearer private']) {
+  for (const value of ['Use 4111111111111111', 'Use 4111-1111-1111-1111', 'Use 378282246310005', 'token=private', 'Bearer private', 'card 4111 1111 1111 1111 12/29', '4111111111111111-12/29', '41111111111111111229', '4111-1111-1111-1111-123', '4111 1111 1111 1111 123']) {
     assert.throws(() => purchaseText(value, 'note'), /note/);
   }
-  for (const value of ['Order 123-1234567-1234567', 'Reference 9999999999999999', 'Card ending 1234']) assert.equal(purchaseText(value), value);
+  for (const value of ['Order 123-1234567-1234567', 'Reference 9999999999999999', 'Card ending 1234', 'Saucepan: 24cm', 'Japan: Tokyo store']) assert.equal(purchaseText(value), value);
 });

@@ -1,8 +1,8 @@
 import { isUlid } from './ids.mjs';
-import { PURCHASE_COLUMNS, PURCHASE_STATES, allowFields, insertPurchaseRow, parsePurchaseJson, purchaseCurrency, purchaseDigest, purchaseMinor, purchaseOptions, purchaseQuantity, purchaseRef, purchaseShop, purchaseText, purchaseTimestamp, purchaseUuid, purchaseUrl, purchaseTermsDigest, validApprovalFor, validatePurchaseRow } from './purchase-records.mjs';
+import { APPROVAL_TTL_MS, PURCHASE_TRANSITIONS, validPurchaseTransition, PURCHASE_COLUMNS, PURCHASE_STATES, allowFields, insertPurchaseRow, parsePurchaseJson, purchaseCurrency, purchaseDigest, purchaseMinor, purchaseOptions, purchaseQuantity, purchaseRef, purchaseShop, purchaseText, purchaseTimestamp, purchaseUuid, purchaseUrl, purchaseTermsDigest, validApprovalFor, validatePurchaseRow } from './purchase-records.mjs';
 import { randomUUID } from "node:crypto";
 import { CliError } from "./errors.mjs";
-import { compareItems, findItems, getDefaultList, resolveAttemptRef, resolveCandidateRef, resolveItemRef, resolveListRef } from "./resolve.mjs";
+import { compareItems, findItems, getDefaultList, resolveAttemptRef, resolveCandidateRef, resolveItemRef, resolvePurchaseItemRef, resolveListRef } from "./resolve.mjs";
 import { catalogMinorText, decimalToPurchaseMinor, compareMoney, deliveredTotal, moneyPair } from "./money.mjs";
 import { CANDIDATE_AVAILABILITIES, CANDIDATE_CONDITIONS } from "./schema.mjs";
 import { mapSqliteError } from "./store.mjs";
@@ -397,7 +397,8 @@ export function itemPurchase(ctx, { positionals, flags }) {
   const purchaseDate = flags.date !== undefined ? validateDate(flags.date, "purchase date") : ctx.now().slice(0, 10);
   const suppliedAmount = hasPrice ? validateMoney(flags.price, "price") : undefined;
   const suppliedCurrency = hasCurrency ? validateCurrency(flags.currency) : undefined;
-  const suppliedWhere = flags.where !== undefined ? purchaseText(flags.where, "where") : undefined;
+  const suppliedWhere = flags.where !== undefined ? optionalText(flags.where, "where") : undefined;
+  if (suppliedWhere != null) purchaseText(suppliedWhere, "where", 5000);
   txn(ctx.db, () => {
     // Re-read and merge the current purchase record inside the write
     // transaction so a concurrent purchase committed since resolveItemRef
@@ -1225,13 +1226,13 @@ export function itemResume(ctx, { positionals }) {
 }
 
 // --- Purchase assistance: local records only ---
-function resolvePurchaseItem(db,ref) {if(!isUlid(ref))purchaseText(ref,'item reference',500);return resolveItemRef(db,ref);}
+const resolvePurchaseItem = resolvePurchaseItemRef;
 function resolvePurchaseCandidate(db,ref) {if(!isUlid(ref))invalid('candidate reference must be a ULID');return resolveCandidateRef(db,ref);}
 export const UNKNOWN_PURCHASE_WARNING = 'not confirmed, outcome unknown; do not buy again until checked';
 function purchaseTransitionError(a, message='action refused') {
   throw new CliError('invalid_transition',`purchase attempt ${a.id} (${a.state}): ${message}`);
 }
-function requirePurchaseState(a,states) { if (!states.includes(a.state)) purchaseTransitionError(a); }
+function requirePurchaseTransition(a,kind) { if (!Object.hasOwn(PURCHASE_TRANSITIONS[kind],a.state)) purchaseTransitionError(a); }
 function purchaseLines(db,id) {
   return db.prepare('SELECT * FROM purchase_attempt_lines WHERE attempt_id=? ORDER BY created_at,id').all(id).map(l=>({...l,selected_options:JSON.parse(l.selected_options)}));
 }
@@ -1242,7 +1243,7 @@ export function buildAttemptView(db,a,now) {
   const money=f=>a[f]===null?null:{amount_minor:a[f],currency:a.currency};
   return {...a,was_unresolved:Boolean(a.was_unresolved),price:money('price_minor'),delivery:money('delivery_minor'),total:money('total_minor'),
     lines:purchaseLines(db,a.id).map(l=>({...l,open:Boolean(l.open)})),
-    approval:approval?{...approval,expires_at:new Date(Date.parse(approval.approved_at)+900000).toISOString(),valid:a.state==='approved'&&validApprovalFor(approval,now)}:null,
+    approval:approval?{...approval,expires_at:new Date(Date.parse(approval.approved_at)+APPROVAL_TTL_MS).toISOString(),valid:a.state==='approved'&&validApprovalFor(approval,now)}:null,
     approvals,events:db.prepare('SELECT * FROM purchase_attempt_events WHERE attempt_id=? ORDER BY recorded_at,rowid').all(a.id),
     order_references:db.prepare('SELECT * FROM order_references WHERE attempt_id=? ORDER BY created_at,id').all(a.id),
     warning:['completion_attempted','unresolved'].includes(a.state)?UNKNOWN_PURCHASE_WARNING:null};
@@ -1252,6 +1253,7 @@ export function recordAttemptEvent(ctx,a,kind,extra={}) {
   if(ctx.now()<a.created_at||ctx.now()<a.updated_at||(last&&ctx.now()<last)) invalid('purchase clock precedes recorded history');
   if(extra.checked_at && extra.checked_at>ctx.now()) invalid('purchase checked_at cannot be in the future');
   const row={id:ctx.idgen(),attempt_id:a.id,kind,prior_state:a.state,new_state:a.state,checked_at:null,recorded_at:ctx.now(),note:null,provider_status:null,error_category:null,provider_error_code:null,user_requested:0,accept_duplicate_risk:0,utterance:null,...extra};
+  if (!validPurchaseTransition(row.kind,row.prior_state,row.new_state)) purchaseTransitionError(a);
   insertPurchaseRow(ctx.db,'purchase_attempt_events',row);
   return row;
 }
@@ -1289,8 +1291,8 @@ function assertPurchaseMembers(ctx,a,lines,{baseline=false}={}) {
     if (c.purchase_flow_status==='unsupported') purchaseTransitionError(a,`${c.purchase_flow_reason} (checked ${c.purchase_flow_checked_at})`);
     const primary=ctx.db.prepare('SELECT seller FROM candidate_offers WHERE id=?').get(lines[0].candidate_id);
     if (c.seller!==primary.seller) purchaseTransitionError(a,'members must have the same recorded seller; verify the exact shared Shop domain before grouping');
-    if (baseline && (c.current_observation_id!==l.observation_id || c.checked_at!==l.checked_at || c.price_currency!==l.currency || c.price_amount===null || decimalToPurchaseMinor(c.price_amount,c.price_currency)!==BigInt(l.price_minor))) purchaseTransitionError(a,'catalog baseline is stale or mismatched');
     catalogMinorText(l.price_minor,l.currency); // Research supports at most 2dp.
+    if (baseline && (c.current_observation_id!==l.observation_id || c.checked_at!==l.checked_at || c.price_currency!==l.currency || c.price_amount===null || decimalToPurchaseMinor(c.price_amount,c.price_currency)!==BigInt(l.price_minor))) purchaseTransitionError(a,'catalog baseline is stale or mismatched');
   }
 }
 function purchaseBudgetCheck(db,a,lines,{complete=false,acknowledge=false}={}) {
@@ -1349,7 +1351,7 @@ export function purchaseList(ctx,{positionals,flags}) {
 export function purchaseUpdate(ctx,{positionals,flags}) {
   if (!Object.keys(flags).length) invalid('purchase update requires supplied change fields');
   return purchaseWrite(ctx,positionals[0],a=>{
-    requirePurchaseState(a,['prepared','approved']);
+    requirePurchaseTransition(a,'updated');
     const patch={updated_at:ctx.now()};
     for (const key of ['checkout-id','continue-url','provider-status','mode','price-minor','delivery-minor','total-minor','currency','address-id','address-label','delivery-option-id','delivery-option-label','delivery-date','private-terms-digest']) if (flags[key]!==undefined) patch[key.replaceAll('-','_')]=flags[key];
     if (flags['idempotency-key']!==undefined) patch.update_idempotency_key=flags['idempotency-key'];
@@ -1391,7 +1393,7 @@ export function purchaseNote(ctx,{positionals,flags}) {
 }
 function closePurchase(ctx,args,state) {
   return purchaseWrite(ctx,args.positionals[0],a=>{
-    requirePurchaseState(a,['prepared','approved','completion_attempted']);
+    requirePurchaseTransition(a,state);
     const extra={};
     if (a.state==='completion_attempted') {
       if (state==='abandoned') purchaseTransitionError(a,'attempted outcome must be checked or marked unresolved');
@@ -1416,7 +1418,7 @@ function requireCompletePurchaseTerms(ctx,a,lines,acknowledge) {
 }
 export function purchaseApprove(ctx,{positionals,flags}) {
   return purchaseWrite(ctx,positionals[0],a=>{
-    requirePurchaseState(a,['prepared','approved']);
+    requirePurchaseTransition(a,'approved');
     const previous=approvalHistory(ctx.db,a.id).filter(p=>!p.voided_at).at(-1);
     if (previous && (validApprovalFor(previous,ctx.now())||Date.parse(previous.approved_at)>Date.parse(ctx.now()))) purchaseTransitionError(a,'void or update the existing approval first');
     const lines=purchaseLines(ctx.db,a.id),ack=flags['acknowledge-currency-mismatch']?1:0;
@@ -1434,7 +1436,7 @@ export function purchaseApprove(ctx,{positionals,flags}) {
 }
 export function purchaseVoidApproval(ctx,{positionals,flags}) {
   return purchaseWrite(ctx,positionals[0],a=>{
-    requirePurchaseState(a,['approved']);
+    requirePurchaseTransition(a,'voided');
     const reason=purchaseText(flags.reason,'reason');
     voidPurchaseApprovals(ctx,a,reason);
     patchPurchaseRow(ctx.db,'purchase_attempts',a.id,{state:'prepared',updated_at:ctx.now()});
@@ -1443,7 +1445,7 @@ export function purchaseVoidApproval(ctx,{positionals,flags}) {
 }
 export function purchaseBeginCompletion(ctx,{positionals,flags}) {
   return purchaseWrite(ctx,positionals[0],a=>{
-    requirePurchaseState(a,['approved']);
+    requirePurchaseTransition(a,'begin_completion');
     const p=approvalHistory(ctx.db,a.id).filter(p=>!p.voided_at).at(-1);
     if (!validApprovalFor(p,ctx.now())) purchaseTransitionError(a,'approval is absent, expired or future-dated');
     const lines=purchaseLines(ctx.db,a.id);
@@ -1456,7 +1458,7 @@ export function purchaseBeginCompletion(ctx,{positionals,flags}) {
 }
 export function purchaseMarkUnresolved(ctx,{positionals,flags}) {
   return purchaseWrite(ctx,positionals[0],a=>{
-    requirePurchaseState(a,['completion_attempted']);
+    requirePurchaseTransition(a,'unresolved');
     const reason=purchaseText(flags.reason,'reason');
     patchPurchaseRow(ctx.db,'purchase_attempts',a.id,{state:'unresolved',was_unresolved:1,reason,updated_at:ctx.now()});
     recordAttemptEvent(ctx,a,'unresolved',{new_state:'unresolved',note:reason});
@@ -1464,14 +1466,14 @@ export function purchaseMarkUnresolved(ctx,{positionals,flags}) {
 }
 export function purchaseCloseUnresolved(ctx,{positionals,flags}) {
   return purchaseWrite(ctx,positionals[0],a=>{
-    requirePurchaseState(a,['unresolved']);
+    requirePurchaseTransition(a,'closed_unresolved');
     if (!flags['accept-duplicate-risk']) throw new CliError('confirmation_required','closing an unknown outcome requires explicit duplicate-charge risk acknowledgement');
     finishAttempt(ctx,a,'abandoned',purchaseText(flags.reason,'reason'),{kind:'closed_unresolved',accept_duplicate_risk:1,utterance:purchaseText(flags.utterance,'utterance')});
   });
 }
 export function purchaseConfirm(ctx,{positionals,flags}) {
   return purchaseWrite(ctx,positionals[0],a=>{
-    requirePurchaseState(a,['completion_attempted','unresolved']);
+    requirePurchaseTransition(a,'confirmed');
     if (a.mode!=='agent'||flags['provider-status']!=='completed'||flags['checkout-id']!==a.checkout_id) purchaseTransitionError(a,'only completed plus order for the attached agent checkout confirms');
     const source=validateEnum(flags.source,['complete','get'],'source');
     if (a.state==='unresolved' && source!=='get') purchaseTransitionError(a,'unresolved confirmation requires a requested checkout get');

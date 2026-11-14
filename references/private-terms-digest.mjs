@@ -63,7 +63,7 @@ export function sortObjectKeys(v) {
 export function privateTermsDigest(checkout) {
   return createHash('sha256').update(JSON.stringify(sortObjectKeys(privateTermsProjection(checkout))),'utf8').digest('hex');
 }
-if(process.argv[1] && path.resolve(process.argv[1])===fileURLToPath(import.meta.url)) {
+if(process.argv[1] && fs.existsSync(process.argv[1]) && fs.realpathSync(path.resolve(process.argv[1]))===fileURLToPath(import.meta.url)) {
   try {
     if(process.argv.length!==3) fail();
     process.stdout.write(privateTermsDigest(JSON.parse(fs.readFileSync(process.argv[2],'utf8')))+'\n');
