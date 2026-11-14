@@ -52,7 +52,7 @@ export function buildItemView(db, row) {
     chosen_candidate_id: row.chosen_candidate_id ?? null,
     budget,
     requirements: requirementsFor(db, row.id),
-    purchase: finalPurchase,
+    purchase: finalPurchase && row.purchase_order_ref ? {...finalPurchase,order_ref:row.purchase_order_ref} : finalPurchase,
     created_at: row.created_at,
     updated_at: row.updated_at,
   };
@@ -377,7 +377,8 @@ export function itemReopen(ctx, { positionals }) {
   const changed = row.status !== "active";
   if (changed) {
     txn(ctx.db, () => {
-      ctx.db.prepare("UPDATE items SET status='active', purchase_date=NULL, purchase_amount=NULL, purchase_currency=NULL, purchase_where=NULL, updated_at=? WHERE id=?").run(ctx.now(), row.id);
+      if (confirmedProviderForItem(ctx.db,row.id)) throw new CliError('invalid_transition','provider-confirmed purchases cannot be reopened; reversal is deferred');
+      ctx.db.prepare("UPDATE items SET status='active', purchase_date=NULL, purchase_amount=NULL, purchase_currency=NULL, purchase_where=NULL, purchase_order_ref=NULL, updated_at=? WHERE id=?").run(ctx.now(), row.id);
     });
   }
   const fresh = ctx.db.prepare("SELECT * FROM items WHERE id=?").get(row.id);
@@ -395,13 +396,15 @@ export function itemPurchase(ctx, { positionals, flags }) {
   const purchaseDate = flags.date !== undefined ? validateDate(flags.date, "purchase date") : ctx.now().slice(0, 10);
   const suppliedAmount = hasPrice ? validateMoney(flags.price, "price") : undefined;
   const suppliedCurrency = hasCurrency ? validateCurrency(flags.currency) : undefined;
-  const suppliedWhere = flags.where !== undefined ? optionalText(flags.where, "where") : undefined;
+  const suppliedWhere = flags.where !== undefined ? purchaseText(flags.where, "where") : undefined;
   txn(ctx.db, () => {
     // Re-read and merge the current purchase record inside the write
     // transaction so a concurrent purchase committed since resolveItemRef
     // is not overwritten by stale preserved fields.
     const current = ctx.db.prepare("SELECT * FROM items WHERE id=?").get(row.id);
     if (!current) throw new CliError("not_found", `item not found: ${positionals[0]}`, { details: { candidates: [] } });
+    guardManualPurchase(ctx,current.id);
+    const orderRef=flags['order-ref']===undefined?current.purchase_order_ref:purchaseRef(flags['order-ref'],'order_ref',500);
     const hasPriorPurchase =
       current.purchase_date !== null || current.purchase_amount !== null || current.purchase_currency !== null || current.purchase_where !== null;
     const amount = suppliedAmount !== undefined ? suppliedAmount : (hasPriorPurchase ? current.purchase_amount : null);
@@ -409,6 +412,7 @@ export function itemPurchase(ctx, { positionals, flags }) {
     const where = suppliedWhere !== undefined ? suppliedWhere : (hasPriorPurchase ? current.purchase_where : null);
     ctx.db.prepare("UPDATE items SET status='purchased', purchase_date=?, purchase_amount=?, purchase_currency=?, purchase_where=?, updated_at=? WHERE id=?")
       .run(purchaseDate, amount, currency, where ?? null, ctx.now(), row.id);
+    ctx.db.prepare("UPDATE items SET purchase_order_ref=? WHERE id=?").run(orderRef??null,row.id);
     stopWatchesForItems(ctx.db, [row.id], "purchased", ctx.now());
   });
   const fresh = ctx.db.prepare("SELECT * FROM items WHERE id=?").get(row.id);
@@ -419,7 +423,12 @@ export function itemRemove(ctx, { positionals }) {
   const row = resolveItemRef(ctx.db, positionals[0]);
   const view = buildItemView(ctx.db, row);
   txn(ctx.db, () => {
+    const open=openAttemptsForItem(ctx.db,row.id)[0];
+    if (open) purchaseTransitionError(open,'open purchase history prevents item removal');
+    const attempts=ctx.db.prepare('SELECT attempt_id FROM purchase_attempt_lines WHERE item_id=?').all(row.id);
     ctx.db.prepare("DELETE FROM items WHERE id=?").run(row.id);
+    // Remove orphaned checkout history only after its last terminal member.
+    for (const a of attempts) ctx.db.prepare('DELETE FROM purchase_attempts WHERE id=? AND NOT EXISTS (SELECT 1 FROM purchase_attempt_lines WHERE attempt_id=?)').run(a.attempt_id,a.attempt_id);
   });
   return { data: { removed: true, item: view } };
 }
@@ -1363,10 +1372,116 @@ export function purchaseNote(ctx,{positionals,flags}) {
 }
 function closePurchase(ctx,args,state) {
   return purchaseWrite(ctx,args.positionals[0],a=>{
-    requirePurchaseState(a,['prepared','approved']);
-    finishAttempt(ctx,a,state,purchaseText(args.flags.reason,'reason'));
+    requirePurchaseState(a,['prepared','approved','completion_attempted']);
+    const extra={};
+    if (a.state==='completion_attempted') {
+      if (state==='abandoned') purchaseTransitionError(a,'attempted outcome must be checked or marked unresolved');
+      const category=args.flags['evidence-category'];
+      const allowed=state==='expired'?['complete_expired']:['complete_declined','complete_validation_refused'];
+      if (!allowed.includes(category)) purchaseTransitionError(a,'synchronous complete-call refusal evidence is required; otherwise mark unresolved');
+      if (!args.flags['provider-error-code']) invalid('provider-error-code is required for synchronous refusal');
+      Object.assign(extra,{error_category:category,provider_error_code:purchaseRef(args.flags['provider-error-code'],'provider_error_code')});
+    }
+    finishAttempt(ctx,a,state,purchaseText(args.flags.reason,'reason'),extra);
   });
 }
 export function purchaseAbandon(ctx,args) { return closePurchase(ctx,args,'abandoned'); }
 export function purchaseExpire(ctx,args) { return closePurchase(ctx,args,'expired'); }
 export function purchaseFail(ctx,args) { return closePurchase(ctx,args,'failed'); }
+
+function requireCompletePurchaseTerms(ctx,a,lines,acknowledge) {
+  if (a.mode!=='agent'||a.provider_status!=='ready_for_complete'||!a.checkout_id||a.total_minor===null||a.price_minor===null||!a.private_terms_digest||!a.address_id) purchaseTransitionError(a,'fresh ready checkout and complete safe terms are required');
+  if (lines.some(l=>!l.shop_line_id||l.checkout_unit_minor===null||l.checkout_line_minor===null)) purchaseTransitionError(a,'returned line IDs and money are required');
+  assertPurchaseMembers(ctx,a,lines);
+  purchaseBudgetCheck(ctx.db,a,lines,{complete:true,acknowledge});
+}
+export function purchaseApprove(ctx,{positionals,flags}) {
+  return purchaseWrite(ctx,positionals[0],a=>{
+    requirePurchaseState(a,['prepared','approved']);
+    const previous=approvalHistory(ctx.db,a.id).filter(p=>!p.voided_at).at(-1);
+    if (previous && (validApprovalFor(previous,ctx.now())||Date.parse(previous.approved_at)>Date.parse(ctx.now()))) purchaseTransitionError(a,'void or update the existing approval first');
+    const lines=purchaseLines(ctx.db,a.id),ack=flags['acknowledge-currency-mismatch']?1:0;
+    requireCompletePurchaseTerms(ctx,a,lines,ack);
+    const p={id:ctx.idgen(),attempt_id:a.id,checkout_id:a.checkout_id,terms_digest:null,
+      utterance:flags.utterance,instrument_brand:flags['instrument-brand']??null,instrument_last_digits:flags['instrument-last-digits']??null,instrument_description:flags['instrument-description']??null,
+      acknowledge_currency_mismatch:ack,approved_at:ctx.now(),voided_at:null,void_reason:null};
+    p.terms_digest=purchaseTermsDigest(a,lines,p);
+    validatePurchaseRow('purchase_approvals',p);
+    if (previous) voidPurchaseApprovals(ctx,a,'approval expired');
+    insertPurchaseRow(ctx.db,'purchase_approvals',p);
+    patchPurchaseRow(ctx.db,'purchase_attempts',a.id,{state:'approved',updated_at:ctx.now()});
+    recordAttemptEvent(ctx,a,'approved',{new_state:'approved'});
+  });
+}
+export function purchaseVoidApproval(ctx,{positionals,flags}) {
+  return purchaseWrite(ctx,positionals[0],a=>{
+    requirePurchaseState(a,['approved']);
+    const reason=purchaseText(flags.reason,'reason');
+    voidPurchaseApprovals(ctx,a,reason);
+    patchPurchaseRow(ctx.db,'purchase_attempts',a.id,{state:'prepared',updated_at:ctx.now()});
+    recordAttemptEvent(ctx,a,'voided',{new_state:'prepared',note:reason});
+  });
+}
+export function purchaseBeginCompletion(ctx,{positionals,flags}) {
+  return purchaseWrite(ctx,positionals[0],a=>{
+    requirePurchaseState(a,['approved']);
+    const p=approvalHistory(ctx.db,a.id).filter(p=>!p.voided_at).at(-1);
+    if (!validApprovalFor(p,ctx.now())) purchaseTransitionError(a,'approval is absent, expired or future-dated');
+    const lines=purchaseLines(ctx.db,a.id);
+    requireCompletePurchaseTerms(ctx,a,lines,p.acknowledge_currency_mismatch);
+    purchaseRef(flags['checkout-id'],'checkout_id'); purchaseDigest(flags['terms-digest']);
+    if (flags['provider-status']!=='ready_for_complete'||flags['checkout-id']!==a.checkout_id||p.checkout_id!==a.checkout_id||flags['terms-digest']!==p.terms_digest||purchaseTermsDigest(a,lines,p)!==p.terms_digest) purchaseTransitionError(a,'fresh checkout/status/terms do not match approval');
+    patchPurchaseRow(ctx.db,'purchase_attempts',a.id,{state:'completion_attempted',completion_attempted_at:ctx.now(),updated_at:ctx.now()});
+    recordAttemptEvent(ctx,a,'begin_completion',{new_state:'completion_attempted',provider_status:'ready_for_complete'});
+  });
+}
+export function purchaseMarkUnresolved(ctx,{positionals,flags}) {
+  return purchaseWrite(ctx,positionals[0],a=>{
+    requirePurchaseState(a,['completion_attempted']);
+    const reason=purchaseText(flags.reason,'reason');
+    patchPurchaseRow(ctx.db,'purchase_attempts',a.id,{state:'unresolved',was_unresolved:1,reason,updated_at:ctx.now()});
+    recordAttemptEvent(ctx,a,'unresolved',{new_state:'unresolved',note:reason});
+  });
+}
+export function purchaseCloseUnresolved(ctx,{positionals,flags}) {
+  return purchaseWrite(ctx,positionals[0],a=>{
+    requirePurchaseState(a,['unresolved']);
+    if (!flags['accept-duplicate-risk']) throw new CliError('confirmation_required','closing an unknown outcome requires explicit duplicate-charge risk acknowledgement');
+    finishAttempt(ctx,a,'abandoned',purchaseText(flags.reason,'reason'),{kind:'closed_unresolved',accept_duplicate_risk:1,utterance:purchaseText(flags.utterance,'utterance')});
+  });
+}
+export function purchaseConfirm(ctx,{positionals,flags}) {
+  return purchaseWrite(ctx,positionals[0],a=>{
+    requirePurchaseState(a,['completion_attempted','unresolved']);
+    if (a.mode!=='agent'||flags['provider-status']!=='completed'||flags['checkout-id']!==a.checkout_id) purchaseTransitionError(a,'only completed plus order for the attached agent checkout confirms');
+    const source=validateEnum(flags.source,['complete','get'],'source');
+    if (a.state==='unresolved' && source!=='get') purchaseTransitionError(a,'unresolved confirmation requires a requested checkout get');
+    if (source==='get') {
+      const evidence=ctx.db.prepare("SELECT * FROM purchase_attempt_events WHERE attempt_id=? AND kind='recheck' AND user_requested=1 ORDER BY recorded_at DESC,rowid DESC LIMIT 1").get(a.id);
+      if (!flags['user-requested']||!evidence||evidence.provider_status!=='completed'||evidence.checked_at<a.completion_attempted_at) purchaseTransitionError(a,'record the user-requested completed checkout re-check first');
+    }
+    const order=purchaseRef(flags['order-id'],'order_id');
+    const total=flags['paid-total-minor']===undefined?null:purchaseMinor(flags['paid-total-minor'],'paid_total_minor');
+    const currency=flags.currency===undefined?null:purchaseCurrency(flags.currency);
+    if (total!==null&&currency===null) invalid('currency is required with paid total');
+    const lines=purchaseLines(ctx.db,a.id),ts=ctx.now();
+    for (const l of lines) {
+      insertPurchaseRow(ctx.db,'order_references',{id:ctx.idgen(),item_id:l.item_id,provider:'shop',order_ref:order,status:'confirmed',placed_at:ts,notes:null,created_at:ts,updated_at:ts,attempt_id:a.id,checkout_id:a.checkout_id,shop:a.shop,paid_total_minor:total,currency,permalink_url:flags['permalink-url']??null,confirmation_source:source});
+      ctx.db.prepare("UPDATE items SET status='purchased',purchase_date=?,purchase_amount=NULL,purchase_currency=NULL,purchase_where=?,purchase_order_ref=NULL,updated_at=? WHERE id=?").run(ts.slice(0,10),a.shop,ts,l.item_id);
+    }
+    patchPurchaseRow(ctx.db,'purchase_attempts',a.id,{state:'confirmed',confirmed_at:ts,updated_at:ts});
+    ctx.db.prepare('UPDATE purchase_attempt_lines SET open=0 WHERE attempt_id=?').run(a.id);
+    recordAttemptEvent(ctx,a,'confirmed',{new_state:'confirmed',provider_status:'completed',checked_at:source==='get'?ts:null,user_requested:source==='get'?1:0});
+    stopWatchesForItems(ctx.db,lines.map(l=>l.item_id),'purchased',ts);
+  });
+}
+
+function confirmedProviderForItem(db,id) { return db.prepare('SELECT id FROM order_references WHERE item_id=? AND attempt_id IS NOT NULL').get(id); }
+function openAttemptsForItem(db,id) { return db.prepare('SELECT a.* FROM purchase_attempts a JOIN purchase_attempt_lines l ON l.attempt_id=a.id WHERE l.item_id=? AND l.open=1').all(id); }
+function guardManualPurchase(ctx,id) {
+  if (confirmedProviderForItem(ctx.db,id)) throw new CliError('invalid_transition','provider-confirmed purchases cannot be manually overwritten or reopened');
+  for (const a of openAttemptsForItem(ctx.db,id)) {
+    if (['completion_attempted','unresolved'].includes(a.state)) purchaseTransitionError(a,UNKNOWN_PURCHASE_WARNING);
+    finishAttempt(ctx,a,'abandoned','User explicitly reported a manual purchase');
+  }
+}

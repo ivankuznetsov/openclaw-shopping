@@ -140,8 +140,8 @@ export function insertPurchaseRow(db,table,row) {
 }
 export function purchaseTermsDigest(attempt,lines,instrument) {
   const tuple=[attempt.checkout_id,attempt.shop,
-    [...lines].sort((a,b)=>a.id.localeCompare(b.id)).map(l=>[l.id,l.item_id,l.candidate_id,l.product_id,l.variant_id,l.shop_line_id??null,
-      [...l.selected_options].sort((a,b)=>a.name.localeCompare(b.name)||a.label.localeCompare(b.label)).map(o=>[o.name,o.label]),l.condition??null,l.quantity,l.price_minor,l.currency,l.checkout_unit_minor??null,l.checkout_line_minor??null,l.attributable_total_minor??null]),
+    [...lines].sort((a,b)=>(a.id<b.id?-1:a.id>b.id?1:0)).map(l=>[l.id,l.item_id,l.candidate_id,l.product_id,l.variant_id,l.shop_line_id??null,
+      [...l.selected_options].sort((a,b)=>(a.name<b.name?-1:a.name>b.name?1:a.label<b.label?-1:a.label>b.label?1:0)).map(o=>[o.name,o.label]),l.condition??null,l.quantity,l.price_minor,l.currency,l.checkout_unit_minor??null,l.checkout_line_minor??null,l.attributable_total_minor??null]),
     attempt.price_minor,attempt.delivery_minor,attempt.total_minor,attempt.currency,attempt.address_country,attempt.address_id,
     attempt.delivery_option_id,attempt.delivery_date,attempt.private_terms_digest,
     instrument.instrument_brand??null,instrument.instrument_last_digits??null,instrument.instrument_description??null,Boolean(instrument.acknowledge_currency_mismatch)];

@@ -65,3 +65,129 @@ test('multi-line preparation locks every member and failed validation inserts no
   const illicit={...line,instrument:{credential:'never'}};
   assert.throws(()=>s.prepare('Coat',a.candidate,['--line',JSON.stringify(illicit)]),/unsupported field/);
 });
+
+export function ready(s,title='Coat',extra=[]) {
+  const {candidate}=s.seed(title,extra),a=s.prepare(title,candidate);
+  return s.ok(['purchase','update',a.id,'--checkout-id',`checkout-${title}`,'--provider-status','ready_for_complete','--total-minor','2000','--price-minor','2000','--delivery-minor','0','--address-id','saved-home','--address-label','Home','--private-terms-digest','a'.repeat(64),'--line-update',JSON.stringify({id:a.lines[0].id,shop_line_id:`line-${title}`,checkout_unit_minor:2000,checkout_line_minor:2000})]).attempt;
+}
+export function approve(s,a,extra=[]) {return s.ok(['purchase','approve',a.id,'--utterance','Buy this coat now for GBP 20 using my selected card','--instrument-brand','Visa','--instrument-last-digits','1234',...extra]).attempt;}
+export function begin(s,a,now=NOW) {return s.call(['purchase','begin-completion',a.id,'--checkout-id',a.checkout_id,'--provider-status','ready_for_complete','--terms-digest',a.approval.terms_digest],now);}
+
+test('approval binds complete terms, expires at exactly 15 minutes and is voided by identical updates',()=>{
+  const s=session(),a=ready(s);
+  const approved=approve(s,a);
+  assert.equal(approved.state,'approved');
+  assert.equal(s.call(['purchase','approve',a.id,'--utterance','buy','--instrument-description','Chosen card']).json.error.code,'invalid_transition');
+  assert.equal(begin(s,approved,'2026-11-14T11:59:59.000Z').status,5);
+  assert.equal(begin(s,approved,'2026-11-14T12:15:00.000Z').status,5);
+  assert.equal(s.ok(['purchase','show',a.id]).attempt.state,'approved');
+  const updated=s.ok(['purchase','update',a.id,'--total-minor','2000']).attempt;
+  assert.equal(updated.state,'prepared');assert.equal(updated.approvals[0].void_reason,'checkout update');
+  const again=approve(s,updated);
+  assert.equal(begin(s,again,'2026-11-14T12:14:59.000Z').status,0);
+  assert.equal(begin(s,again).status,5);
+});
+
+test('uncertain completion stays locked across processes until confirming requested get or warned closure',()=>{
+  const s=session(),a=approve(s,ready(s));
+  assert.equal(begin(s,a).status,0);
+  for (const args of [['purchase','fail',a.id,'--reason','Read said expired'],['purchase','expire',a.id,'--reason','Read said expired'],['item','purchase','Coat'],['item','remove','Coat']]) assert.equal(s.call(args).status,5);
+  s.ok(['purchase','mark-unresolved',a.id,'--reason','Lost response']);
+  assert.equal(s.ok(['purchase','show',a.id]).attempt.warning,'not confirmed, outcome unknown; do not buy again until checked');
+  for (const action of ['abandon','expire','fail']) assert.equal(s.call(['purchase',action,a.id,'--reason','stop']).status,5);
+  const confirm=['purchase','confirm',a.id,'--checkout-id',a.checkout_id,'--provider-status','completed','--order-id','123-1234567-1234567','--source','get','--user-requested'];
+  assert.equal(s.call(confirm).status,5);
+  s.ok(['purchase','note',a.id,'--note','User asked to check; checkout completed with order','--checked-at',NOW,'--provider-status','completed','--user-requested']);
+  const confirmed=s.ok([...confirm,'--paid-total-minor','2000','--currency','GBP','--permalink-url','https://fixture.example/order?token=private']).attempt;
+  assert.equal(confirmed.state,'confirmed');assert.equal(confirmed.order_references[0].order_ref,'123-1234567-1234567');
+  assert.equal(s.ok(['item','show','Coat']).item.status,'purchased');
+  s.ok(['item','archive','Coat']);
+  assert.equal(s.call(['item','reopen','Coat']).status,5);
+  assert.equal(s.call(['item','purchase','Coat']).status,5);
+  assert.equal(s.call(confirm).status,5);
+});
+
+test('only synchronous complete refusal releases attempted locks; warned closure preserves uncertainty',()=>{
+  for (const category of ['complete_declined','complete_validation_refused','complete_expired']) {
+    const s=session(),a=approve(s,ready(s)); assert.equal(begin(s,a).status,0);
+    const action=category==='complete_expired'?'expire':'fail';
+    assert.equal(s.call(['purchase',action,a.id,'--reason','Refused','--evidence-category',category]).status,2);
+    const closed=s.ok(['purchase',action,a.id,'--reason','Synchronous complete call refusal','--evidence-category',category,'--provider-error-code','fixture_refusal']).attempt;
+    assert.equal(closed.state,action==='fail'?'failed':'expired');assert.equal(closed.lines[0].open,false);
+  }
+  const s=session(),a=approve(s,ready(s));assert.equal(begin(s,a).status,0);
+  s.ok(['purchase','mark-unresolved',a.id,'--reason','Unknown']);
+  assert.equal(s.call(['purchase','close-unresolved',a.id,'--reason','User stops','--utterance','Stop waiting']).status,8);
+  const closed=s.ok(['purchase','close-unresolved',a.id,'--reason','User closes after warning','--utterance','I accept the duplicate charge risk and want to close this attempt','--accept-duplicate-risk']).attempt;
+  assert.equal(closed.was_unresolved,true);assert.equal(closed.events.at(-1).accept_duplicate_risk,1);
+  const manual=s.ok(['item','purchase','Coat','--order-ref','123-1234567-1234567']).item;
+  assert.equal(manual.purchase.order_ref,'123-1234567-1234567');
+});
+
+test('each safe checkout change voids approval; fresh mismatches refuse without mutation',()=>{
+  const s=session();let a=approve(s,ready(s));
+  for (const args of [['--total-minor','2001'],['--delivery-option-id','express'],['--delivery-date','2026-11-20'],['--address-id','other-home'],['--private-terms-digest','b'.repeat(64)],['--line-update',JSON.stringify({id:a.lines[0].id,quantity:2})]]) {
+    const next=s.ok(['purchase','update',a.id,...args]).attempt;
+    assert.equal(next.state,'prepared');assert.ok(next.approvals.at(-1).voided_at);
+    a=approve(s,next);
+  }
+  for(const args of [['--checkout-id','wrong','--provider-status','ready_for_complete','--terms-digest',a.approval.terms_digest],['--checkout-id',a.checkout_id,'--provider-status','incomplete','--terms-digest',a.approval.terms_digest],['--checkout-id',a.checkout_id,'--provider-status','ready_for_complete','--terms-digest','c'.repeat(64)]]) {
+    const before=s.ok(['purchase','show',a.id]).attempt;
+    assert.equal(s.call(['purchase','begin-completion',a.id,...args]).status,5);
+    assert.deepEqual(s.ok(['purchase','show',a.id]).attempt,before);
+  }
+  s.ok(['purchase','void-approval',a.id,'--reason','Instrument selection changed']);
+  const changed=s.ok(['purchase','approve',a.id,'--utterance','Buy with the newly selected card','--instrument-description','Selected second card']).attempt;
+  assert.notEqual(changed.approval.terms_digest,a.approval.terms_digest);
+});
+
+test('firm maximum has no override; currency mismatch needs a newly bound acknowledgement',()=>{
+  const s=session(),a=ready(s,'Coat',['--budget-amount','25','--budget-currency','GBP','--budget-kind','firm_max']);
+  s.ok(['purchase','update',a.id,'--total-minor','2600']);
+  assert.throws(()=>approve(s,a,['--acknowledge-currency-mismatch']),/firm maximum/);
+  s.ok(['purchase','update',a.id,'--currency','EUR','--total-minor','2000']);
+  assert.throws(()=>approve(s,a),/currency mismatch/);
+  const approved=approve(s,a,['--acknowledge-currency-mismatch']);
+  assert.equal(begin(s,approved).status,0);
+});
+
+test('terminal attempts refuse all exits while notes remain appendable; local manual handoff closes group only',()=>{
+  for(const state of ['failed','expired','abandoned','confirmed']) {
+    const s=session();let a=ready(s);
+    if(state==='confirmed'){a=approve(s,a);assert.equal(begin(s,a).status,0);s.ok(['purchase','confirm',a.id,'--checkout-id',a.checkout_id,'--provider-status','completed','--order-id','9876543210987654','--source','complete']);}
+    else s.ok(['purchase',state==='failed'?'fail':state==='expired'?'expire':'abandon',a.id,'--reason','User ended attempt']);
+    for(const args of [['update','--total-minor','1'],['approve','--utterance','buy','--instrument-description','Selected card'],['void-approval','--reason','again'],['begin-completion','--checkout-id',a.checkout_id,'--provider-status','ready_for_complete','--terms-digest','a'.repeat(64)],['mark-unresolved','--reason','again'],['confirm','--checkout-id',a.checkout_id,'--provider-status','completed','--order-id','o','--source','complete'],['abandon','--reason','again'],['fail','--reason','again'],['expire','--reason','again'],['close-unresolved','--reason','again','--utterance','Close','--accept-duplicate-risk']]) assert.equal(s.call(['purchase',args[0],a.id,...args.slice(1)]).status,5,`${state} ${args[0]}`);
+    s.ok(['purchase','note',a.id,'--note','Historical note']);
+  }
+  const s=session(),one=s.seed('Coat'),two=s.seed('Hat');
+  const a=s.prepare('Coat',one.candidate,['--mode','handoff','--line',JSON.stringify({item_ref:'Hat',candidate_ref:two.candidate.id,product_id:'p2',variant_id:'v2',quantity:1,checked_at:NOW,price_minor:2000,currency:'GBP',selected_options:[]})]);
+  assert.throws(()=>approve(s,a),/fresh ready/);
+  s.ok(['item','purchase','Coat','--order-ref','123-1234567-1234567']);
+  assert.equal(s.ok(['purchase','show',a.id]).attempt.state,'abandoned');
+  assert.equal(s.ok(['item','show','Hat']).item.status,'active');
+  s.ok(['item','reopen','Coat']);assert.equal(s.ok(['item','show','Coat']).item.purchase,null);
+});
+
+test('confirmed multi-line checkout atomically purchases every member and stops active/paused watch queues',()=>{
+  const s=session(),one=s.seed('Coat',['--kind','specific','--model','M','--variant','M']),two=s.seed('Hat',['--kind','specific','--model','M','--variant','M']);
+  const watches=[];
+  for(const title of ['Coat','Hat']) {
+    const w=s.ok(['watch','add',title,'--target-amount','30','--target-currency','GBP','--source','catalog']).watch;
+    const doc={format:'openclaw-shopping-check',format_version:1,sources:[{source:'catalog',outcome:'ok',offers:[{seller:'fixture.example',link:'https://fixture.example/x',model:'M',variant:'M',condition:'new',availability:'in_stock',price_amount:'20.00',price_currency:'GBP',delivery_amount:null,total_amount:null}]}]};
+    s.ok(['watch','record-check',w.id,'--input-json',JSON.stringify(doc)]);watches.push(w);
+  }
+  s.ok(['watch','pause',watches[1].id]);
+  // A queued failing notice is also invalidated in the same transaction.
+  const n=runSqliteChild('query',{db:s.db,sql:'SELECT * FROM watch_notifications LIMIT 1'}).json.rows[0];
+  assert.equal(runSqliteChild('exec',{db:s.db,sql:'UPDATE watch_notifications SET kind=? WHERE id=?',params:['failing',n.id]}).json.ok,true);
+  const a=s.prepare('Coat',one.candidate,['--line',JSON.stringify({item_ref:'Hat',candidate_ref:two.candidate.id,product_id:'p2',variant_id:'v2',quantity:2,checked_at:NOW,price_minor:2000,currency:'GBP',selected_options:[]})]);
+  s.ok(['purchase','update',a.id,'--checkout-id','group-checkout','--provider-status','ready_for_complete','--total-minor','6000','--address-id','home','--private-terms-digest','a'.repeat(64),...a.lines.flatMap((l,i)=>['--line-update',JSON.stringify({id:l.id,shop_line_id:`line-${i}`,checkout_unit_minor:2000,checkout_line_minor:i?4000:2000})])]);
+  const approved=approve(s,{...a,checkout_id:'group-checkout'});assert.equal(begin(s,approved).status,0);
+  const c=s.ok(['purchase','confirm',a.id,'--checkout-id','group-checkout','--provider-status','completed','--order-id','group-order','--source','complete','--paid-total-minor','6000','--currency','GBP']).attempt;
+  assert.equal(c.order_references.length,2);
+  for(const title of ['Coat','Hat']) assert.equal(s.ok(['item','show',title]).item.status,'purchased');
+  for(const w of watches) assert.equal(s.ok(['watch','show',w.id]).watch.status,'stopped');
+  for(const n of s.ok(['watch','notifications','--status','all']).notifications) assert.equal(n.status,'superseded');
+  s.ok(['item','remove','Coat']);s.ok(['item','remove','Hat']);
+  assert.equal(s.call(['purchase','show',a.id]).status,3);
+});

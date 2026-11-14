@@ -561,3 +561,20 @@ Purchase recording commands (all local, no Shop invocation):
 Purchase timestamps are canonical ISO instants such as `2026-11-14T12:00:00.000Z`.
 Money is nonnegative safe integer minor units plus explicit uppercase currency.
 Unknown delivery is null. Typed opaque provider IDs and complete URLs remain exact.
+
+| Approval/outcome command | Gate and result |
+| --- | --- |
+| purchase approve | Ready agent checkout, complete terms, explicit utterance and safe instrument-description or instrument-brand + instrument-last-digits (2–4). Optional acknowledge-currency-mismatch. Records one whole-checkout approval, valid for 15 minutes. |
+| purchase void-approval | Required reason; approved → prepared. |
+| purchase begin-completion | Fresh checkout-id, provider-status ready_for_complete and independently recomputed terms-digest must match the current approval. Records attempted state before one external send; persisted state never authorises another send. |
+| purchase confirm | Exact checkout-id, provider-status completed, returned order-id, source complete/get; optional returned paid-total-minor/currency/permalink-url. A get needs user-requested plus a recorded completed recheck. Atomically marks all members purchased and stops watches. |
+| purchase mark-unresolved | Required reason; completion_attempted → unresolved. Outcome unknown, never a safe failure. |
+| purchase close-unresolved | Required reason, utterance and accept-duplicate-risk; warned decision → abandoned, preserving history. |
+
+After completion_attempted, fail requires evidence-category complete_declined or
+complete_validation_refused; expire requires complete_expired. Both require the
+synchronous complete-call provider-error-code. Later reads never qualify.
+`item purchase --order-ref` records a bounded exact manual reference only after
+the user explicitly says they bought it. Attempted/unresolved and provider-confirmed
+items refuse manual marking. Prepared/approved groups close locally; only the
+explicitly reported item is marked purchased. Provider-confirmed reopen is refused.
