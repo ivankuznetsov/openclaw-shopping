@@ -2,7 +2,7 @@ import { CliError } from "./errors.mjs";
 import { createIdGenerator } from "./ids.mjs";
 import { canonicalTimestamp } from "./validate.mjs";
 
-export const CURRENT_SCHEMA_VERSION = 3;
+export const CURRENT_SCHEMA_VERSION = 4;
 
 const V1_DDL = `
 CREATE TABLE lists (
@@ -97,7 +97,6 @@ CREATE TABLE todero_mappings (
 
 export const RESERVED_TABLES = [
   "watches",
-  "order_references",
   "todero_mappings",
 ];
 
@@ -361,6 +360,63 @@ CREATE INDEX watch_notifications_watch ON watch_notifications(watch_id, status);
 `);
 }
 
+function upTo4(db) {
+  db.exec(`
+ALTER TABLE items ADD COLUMN purchase_order_ref TEXT;
+ALTER TABLE candidate_offers ADD COLUMN current_observation_id TEXT;
+UPDATE candidate_offers SET current_observation_id=id;
+ALTER TABLE candidate_offers ADD COLUMN purchase_flow_status TEXT CHECK(purchase_flow_status IN ('supported','unsupported'));
+ALTER TABLE candidate_offers ADD COLUMN purchase_flow_reason TEXT;
+ALTER TABLE candidate_offers ADD COLUMN purchase_flow_checked_at TEXT;
+CREATE TABLE purchase_attempts (
+ id TEXT PRIMARY KEY, state TEXT NOT NULL CHECK(state IN ('prepared','approved','completion_attempted','unresolved','confirmed','failed','abandoned','expired')),
+ shop TEXT NOT NULL, checkout_id TEXT, continue_url TEXT,
+ price_minor INTEGER, delivery_minor INTEGER, total_minor INTEGER, currency TEXT NOT NULL, address_country TEXT NOT NULL,
+ provider_status TEXT, mode TEXT NOT NULL CHECK(mode IN ('agent','handoff')),
+ address_id TEXT, address_label TEXT, delivery_option_id TEXT, delivery_option_label TEXT, delivery_date TEXT,
+ private_terms_digest TEXT, create_idempotency_key TEXT NOT NULL, update_idempotency_key TEXT, completion_idempotency_key TEXT,
+ was_unresolved INTEGER NOT NULL DEFAULT 0 CHECK(was_unresolved IN (0,1)), reason TEXT,
+ completion_attempted_at TEXT, confirmed_at TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+);
+CREATE UNIQUE INDEX purchase_checkout_identity ON purchase_attempts(shop,checkout_id) WHERE checkout_id IS NOT NULL;
+CREATE TABLE purchase_attempt_lines (
+ id TEXT PRIMARY KEY, attempt_id TEXT NOT NULL REFERENCES purchase_attempts(id) ON DELETE CASCADE,
+ item_id TEXT NOT NULL REFERENCES items(id) ON DELETE CASCADE,
+ candidate_id TEXT NOT NULL REFERENCES candidate_offers(id) ON DELETE CASCADE,
+ product_id TEXT NOT NULL, variant_id TEXT NOT NULL, shop_line_id TEXT,
+ selected_options TEXT NOT NULL, condition TEXT, quantity INTEGER NOT NULL CHECK(quantity>=1),
+ observation_id TEXT, checked_at TEXT NOT NULL, price_minor INTEGER NOT NULL, currency TEXT NOT NULL,
+ checkout_unit_minor INTEGER, checkout_line_minor INTEGER, attributable_total_minor INTEGER,
+ open INTEGER NOT NULL CHECK(open IN (0,1)), created_at TEXT NOT NULL,
+ UNIQUE(attempt_id,item_id)
+);
+CREATE UNIQUE INDEX purchase_one_open_item ON purchase_attempt_lines(item_id) WHERE open=1;
+CREATE TABLE purchase_approvals (
+ id TEXT PRIMARY KEY, attempt_id TEXT NOT NULL REFERENCES purchase_attempts(id) ON DELETE CASCADE,
+ checkout_id TEXT NOT NULL, terms_digest TEXT NOT NULL, utterance TEXT NOT NULL,
+ instrument_brand TEXT, instrument_last_digits TEXT, instrument_description TEXT,
+ acknowledge_currency_mismatch INTEGER NOT NULL DEFAULT 0 CHECK(acknowledge_currency_mismatch IN (0,1)),
+ approved_at TEXT NOT NULL, voided_at TEXT, void_reason TEXT
+);
+CREATE TABLE purchase_attempt_events (
+ id TEXT PRIMARY KEY, attempt_id TEXT NOT NULL REFERENCES purchase_attempts(id) ON DELETE CASCADE,
+ kind TEXT NOT NULL, prior_state TEXT, new_state TEXT NOT NULL, checked_at TEXT, recorded_at TEXT NOT NULL,
+ note TEXT, provider_status TEXT, error_category TEXT, provider_error_code TEXT,
+ user_requested INTEGER NOT NULL DEFAULT 0 CHECK(user_requested IN (0,1)),
+ accept_duplicate_risk INTEGER NOT NULL DEFAULT 0 CHECK(accept_duplicate_risk IN (0,1)), utterance TEXT
+);
+ALTER TABLE order_references ADD COLUMN attempt_id TEXT REFERENCES purchase_attempts(id) ON DELETE CASCADE;
+ALTER TABLE order_references ADD COLUMN checkout_id TEXT;
+ALTER TABLE order_references ADD COLUMN shop TEXT;
+ALTER TABLE order_references ADD COLUMN paid_total_minor INTEGER;
+ALTER TABLE order_references ADD COLUMN currency TEXT;
+ALTER TABLE order_references ADD COLUMN permalink_url TEXT;
+ALTER TABLE order_references ADD COLUMN confirmation_source TEXT CHECK(confirmation_source IN ('complete','get'));
+CREATE UNIQUE INDEX purchase_one_order_member ON order_references(attempt_id,item_id) WHERE attempt_id IS NOT NULL;
+CREATE INDEX purchase_events_attempt ON purchase_attempt_events(attempt_id,recorded_at,id);
+`);
+}
+
 export const MIGRATIONS = [
   {
     to: 1,
@@ -380,4 +436,5 @@ export const MIGRATIONS = [
       upTo3(db);
     },
   },
+  { to: 4, up: upTo4 },
 ];

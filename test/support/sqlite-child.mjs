@@ -130,6 +130,17 @@ try {
     try { db.exec("COMMIT"); } catch { /* ignore */ }
     db.close();
     out({ ok: true, done: true });
+  } else if (scenario === "hold-private-store") {
+    process.umask(0);
+    const lease=await acquireLifecycleLease(args.db,{mode:'shared',timeoutMs:5000});
+    let store;
+    try {
+      const now=nowFn(),idgen=createIdGenerator();
+      store=await openStore(args.db,{now,idgen,lifecycleLease:lease});
+      itemAdd({db:store.db,dbPath:args.db,now,idgen},{positionals:['private live store'],flags:{}});
+      await asyncHold(args.readyFile,args.releaseFile);
+    } finally {if(store)store.close();lease.release();}
+    out({ok:true});
   } else if (scenario === "hold-store") {
     const lease = await acquireLifecycleLease(args.db, { mode: "shared", timeoutMs: 5000 });
     let db = null;

@@ -1,0 +1,21 @@
+{
+  "ok": true,
+  "data": {
+    "buyer": {
+      "email": "fixture@example.invalid"
+    },
+    "addresses": [
+      {
+        "id": "saved-home",
+        "type": "shipping_address",
+        "first_name": "Fixture",
+        "last_name": "Buyer",
+        "street_address": "7 Synthetic Address Sentinel Lane",
+        "address_locality": "Testville",
+        "postal_code": "SW1A 0AA",
+        "address_country": "GB"
+      }
+    ],
+    "preferred_address_id": "saved-home"
+  }
+}

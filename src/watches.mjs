@@ -1,3 +1,4 @@
+import { openPurchaseSummary } from './commands.mjs';
 import fs from "node:fs";
 import { txn } from "./commands.mjs";
 import { CliError } from "./errors.mjs";
@@ -79,6 +80,7 @@ export function buildWatchView(db, row) {
   const src = parseSources(row.sources);
   return {
     id: row.id,
+    purchase: row.item_id ? openPurchaseSummary(db,row.item_id) : null,
     item_id: row.item_id ?? null,
     item_title: item ? item.title : null,
     model: row.model ?? null,
@@ -141,9 +143,13 @@ function parsePayload(row) {
 }
 
 export function buildNotificationView(db, row) {
+  const item=db.prepare('SELECT item_id FROM watches WHERE id=?').get(row.watch_id);
+  const purchase=item?.item_id?openPurchaseSummary(db,item.item_id):null;
+  const payload=parsePayload(row);
+  if (purchase && payload && typeof payload.text==='string') payload.text+=`\nPurchase attempt ${purchase.id}: ${purchase.state}.${purchase.warning?' '+purchase.warning:''} Check its status before discussing another purchase.`;
   return {
     id: row.id, watch_id: row.watch_id, kind: row.kind, status: row.status,
-    payload: parsePayload(row), created_at: row.created_at, delivered_at: row.delivered_at ?? null,
+    payload, purchase, created_at: row.created_at, delivered_at: row.delivered_at ?? null,
   };
 }
 

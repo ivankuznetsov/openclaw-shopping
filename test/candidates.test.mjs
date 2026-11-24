@@ -35,7 +35,7 @@ test("happy path: create returns full view; list and show round-trip", () => {
   assert.equal(r.status, 0, r.stdout);
   assert.equal(r.json.data.created, true);
   const c = r.json.data.candidate;
-  assert.deepEqual(Object.keys(c), ["id", "item_id", "title", "model", "variant", "condition", "seller", "link", "price", "delivery", "delivered_total", "availability", "pros", "cons", "unknowns", "evidence", "notes", "checked_at", "archived", "history", "created_at", "updated_at"]);
+  assert.deepEqual(Object.keys(c), ["id", "item_id", "title", "model", "variant", "condition", "seller", "link", "price", "delivery", "delivered_total", "availability", "pros", "cons", "unknowns", "evidence", "notes", "checked_at", "current_observation_id", "purchase_flow_status", "purchase_flow_reason", "purchase_flow_checked_at", "archived", "history", "created_at", "updated_at"]);
   assert.equal(c.item_id, item.id);
   assert.deepEqual(c.price, { amount: "19.99", currency: "GBP" });
   assert.deepEqual(c.delivery, { amount: "0.01", currency: "GBP" });

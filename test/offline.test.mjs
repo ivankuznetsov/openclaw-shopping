@@ -21,9 +21,10 @@ test("offline: no network or third-party imports in src and bin", () => {
   assert.ok(files.length > 5);
   for (const f of files) {
     const src = fs.readFileSync(f, "utf8");
-    for (const mod of ["fetch(", "node:http", "node:https", "node:net", "node:dns"]) {
+    for (const mod of ["fetch(", "node:http", "node:https", "node:net", "node:dns", "node:tls", "node:dgram", "node:http2", "WebSocket("]) {
       assert.ok(!src.includes(mod), `${path.relative(REPO, f)} must not use ${mod}`);
     }
+    if (path.relative(REPO,f)!==path.join('src','sqlite.mjs')) assert.ok(!src.includes('node:child_process'),'only the SQLite loader may invoke a process');
     for (const m of src.matchAll(/from\s+["']([^"']+)["']/g)) {
       const spec = m[1];
       assert.ok(spec.startsWith("node:") || spec.startsWith("."), `${path.relative(REPO, f)} imports third-party ${spec}`);

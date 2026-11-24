@@ -453,3 +453,39 @@ test("previous-version store migrates forward with backup; legacy watch row surv
   // second open no-op
   assert.equal(runCli(["info"], { db }).json.data.schema_version, CURRENT_SCHEMA_VERSION);
 });
+
+test('purchase store and migration backups are private under a permissive umask', () => {
+  const dir = makeTempDir();
+  const db = path.join(dir, 'private.sqlite3');
+  const oldMask = process.umask(0);
+  try {
+    assert.equal(runSqliteChild('create-previous-store', { db }).json.ok, true);
+    fs.chmodSync(db, 0o666);
+    const result = runCli(['info'], { db });
+    assert.equal(result.status, 0, result.stdout);
+    assert.equal(fs.statSync(db).mode & 0o777, 0o600);
+    const backups = fs.readdirSync(dir).filter(f => f.includes('.backup-v'));
+    assert.equal(backups.length, 1);
+    assert.equal(fs.statSync(path.join(dir, backups[0])).mode & 0o777, 0o600);
+    for (const suffix of ['-wal','-shm','-journal']) if (fs.existsSync(db+suffix)) assert.equal(fs.statSync(db+suffix).mode & 0o777, 0o600);
+  } finally { process.umask(oldMask); }
+});
+
+test('live SQLite sidecars are owner-only under umask 000 and existing sidecars/backups are secured', async () => {
+  const dir=makeTempDir(),db=path.join(dir,'live.sqlite3');
+  const child=spawnSqliteChild('hold-private-store',{db,readyFile:path.join(dir,'ready'),releaseFile:path.join(dir,'release')});
+  try {
+    await child.waitReady();
+    for(const suffix of ['','-wal','-shm']){assert.ok(fs.existsSync(db+suffix));assert.equal(fs.statSync(db+suffix).mode&0o777,0o600);fs.chmodSync(db+suffix,0o666);}
+    const backup=db+'.backup-v3-existing';fs.writeFileSync(backup,'private fixture',{mode:0o666});fs.chmodSync(backup,0o666);
+    assert.equal(runCli(['info'],{db}).status,0);
+    for(const file of [db,db+'-wal',db+'-shm',backup])assert.equal(fs.statSync(file).mode&0o777,0o600);
+  } finally {child.release();await child.exitPromise;}
+});
+
+test('an unsecured sidecar prevents opening the store for purchase data',()=>{
+  const dir=makeTempDir(),db=path.join(dir,'refuse.sqlite3');
+  assert.equal(runCli(['info'],{db}).status,0);
+  fs.mkdirSync(db+'-wal');
+  const r=runCli(['info'],{db});assert.equal(r.status,7,r.stdout);assert.equal(r.json.error.code,'io_error');
+});

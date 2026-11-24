@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import path from "node:path";
 import { CliError } from "./errors.mjs";
 import { createIdGenerator } from "./ids.mjs";
 import { CURRENT_SCHEMA_VERSION, MIGRATIONS } from "./schema.mjs";
@@ -39,7 +40,10 @@ export function backupBeforeMigration(db, dbPath, oldVersion, { now, idgen } = {
   const gen = idgen || createIdGenerator();
   const backupPath = `${dbPath}.backup-v${oldVersion}-${compactIso(nowIso)}-${gen()}`;
   const literal = backupPath.replace(/'/g, "''");
-  db.exec(`VACUUM INTO '${literal}'`);
+  const oldMask = process.umask(0o077);
+  try { db.exec(`VACUUM INTO '${literal}'`);
+    fs.chmodSync(backupPath, 0o600);
+  } finally { process.umask(oldMask); }
   return backupPath;
 }
 
@@ -112,6 +116,20 @@ export function runMigrationsWithBackup(db, dbPath, opts = {}) {
   return { backupPath, version: target };
 }
 
+function secureStoreFiles(dbPath) {
+  const dir=path.dirname(dbPath),base=path.basename(dbPath);
+  const files=['', '-wal', '-shm', '-journal'].map(s=>dbPath+s);
+  try { for (const name of fs.readdirSync(dir)) if(name.startsWith(base+'.backup-v'))files.push(path.join(dir,name)); } catch { throw new CliError('io_error','cannot enumerate private store files'); }
+  for (const file of files) {
+    try {
+      const st=fs.statSync(file);
+      if (!st.isFile() || (process.getuid && st.uid!==process.getuid())) throw new Error('ownership');
+      fs.chmodSync(file,0o600);
+      if ((fs.statSync(file).mode & 0o777)!==0o600) throw new Error('mode');
+    } catch (e) { if (e.code!=='ENOENT') throw new CliError('io_error','cannot secure private store files'); }
+  }
+}
+
 export async function openStore(canonicalPath, { now, idgen, lifecycleLease } = {}) {
   if (!lifecycleLease) {
     throw new CliError("internal", "openStore requires a lifecycle lease");
@@ -125,14 +143,18 @@ export async function openStore(canonicalPath, { now, idgen, lifecycleLease } = 
   } catch {
     existedNonEmpty = false;
   }
+  secureStoreFiles(canonicalPath);
+  const oldMask = process.umask(0o077);
   let db;
   try {
     db = new DatabaseSync(canonicalPath);
   } catch (e) {
+    process.umask(oldMask);
     throw mapSqliteError(e, canonicalPath) || new CliError("io_error", `cannot open database at ${canonicalPath}: ${e.message}`);
   }
   const close = () => {
     try { db.close(); } catch { /* already closed */ }
+    process.umask(oldMask);
   };
   try {
     db.exec("PRAGMA foreign_keys = ON");
@@ -176,6 +198,7 @@ export async function openStore(canonicalPath, { now, idgen, lifecycleLease } = 
       if (defaultRow) {
         db.exec("PRAGMA journal_mode = WAL");
         db.exec("PRAGMA synchronous = NORMAL");
+        secureStoreFiles(canonicalPath);
         return { db, path: canonicalPath, close, schemaVersion: version };
       }
     }
@@ -187,6 +210,7 @@ export async function openStore(canonicalPath, { now, idgen, lifecycleLease } = 
     });
     db.exec("PRAGMA journal_mode = WAL");
     db.exec("PRAGMA synchronous = NORMAL");
+    secureStoreFiles(canonicalPath);
     return { db, path: canonicalPath, close, schemaVersion: CURRENT_SCHEMA_VERSION };
   } catch (e) {
     close();

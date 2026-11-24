@@ -32,3 +32,27 @@ export function deliveredTotal(price, delivery) {
   if (price.currency !== delivery.currency) return null;
   return { amount: addMoney(price.amount, delivery.amount), currency: price.currency };
 }
+
+// ISO 4217 List One snapshot (SIX, publication date in the data file).
+// Unknown exponents fail closed; provider totals are never computed here.
+import fs from 'node:fs';
+import { invalid } from './validate.mjs';
+const ISO_EXPONENTS = JSON.parse(fs.readFileSync(new URL('./currency-exponents.json', import.meta.url), 'utf8')).exponents;
+export function currencyExponent(currency) {
+  if (!Object.hasOwn(ISO_EXPONENTS,currency)) invalid('unsupported currency exponent; use manual-buy guidance');
+  return ISO_EXPONENTS[currency];
+}
+export function decimalToPurchaseMinor(amount,currency) {
+  const s=String(amount), exponent=currencyExponent(currency);
+  if (!/^\d+(?:\.\d+)?$/.test(s)) invalid('purchase comparison amount is invalid');
+  const [whole,fraction='']=s.split('.');
+  if (fraction.slice(exponent).replace(/0/g,'')) invalid('purchase comparison amount is not exactly representable');
+  return BigInt(whole)*10n**BigInt(exponent)+BigInt((fraction.slice(0,exponent)+'0'.repeat(exponent)).slice(0,exponent)||'0');
+}
+export function catalogMinorText(minor,currency) {
+  if (!Number.isSafeInteger(minor)||minor<0) invalid('catalog amount must be a nonnegative safe integer');
+  const exponent=currencyExponent(currency), n=BigInt(minor);
+  if (exponent>2 && n % (10n**BigInt(exponent-2)) !== 0n) invalid('unsupported catalog precision; use manual-buy guidance');
+  const hundredths=exponent<=2?n*10n**BigInt(2-exponent):n/10n**BigInt(exponent-2);
+  return `${hundredths/100n}.${String(hundredths%100n).padStart(2,'0')}`;
+}

@@ -1,3 +1,5 @@
+import { exportPurchases, importPurchases, purchaseCollectionCounts, validatePurchaseDocument } from "./purchase-transfer.mjs";
+import { purchaseRef, purchaseText, purchaseTimestamp } from "./purchase-records.mjs";
 import fs from "node:fs";
 import path from "node:path";
 import { candidateStorageForm, decisionScopeKey, effectiveRejection, itemStorageForm } from "./commands.mjs";
@@ -7,9 +9,10 @@ import { acquireLifecycleLease } from "./lifecycle-lock.mjs";
 import { canonicalizeDbPath, resolveDbPath } from "./paths.mjs";
 import { CANDIDATE_AVAILABILITIES, CANDIDATE_CONDITIONS, CURRENT_SCHEMA_VERSION, RESERVED_TABLES } from "./schema.mjs";
 
-export const FIRST_CLASS_TABLES = ["candidate_offers", "decisions"];
+export const FIRST_CLASS_TABLES = ["candidate_offers", "decisions", "order_references"];
 export const WATCH_HISTORY_TABLES = ["watch_check_runs", "watch_observations", "watch_notifications", "watch_notification_offers"];
-const COUNT_TABLES = [...FIRST_CLASS_TABLES, ...RESERVED_TABLES, ...WATCH_HISTORY_TABLES];
+const PURCHASE_TABLES = ["purchase_attempts", "purchase_attempt_lines", "purchase_approvals", "purchase_attempt_events"];
+const COUNT_TABLES = [...FIRST_CLASS_TABLES, ...RESERVED_TABLES, ...WATCH_HISTORY_TABLES, ...PURCHASE_TABLES];
 import { mapSqliteError } from "./store.mjs";
 import {
   canonicalTimestamp, CONDITIONS, FREQUENCIES, invalid, isValidDate, isValidMoney, nameCi, validateCurrency, validateDate, validateEnum, validateMoney, validateName, validateQuantity,
@@ -55,6 +58,7 @@ export function exportStore(ctx, { hooks = {} } = {}) {
       rows.sort(sortByCreatedId);
       data[t] = rows;
     }
+    exportPurchases(db,data);
     const doc = {
       format: "openclaw-shopping-export",
       format_version: 1,
@@ -75,6 +79,7 @@ export function exportStore(ctx, { hooks = {} } = {}) {
       }
       throw e;
     }
+    for (const a of doc.data.purchase_attempts) for (const l of a.lines) delete l.open;
     db.exec("COMMIT");
     return doc;
   } catch (e) {
@@ -83,7 +88,7 @@ export function exportStore(ctx, { hooks = {} } = {}) {
   }
 }
 
-const CANDIDATE_KEYS = ["id", "item_id", "title", "model", "variant", "condition", "seller", "link", "price", "delivery", "availability", "pros", "cons", "unknowns", "evidence", "notes", "checked_at", "archived", "history", "created_at", "updated_at"];
+const CANDIDATE_KEYS = ["id", "item_id", "title", "model", "variant", "condition", "seller", "link", "price", "delivery", "availability", "pros", "cons", "unknowns", "evidence", "notes", "checked_at", "archived", "history", "created_at", "updated_at", "current_observation_id", "purchase_flow_status", "purchase_flow_reason", "purchase_flow_checked_at"];
 const DECISION_KEYS = ["id", "item_id", "candidate_id", "scope", "model", "variant", "decision", "reason", "created_at"];
 
 function validateMoneyPairField(value, table, field, rowId) {
@@ -194,7 +199,18 @@ function migrateV1Document(doc) {
   return { ...doc, schema_version: 2, data };
 }
 
-export const EXPORT_MIGRATION_STEPS = [migrateV1Document];
+function migratePurchaseDocument(doc) {
+  if (!doc || !Number.isInteger(doc.schema_version) || doc.schema_version<1 || doc.schema_version>=4 || !doc.data) return doc;
+  // Never replace any supplied history while migrating an older document.
+  doc.data.purchase_attempts ??= [];
+  doc.data.order_references ??= [];
+  for (const c of Array.isArray(doc.data.candidate_offers)?doc.data.candidate_offers:[]) if (c && typeof c==='object') {
+    c.current_observation_id ??= c.id;
+    c.purchase_flow_status ??= null;c.purchase_flow_reason ??= null;c.purchase_flow_checked_at ??= null;
+  }
+  return {...doc,schema_version:4};
+}
+export const EXPORT_MIGRATION_STEPS = [migrateV1Document,migratePurchaseDocument];
 
 export function migrateExportDocument(doc, steps = EXPORT_MIGRATION_STEPS) {
   let current = doc;
@@ -215,7 +231,6 @@ function badImport(message, details) {
 
 const RESERVED_COLUMNS = {
   watches: ["id", "item_id", "target_amount", "target_currency", "include_shipping", "acceptable_condition", "sources", "frequency", "expires_at", "notification_destination", "status", "created_at", "updated_at", "model", "variant", "next_due_at", "last_checked_at", "last_alert_at", "stop_reason", "alert_generation"],
-  order_references: ["id", "item_id", "provider", "order_ref", "status", "placed_at", "notes", "created_at", "updated_at"],
   todero_mappings: ["id", "local_entity_type", "local_id", "todero_id", "created_at"],
 };
 
@@ -326,6 +341,8 @@ function validateDocument(doc) {
       if ((it.status ?? "active") === "active") {
         badImport("an active item must not carry a purchase record", { table: "items", field: "purchase" });
       }
+      for (const key of Object.keys(it.purchase)) if (!['date','amount','currency','where','order_ref'].includes(key)) badImport('item purchase contains an unsupported field');
+      if (it.purchase.order_ref!=null) purchaseRef(it.purchase.order_ref,'purchase.order_ref',500);
       for (const f of ["date", "amount", "currency", "where"]) validateOptTextField(it.purchase[f], "items", `purchase.${f}`);
       if (it.purchase.date) validateDate(it.purchase.date, "purchase date");
       if (it.purchase.amount) validateMoney(it.purchase.amount, "purchase amount");
@@ -389,6 +406,12 @@ function validateDocument(doc) {
         fail("evidence", "candidate_offers.evidence entries need a non-empty label and url");
       }
     }
+    if (r.current_observation_id!=null) validateUlidField(r.current_observation_id,'candidate_offers','current_observation_id');
+    if (r.purchase_flow_status!=null) validateEnum(r.purchase_flow_status,['supported','unsupported'],'purchase_flow_status');
+    if (r.purchase_flow_reason!=null) purchaseText(r.purchase_flow_reason,'purchase_flow_reason');
+    if (r.purchase_flow_checked_at!=null) purchaseTimestamp(r.purchase_flow_checked_at,'purchase_flow_checked_at');
+    if (r.purchase_flow_status!=null && !r.purchase_flow_checked_at) badImport('purchase preflight needs checked_at');
+    if (r.purchase_flow_status==='unsupported'&&!r.purchase_flow_reason) badImport('unsupported preflight needs reason');
     if (r.history === undefined) r.history = [];
     if (!Array.isArray(r.history)) fail("history", "candidate_offers.history must be an array");
     for (const h of r.history) {
@@ -441,6 +464,7 @@ function validateDocument(doc) {
       badImport(`item ${it.id} chosen_candidate_id does not agree with its decisions`, { table: "items", field: "chosen_candidate_id", ids: [it.id] });
     }
   }
+  validatePurchaseDocument(data);
   // Reserved
   for (const t of RESERVED_TABLES) {
     const rows = data[t] || [];
@@ -611,9 +635,10 @@ function countRows(db, table) {
 export function importStore(ctx, rawDoc, { hooks = {} } = {}) {
   const db = ctx.db;
   let doc = unwrapDocument(rawDoc);
+  if (doc && (doc.schema_version>CURRENT_SCHEMA_VERSION || doc.format_version>1)) throw new CliError('newer_schema','import document version is newer than supported');
   // A v1 document migrates first (its raw legacy rows cannot pass the v2
   // validation), then one validation pass governs everything.
-  if (doc && doc.schema_version === 1) doc = migrateExportDocument(doc);
+  if (doc && Number.isInteger(doc.schema_version) && doc.schema_version>=1 && doc.schema_version<CURRENT_SCHEMA_VERSION) doc = migrateExportDocument(doc);
   validateDocument(doc);
   const data = doc.data;
   // Capture placeholder identity (optimistic; authority is the locked re-read).
@@ -668,6 +693,7 @@ export function importStore(ctx, rawDoc, { hooks = {} } = {}) {
           purchase ? (purchase.date ?? null) : null, purchase && purchase.amount ? validateMoney(purchase.amount) : null,
           purchase && purchase.currency ? validateCurrency(purchase.currency) : null, purchase ? (purchase.where ?? null) : null,
           null, it.created_at, it.updated_at);
+      db.prepare('UPDATE items SET purchase_order_ref=? WHERE id=?').run(purchase?.order_ref??null,it.id);
       const req = it.requirements || {};
       for (const k of ["must", "prefer", "avoid"]) {
         (req[k] || []).forEach((text, i) => {
@@ -683,6 +709,7 @@ export function importStore(ctx, rawDoc, { hooks = {} } = {}) {
           c.price ? c.price.amount : null, c.price ? c.price.currency : null,
           c.delivery ? c.delivery.amount : null, c.delivery ? c.delivery.currency : null,
           c.availability, c.checked_at, c.notes ?? null, c.archived ? c.updated_at : null, c.created_at, c.updated_at);
+      db.prepare('UPDATE candidate_offers SET current_observation_id=?,purchase_flow_status=?,purchase_flow_reason=?,purchase_flow_checked_at=? WHERE id=?').run(('current_observation_id' in c?c.current_observation_id:c.id),c.purchase_flow_status??null,c.purchase_flow_reason??null,c.purchase_flow_checked_at??null,c.id);
       const pointKinds = [["pros", "pro"], ["cons", "con"], ["unknowns", "unknown"]];
       for (const [field, kind] of pointKinds) {
         (c[field] || []).forEach((text, i) => {
@@ -727,6 +754,7 @@ export function importStore(ctx, rawDoc, { hooks = {} } = {}) {
         db.prepare("UPDATE items SET chosen_candidate_id=? WHERE id=?").run(chosen, it.id);
       }
     }
+    importPurchases(db,data);
     const fk = db.prepare("PRAGMA foreign_key_check").all();
     if (fk.length) {
       throw new CliError("invalid_input", `import failed foreign key check on ${fk[0].table}`, { details: { table: fk[0].table } });
@@ -734,13 +762,14 @@ export function importStore(ctx, rawDoc, { hooks = {} } = {}) {
     db.exec("COMMIT");
     const out = { counts: { lists: (data.lists || []).length, items: items.length } };
     for (const t of COUNT_TABLES) out.counts[t] = (data[t] || []).length;
+    Object.assign(out.counts,purchaseCollectionCounts(data));
     if (warnings.length) out.warnings = warnings;
     return out;
   } catch (e) {
     try { db.exec("ROLLBACK"); } catch { /* ignore */ }
     if (e instanceof CliError) throw e;
     const text = `${e.code || ""} ${e.message || ""}`;
-    if (/SQLITE_CONSTRAINT|CONSTRAINT|no column|has no column|no such column/i.test(text)) {
+    if ((Number(e.errcode) & 255) === 19 || /SQLITE_CONSTRAINT|CONSTRAINT|no column|has no column|no such column/i.test(text)) {
       const m = /(?:failed:\s*)([a-z_]+\.[a-z_]+)?/i.exec(e.message || "");
       throw new CliError("invalid_input", `import failed a constraint: ${e.message}`, { details: { constraint: e.message, table: m && m[1] ? m[1].split(".")[0] : undefined } });
     }

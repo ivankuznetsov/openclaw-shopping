@@ -1,3 +1,4 @@
+import { seedPurchaseExamples, purchaseExampleEnv } from './support/purchase-examples.mjs';
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -87,7 +88,8 @@ test("tokenizer: quoted titles, escapes, concatenation, annotations", () => {
 });
 
 test("every documented wants invocation runs verbatim with its expected exit", () => {
-  const files = ["SKILL.md", "references/cli.md", "references/examples.md", "references/smoke.md"];
+  function markdownFiles(dir) {return fs.readdirSync(path.join(REPO,dir),{withFileTypes:true}).flatMap(e=>e.isDirectory()?markdownFiles(path.join(dir,e.name)):e.name.endsWith('.md')?[path.join(dir,e.name)]:[]);}
+  const files = ['SKILL.md',...markdownFiles('references')];
   let total = 0;
   for (const rel of files) {
     const examples = collectExamples(rel);
@@ -95,8 +97,10 @@ test("every documented wants invocation runs verbatim with its expected exit", (
     if (examples.length === 0) continue;
     const dir = makeTempDir("wants-examples-");
     const db = path.join(dir, "session.sqlite3");
+    const purchaseFixture=fs.readFileSync(path.join(REPO,rel),'utf8').includes('<!-- fixture: purchase-docs -->');
+    if(purchaseFixture) seedPurchaseExamples(db);
     for (const ex of examples) {
-      const r = runCli(ex.args, { db, cwd: dir });
+      const r = runCli(ex.args, { db, cwd: dir, ...(purchaseFixture?{env:purchaseExampleEnv(ex.args)}:{}) });
       assert.equal(r.status, ex.expected, `${ex.where}: ${ex.args.join(" ")} -> ${r.stdout} ${r.stderr}`);
       assert.ok(r.json && typeof r.json.ok === "boolean", `${ex.where}: stdout is one JSON object`);
       assert.equal(r.stderr, "", `${ex.where}: stderr empty`);

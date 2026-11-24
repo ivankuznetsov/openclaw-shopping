@@ -1,0 +1,32 @@
+{
+  "ok": true,
+  "data": {
+    "context": {
+      "address_country": "GB",
+      "currency": "GBP"
+    },
+    "product": {
+      "id": "product-1",
+      "seller": {
+        "domain": "fixture.example"
+      },
+      "url": "https://fixture.example/Coat",
+      "variant": {
+        "id": "variant-1",
+        "selected_options": [
+          {
+            "name": "Size",
+            "label": "M"
+          }
+        ],
+        "condition": "new",
+        "availability": "in_stock",
+        "price": {
+          "amount": 2000,
+          "currency": "GBP"
+        },
+        "delivery": null
+      }
+    }
+  }
+}

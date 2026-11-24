@@ -124,3 +124,17 @@ test("the CLI never invokes external programs beyond the sqlite self re-exec", (
   assert.ok(sqliteSrc.includes('from "node:child_process"'));
   assert.ok(!/spawnSyncImpl\(\s*["']/.test(sqliteSrc), "re-exec target is the node binary, never a named program");
 });
+
+function unconfirmedPurchaseAssertion(text,context) {
+  if(['confirmed','explicit_manual_statement','prohibition'].includes(context))return false;
+  return /\b(?:you(?: have|'ve)?|we(?: have|'ve)?|I(?: have|'ve)?)\s+(?:bought|ordered|paid)\b|your order is confirmed/i.test(text);
+}
+test('unconfirmed workflow messages do not assert a purchase; confirmed/manual/prohibition contexts remain allowed',()=>{
+  assert.equal(unconfirmedPurchaseAssertion('You bought the coat','requires_escalation'),true);
+  assert.equal(unconfirmedPurchaseAssertion('Your order is confirmed','prepared'),true);
+  for(const context of ['confirmed','explicit_manual_statement','prohibition'])assert.equal(unconfirmedPurchaseAssertion('I bought the coat',context),false);
+  for(const name of ['create-incomplete','get-ready','requires-escalation','completed-no-order']){
+    const f=JSON.parse(fs.readFileSync(path.join(REPO,'test/fixtures/shop',name+'.json'),'utf8'));
+    for(const m of f.data.checkout.messages)assert.equal(unconfirmedPurchaseAssertion(m.content,f.data.checkout.status),false);
+  }
+});

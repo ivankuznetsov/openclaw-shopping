@@ -61,10 +61,10 @@ Test-only environment hooks (never needed by users):
 | 2 | `invalid_input`, `unknown_command` | usage or validation failure; nothing written |
 | 3 | `not_found` | referenced list or item does not exist |
 | 4 | `ambiguous` | text reference matches several items; `error.details.candidates` lists them; nothing changed |
-| 5 | `name_exists`, `list_not_empty`, `store_not_empty`, `newer_schema`, `default_list`, `output_exists`, `watch_not_active` | conflicts with current state; `watch_not_active` is a watch in the wrong lifecycle state (or an incomplete legacy watch row) |
+| 5 | `name_exists`, `list_not_empty`, `store_not_empty`, `newer_schema`, `default_list`, `output_exists`, `watch_not_active`, `invalid_transition` | conflicts with current state; `watch_not_active` is a watch in the wrong lifecycle state (or an incomplete legacy watch row); `invalid_transition` refuses a purchase action from the current state or with mismatched evidence |
 | 6 | `busy` | another session holds the store or lifecycle lease; retry shortly |
 | 7 | `corrupt_db`, `io_error` | unreadable/corrupt database or filesystem failure |
-| 8 | `confirmation_required` | `delete-all` without `--confirm-delete-all`; nothing touched |
+| 8 | `confirmation_required` | `delete-all` without `--confirm-delete-all`, or `purchase close-unresolved` without `--accept-duplicate-risk`; nothing touched |
 | 1 | `internal` | unexpected internal error (still one JSON envelope, no stack trace) |
 
 ## Item view shape
@@ -78,7 +78,7 @@ updated_at}` where `chosen_candidate_id` is the currently chosen
 candidate (see Decisions) or `null`,
 `budget` is `{amount, currency, kind}` or `null`, `requirements` is
 `{must: [], prefer: [], avoid: []}`, and `purchase` is
-`{date, amount, currency, where}` or `null`. Money amounts are canonical
+`{date, amount, currency, where, order_ref}` or `null`. Money amounts are canonical
 decimal strings with two places (for example `70.00`) plus a separate
 3-letter uppercase currency code; zero-decimal currencies are stored
 with `.00`.
@@ -111,8 +111,8 @@ references resolve as described under "Reference resolution".
 | `item edit <item-ref> [flags]` | Edit fields, budget, requirements, shortlist flag. |
 | `item move <item-ref> --to <list-ref>` | Move an item to another list (same list is a no-op success with `moved:false`). |
 | `item archive <item-ref>` | Move active or purchased item to archived (idempotent). |
-| `item reopen <item-ref>` | Return archived or purchased item to active; always clears purchase fields. |
-| `item purchase <item-ref> [--date YYYY-MM-DD] [--price <decimal> --currency <ISO3>] [--where <text>]` | Record a purchase made elsewhere. |
+| `item reopen <item-ref>` | Return archived or manually purchased item to active and clear purchase fields; provider-confirmed purchases refuse with `invalid_transition`. |
+| `item purchase <item-ref> [--date YYYY-MM-DD] [--price <decimal> --currency <ISO3>] [--where <text>] [--order-ref <reference>]` | Record a purchase made elsewhere. |
 | `item remove <item-ref>` | Permanently delete one item; returns its final view. |
 | `item resume <item-ref>` | Resume research: item, chosen candidate, live candidates with staleness, current rejections with reasons. |
 | `candidate add <item-ref> [flags]` | Record a candidate offer (or re-record the same seller/link/variant/condition as a new observation). |
@@ -139,7 +139,8 @@ references resolve as described under "Reference resolution".
 | `export [--out <path>]` | Export the whole store as versioned JSON. |
 | `import <path>` / `import -` | Import an export into an empty store. |
 | `delete-all --confirm-delete-all` | Delete the whole store permanently. |
-| `info` | Canonical `db_path`, `schema_version`, `default_list_id`, and counts (`lists`, `items`, `active_items`, `candidates`, `decisions`). |
+| `info` | Canonical `db_path`, `schema_version`, `default_list_id`, and counts (`lists`, `items`, `active_items`, `candidates`, `decisions`, `purchase_attempts`, `purchase_approvals`,
+`purchase_attempt_events`, `order_references`), plus `purchase_states`. |
 | `help [command]` | Command catalogue, or one command's flags. |
 | `--version` | `{version, schema_version}`. |
 
@@ -434,7 +435,7 @@ warning.
 
 `export` produces a versioned JSON document
 (`{"format":"openclaw-shopping-export","format_version":1,
-"schema_version":3,"exported_at":...,"data":{...}}`) containing every
+"schema_version":4,"exported_at":...,"data":{...}}`) containing every
 entity: lists, items (including `chosen_candidate_id`), candidates in
 storage form (the candidate view without the computed
 `delivered_total`, with `evidence`, points, and `history`), decisions
@@ -442,8 +443,10 @@ in insertion order (the order that carries latest-wins timestamp
 ties — never reorder them), watches with their check runs,
 observations, notifications, and notification offers in the
 `watch_check_runs`, `watch_observations`, `watch_notifications`, and
-`watch_notification_offers` arrays, and the reserved
-order_references and todero_mappings arrays. Export validates the document with the
+`watch_notification_offers` arrays, typed order_references and reserved todero_mappings arrays. Purchase attempts
+include nested lines/approvals/events (original history order breaks equal-clock
+ties); computed expiry/current flags and line open flags are excluded. Locks are
+reconstructed from state on import. Export validates the document with the
 importer's rules before succeeding: a store that could not be
 restored (for example, a legacy candidate missing seller, link,
 evidence, or a valid `checked_at`) makes export fail with
@@ -533,11 +536,105 @@ real watch needs are simply never due.
 
 ## Not in this version
 
-Purchase/checkout, order tracking, and account sync do not exist in
-this version; there are no commands for them. Price-watch checks and
+Order tracking, returns/refunds, confirmed-purchase reversal and account/Todero
+sync remain deferred. Purchase commands record local procedure only; live
+Shop calls belong to the agent workflow in `references/purchase.md`. Price-watch checks and
 product research happen in the agent workflow (see `SKILL.md` and
 `references/research.md`) — the CLI itself makes no network calls
 and runs no scheduler: `watch due` is evaluated when the agent's
 automation next runs. There is no currency conversion, no
 email/SMS notification, and no human-readable output mode or
 Markdown/CSV export.
+
+`invalid_transition` (exit 5): a purchase state or lifecycle guard refuses the action.
+
+Purchase recording commands (all local, no Shop invocation):
+
+| Command | Purpose |
+| --- | --- |
+| purchase prepare | Reserve accepted/chosen active items, refreshed catalog baseline and create UUID before checkout create. Requires candidate/shop/product-id/variant-id/price-minor/currency/country/checked-at; optional observation-id, options, quantity, money, checkout-id/continue-url and repeatable allowlisted line JSON. |
+| purchase show | Attempt, lines, approval history, events and exact provider references. |
+| purchase list | Item history; optional state filter. |
+| purchase update | Attach immutable checkout ID, patch supplied safe terms or line-update members; explicit clear-delivery/clear-address. Always voids approval, even identical values. Persist update idempotency-key before an external update. |
+| purchase preflight | Candidate status supported/unsupported, reason and canonical checked-at; no attempt needed. |
+| purchase note | Append note or checked-at recheck/provider-status/error-category; user-requested records read intent. |
+| purchase abandon | Close prepared/approved locally with required reason. |
+| purchase expire | Record expiry with required reason. |
+| purchase fail | Record refusal with required reason. |
+
+Purchase timestamps are canonical ISO instants such as `2026-11-14T12:00:00.000Z`.
+Money is nonnegative safe integer minor units plus explicit uppercase currency.
+Unknown delivery is null. Typed opaque provider IDs and complete URLs remain exact.
+
+| Approval/outcome command | Gate and result |
+| --- | --- |
+| purchase approve | Ready agent checkout, complete terms, explicit utterance and safe instrument-description or instrument-brand + instrument-last-digits (2–4). Optional acknowledge-currency-mismatch. Records one whole-checkout approval, valid for 15 minutes. |
+| purchase void-approval | Required reason; approved → prepared. |
+| purchase begin-completion | Fresh checkout-id, provider-status ready_for_complete and independently recomputed terms-digest must match the current approval. Generates/persists a distinct completion UUID (optional idempotency-key) and records attempted state before one external send; persisted state never authorises another send. |
+| purchase confirm | Exact checkout-id, provider-status completed, returned order-id, source complete/get; optional returned paid-total-minor/currency/permalink-url. A get needs user-requested plus a recorded completed recheck. Atomically marks all members purchased and stops watches. |
+| purchase mark-unresolved | Required reason; completion_attempted → unresolved. Outcome unknown, never a safe failure. |
+| purchase close-unresolved | Required reason, utterance and accept-duplicate-risk; warned decision → abandoned, preserving history. |
+
+After completion_attempted, fail requires evidence-category complete_declined or
+complete_validation_refused; expire requires complete_expired. Both require the
+synchronous complete-call provider-error-code. Later reads never qualify.
+`item purchase --order-ref` records a bounded exact manual reference only after
+the user explicitly says they bought it. Attempted/unresolved and provider-confirmed
+items refuse manual marking. Prepared/approved groups close locally; only the
+explicitly reported item is marked purchased. Provider-confirmed reopen is refused.
+
+## Purchase data and migration
+
+Schema v4 adds attempts, fixed member lines, approvals, append-only events,
+preflight metadata and manual order references; order_references is now typed.
+Opening an older store creates a private pre-v4 migration backup. Older binaries
+refuse v4 stores/exports with newer_schema. Restoring a pre-v4 backup/downgrading
+loses subsequent purchase guards/history: first inspect open,
+completion_attempted and unresolved attempts and warn of duplicate-charge risk.
+No lossless downgrade exists. Explicit delete-all removes recovery history and
+backups, never cancels a remote order; exports elsewhere survive.
+
+File and stdout exports contain sensitive complete checkout/order links,
+including opaque access tokens. Keep links out of chat except when giving the
+continue_url to the user. Files use exclusive creation mode 0600 regardless of
+umask; DB/sidecars/backups are owner-only. Redirected stdout permissions are the
+caller's responsibility. Import checks all purchase relationships/history/proof,
+retains original approval expiry and rebuilds open locks atomically.
+
+Attempt views always expose identity/state/shop, checkout_id/continue_url,
+price/delivery/total `{amount_minor,currency}` or null, safe address/delivery
+fields, keys, timestamps, lines, approval plus history, events, was_unresolved,
+warning and canonical order_references. Pending states never assert purchase.
+`item resume.purchase` carries open/latest attempts, approval expiry, checkout
+link and confirmed references; buy_suggestion_allowed is false for open or
+provider-confirmed purchases. Watch views/notifications carry current open
+purchase state and an unknown-outcome warning where relevant.
+
+Additional prepare --line JSON fields: item_ref, candidate_ref, product_id,
+variant_id, selected_options (ordered name/label pairs), quantity, checked_at,
+observation_id, price_minor, currency, nullable checkout_unit_minor,
+checkout_line_minor, attributable_total_minor. Unknown fields are refused.
+All additional members must belong to the same merchant; no implicit acceptance.
+An omitted observation-id uses the accepted candidate's current identity, while
+an explicitly supplied identity must match exactly. Fresh agent context and
+remote ID/seller/stock verification remain mandatory.
+
+Update --line-update permits only id (existing local member), shop_line_id,
+quantity and returned checkout_unit_minor/checkout_line_minor/
+attributable_total_minor. It never changes member/candidate/variant identity.
+Address input is only address-id/address-label; full address/instrument objects
+are unsupported. UUIDs are canonical, money and quantities safe integers,
+text bounded; credential-like human prose is refused without echo. Typed exact
+provider IDs/URLs/manual references are exempt from token/PAN heuristics.
+PAN checking covers Luhn-valid bounded 13–19 contiguous digits or four-digit
+space/hyphen groups with a final 1–4 digits, using Visa (13/16/19), Mastercard
+(16), Amex (15), Discover (16/19), JCB (16–19), Diners (14) and their documented
+IIN ranges in `src/purchase-records.mjs`. Arbitrary order-number separators are
+never collapsed. These checks cannot recognize every secret/address.
+
+Create, update and completion UUIDs belong to distinct operations. Begin-completion
+persists completion_idempotency_key before the one allowed external send; copying
+the key after a restart never authorises a replay. Purchase/preflight clocks cannot
+precede recorded history, and checked-at cannot be future-dated. Seller display
+labels may differ from shop domain; grouped candidates need the same recorded
+seller and the agent separately verifies their exact shared domain.

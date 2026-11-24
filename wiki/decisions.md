@@ -10,7 +10,8 @@
   flag-gated module.
 - 2026-11-06 — CLI binary named `wants` (package stays
   `openclaw-shopping`): short, matches product language, cannot be
-  confused with Shopify's `shop`, implies no checkout behaviour.
+  confused with Shopify's `shop`; wants records local procedure while Shop
+  performs live purchase actions.
 - 2026-11-06 — One canonical symlink-resolved store identity
   (realpath parent + final component / dangling-link chain) used for
   open, backup names, sidecars, lifecycle lock and delete-all.
@@ -36,7 +37,7 @@
 - 2026-11-06 — Duplicate policy: `item add` always creates, never
   merges; warns (`possible_duplicate`) on same link or same
   list+title+model versus an active item.
-- 2026-11-06 — Reopen always clears purchase fields: every
+- 2026-11-06 — Foundation manual-only reopen clears purchase fields: every
   transition into `active` nulls `purchase_*` (DB CHECK backstop),
   including purchase -> archive -> reopen.
 - 2026-11-06 — Delete-all never opens the DB (paths + lifecycle lock
@@ -49,3 +50,38 @@
   list (leaks deleted names forever).
 - 2026-11-06 — Import into an empty store only; IDs preserved (no
   remapping), so a self-colliding export file is invalid input.
+
+- 2026-11-14 — Purchase procedure is durable local state; remote truth stays
+  with Shop. The agent must fetch fresh exact options/terms, show disclosures,
+  obtain explicit consent and copy the full offered instrument transiently.
+  Local guards cannot prove those actions occurred. No unattended buying or
+  browser/spend-request fallback is introduced.
+- 2026-11-14 — One attempt/approval/completion describes one merchant checkout,
+  with fixed item/candidate member lines and unique open memberships. Candidate
+  seller display labels may differ from the exact Shop domain; agent verification
+  establishes the domain, and grouping requires the same recorded seller.
+- 2026-11-14 — Approval binds canonical safe terms, private terms digest, selected
+  instrument display and currency mismatch acknowledgement for 15 minutes. Any
+  local checkout update voids it, including identical values. Separate UUIDs are
+  persisted before create/update/completion. An attempted state in a later process
+  never authorises another completion; a crash before sending intentionally
+  leaves conservative uncertainty too.
+- 2026-11-14 — Unknown outcomes stay unresolved, never safe failures. Only
+  completed+order for the attached checkout confirms; get confirmation requires
+  a recorded user-requested read. A synchronous typed complete-call refusal
+  can close attempted failed/expired; later reads cannot. Explicit warned closure
+  abandons unresolved while retaining was_unresolved and acknowledgement history.
+- 2026-11-14 — Confirmation atomically records exact order references for all
+  members, purchases them, stops active/paused watches and supersedes pending
+  alert/failing notices. Checkout paid totals are shared checkout totals, never
+  invented per-item allocations. Provider-confirmed reopen/reversal is deferred.
+- 2026-11-14 — Purchases use safe integer minor units and verified ISO exponents;
+  research retains its shipped 2dp format. Unsupported exact catalog precision
+  blocks purchase preparation with manual guidance. Firm maximums have no override
+  and grouped budgets require returned attributable totals, never allocation/FX.
+- 2026-11-14 — Typed minimal records replace raw response storage. Full addresses
+  and instruments remain transient; private provider links remain exact and
+  exportable. Import preserves original approvals, validates event/proof history
+  and rebuilds locks rather than trusting open flags. Existing manual/reserved
+  records gain no invented provider proof. Restoring pre-v4 backups or delete-all
+  loses later guards/recovery history and is never a recovery-buy shortcut.

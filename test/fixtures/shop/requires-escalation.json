@@ -1,0 +1,115 @@
+{
+  "ok": true,
+  "data": {
+    "checkout": {
+      "id": "checkout-Coat",
+      "status": "requires_escalation",
+      "currency": "GBP",
+      "continue_url": "https://fixture.example/checkout?access_token=PRIVATE_LINK_SENTINEL&x=1",
+      "line_items": [
+        {
+          "id": "line-Coat",
+          "item": {
+            "id": "variant-1",
+            "product_id": "product-1",
+            "price": 2000,
+            "selected_options": [
+              {
+                "name": "Size",
+                "label": "M"
+              }
+            ]
+          },
+          "quantity": 1,
+          "totals": [
+            {
+              "type": "total",
+              "amount": 2000
+            }
+          ]
+        }
+      ],
+      "totals": [
+        {
+          "type": "subtotal",
+          "amount": 2000
+        },
+        {
+          "type": "delivery",
+          "amount": 0
+        },
+        {
+          "type": "total",
+          "amount": 2000
+        }
+      ],
+      "fulfillment": {
+        "methods": [
+          {
+            "id": "shipping",
+            "type": "shipping",
+            "line_item_ids": [
+              "line-Coat"
+            ],
+            "destinations": [
+              {
+                "id": "saved-home",
+                "type": "shipping_address",
+                "first_name": "Fixture",
+                "last_name": "Buyer",
+                "street_address": "7 Synthetic Address Sentinel Lane",
+                "address_locality": "Testville",
+                "postal_code": "SW1A 0AA",
+                "address_country": "GB"
+              }
+            ],
+            "selected_destination_id": "saved-home",
+            "groups": [
+              {
+                "id": "group-1",
+                "selected_option_id": "standard",
+                "options": [
+                  {
+                    "id": "standard",
+                    "title": "Standard",
+                    "delivery_date": "2026-11-20",
+                    "totals": [
+                      {
+                        "type": "total",
+                        "amount": 0
+                      }
+                    ]
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "payment": {
+        "instruments": [
+          {
+            "id": "fixture-instrument",
+            "handler_id": "dev.fixture.pay",
+            "type": "card",
+            "display": {
+              "brand": "Visa",
+              "last_digits": "1234",
+              "description": "Chosen fixture card"
+            },
+            "credential": {
+              "type": "fixture",
+              "token": "PRIVATE_INSTRUMENT_SENTINEL"
+            }
+          }
+        ]
+      },
+      "messages": [
+        {
+          "type": "info",
+          "content": "Fixture checkout review; delivery established only by this response."
+        }
+      ]
+    }
+  }
+}

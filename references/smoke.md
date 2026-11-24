@@ -72,3 +72,41 @@ high target (so a real offer should match). Check that:
 ## Cleanup
 
 Delete the scratch workspace and its store file when finished.
+
+## Optional: Shop purchase assistance (manual only, not a gate)
+
+Use a scratch store and the procedure in [purchase.md](purchase.md). No account
+read or mutation runs in the test suite. These are manual capability discovery
+steps only:
+
+```sh
+shop tools
+shop catalog get --schema
+shop checkout create --schema
+shop checkout get --schema
+shop checkout update --schema
+shop checkout complete --help
+```
+
+Before any real checkout creation, request preparation explicitly, establish
+country and currency separately, verify exact selected-option stock, refresh
+through candidate history and reserve locally. Confirm that missing/old tools
+use manual-buy guidance and auth_required pauses only purchase work. Verify the
+actual returned terms profile against the private digest helper; unsupported
+shapes go to the merchant review link, never improvised completion.
+
+A real purchase is optional and requires a separate explicit user approval of
+all current terms and one exact offered instrument. “Ok” is insufficient. Stop
+before complete unless that approval has actually been given. Use private
+stdin/@FILE arguments, persist begin-completion first, and send exactly once.
+Only completed plus order is confirmation. Escalation opens the complete returned
+continue_url without asserting purchase. A lost response is unknown, never a
+reason to try again. Do not fabricate crash/payment failures with a real order;
+those are covered by the synthetic workflow tests. Check that confirmation stops
+watches and removes all members from outstanding views. Never publish private
+checkout/order links, account addresses or instrument objects as smoke evidence.
+
+Before scratch cleanup or restoring an older backup, inspect open/attempted/
+unresolved history and warn that deletion loses recovery and duplicate-charge
+protections. Deletion never cancels an order. No screenshot, recording, live
+signed-in smoke or real purchase is a release requirement.

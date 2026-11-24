@@ -1,3 +1,4 @@
+import { purchaseCollectionCounts } from "./purchase-transfer.mjs";
 import fs from "node:fs";
 import * as commands from "./commands.mjs";
 import { CliError, EXIT_CODES } from "./errors.mjs";
@@ -44,7 +45,7 @@ export const COMMANDS = [
   { name: "item move", summary: "Move an item to another list", positionals: ["item-ref"], flags: { to: V }, requiredFlags: ["to"] },
   { name: "item archive", summary: "Archive an item", positionals: ["item-ref"], flags: {} },
   { name: "item reopen", summary: "Reopen an archived or purchased item (clears purchase fields)", positionals: ["item-ref"], flags: {} },
-  { name: "item purchase", summary: "Record a purchase made elsewhere", positionals: ["item-ref"], flags: { date: V, price: V, currency: V, where: V } },
+  { name: "item purchase", summary: "Record a purchase made elsewhere", positionals: ["item-ref"], flags: { date: V, price: V, currency: V, where: V, "order-ref": V } },
   { name: "item remove", summary: "Permanently delete one item", positionals: ["item-ref"], flags: {} },
   {
     name: "candidate add", summary: "Record a candidate offer for an item (re-recording the same seller, link, variant and condition updates it)", positionals: ["item-ref"],
@@ -103,6 +104,21 @@ export const COMMANDS = [
   { name: "watch notifications", summary: "List watch notifications (default: the delivery queue)", positionals: [], flags: { status: V, watch: V } },
   { name: "watch confirm-delivery", summary: "Confirm a notification was delivered", positionals: ["notification-id"], flags: {} },
   { name: "watch fail-delivery", summary: "Record that a notification delivery failed", positionals: ["notification-id"], flags: {} },
+  {"name": "purchase prepare", "summary": "Record purchase prepare locally", "positionals": ["item-ref"], "flags": {"candidate": "value", "shop": "value", "product-id": "value", "variant-id": "value", "option": "multi", "quantity": "value", "price-minor": "value", "delivery-minor": "value", "total-minor": "value", "currency": "value", "country": "value", "checked-at": "value", "observation-id": "value", "idempotency-key": "value", "line": "multi", "checkout-id": "value", "continue-url": "value", "mode": "value"}, "requiredFlags": ["candidate", "shop", "product-id", "variant-id", "price-minor", "currency", "country", "checked-at"]},
+  {"name": "purchase show", "summary": "Record purchase show locally", "positionals": ["attempt-ref"], "flags": {}, "requiredFlags": []},
+  {"name": "purchase list", "summary": "Record purchase list locally", "positionals": ["item-ref"], "flags": {"state": "value"}, "requiredFlags": []},
+  {"name": "purchase update", "summary": "Record purchase update locally", "positionals": ["attempt-ref"], "flags": {"checkout-id": "value", "continue-url": "value", "provider-status": "value", "mode": "value", "price-minor": "value", "delivery-minor": "value", "total-minor": "value", "currency": "value", "address-id": "value", "address-label": "value", "delivery-option-id": "value", "delivery-option-label": "value", "delivery-date": "value", "private-terms-digest": "value", "idempotency-key": "value", "clear-delivery": "bool", "clear-address": "bool", "line-update": "multi"}, "requiredFlags": []},
+  {"name": "purchase preflight", "summary": "Record purchase preflight locally", "positionals": ["item-ref"], "flags": {"candidate": "value", "status": "value", "reason": "value", "checked-at": "value"}, "requiredFlags": ["candidate", "status", "checked-at"]},
+  {"name": "purchase note", "summary": "Record purchase note locally", "positionals": ["attempt-ref"], "flags": {"note": "value", "checked-at": "value", "provider-status": "value", "error-category": "value", "user-requested": "bool"}, "requiredFlags": ["note"]},
+  {"name": "purchase abandon", "summary": "Record purchase abandon locally", "positionals": ["attempt-ref"], "flags": {"reason": "value"}, "requiredFlags": ["reason"]},
+  {"name": "purchase expire", "summary": "Record purchase expire locally", "positionals": ["attempt-ref"], "flags": {"reason": "value", "evidence-category": "value", "provider-error-code": "value"}, "requiredFlags": ["reason"]},
+  {"name": "purchase fail", "summary": "Record purchase fail locally", "positionals": ["attempt-ref"], "flags": {"reason": "value", "evidence-category": "value", "provider-error-code": "value"}, "requiredFlags": ["reason"]},
+  {"name": "purchase approve", "summary": "Record purchase approve locally", "positionals": ["attempt-ref"], "flags": {"utterance": "value", "instrument-brand": "value", "instrument-last-digits": "value", "instrument-description": "value", "acknowledge-currency-mismatch": "bool"}, "requiredFlags": ["utterance"]},
+  {"name": "purchase void-approval", "summary": "Record purchase void-approval locally", "positionals": ["attempt-ref"], "flags": {"reason": "value"}, "requiredFlags": ["reason"]},
+  {"name": "purchase begin-completion", "summary": "Record purchase begin-completion locally", "positionals": ["attempt-ref"], "flags": {"checkout-id": "value", "provider-status": "value", "terms-digest": "value", "idempotency-key": "value"}, "requiredFlags": ["checkout-id", "provider-status", "terms-digest"]},
+  {"name": "purchase confirm", "summary": "Record purchase confirm locally", "positionals": ["attempt-ref"], "flags": {"checkout-id": "value", "provider-status": "value", "order-id": "value", "source": "value", "paid-total-minor": "value", "currency": "value", "permalink-url": "value", "user-requested": "bool"}, "requiredFlags": ["checkout-id", "provider-status", "order-id", "source"]},
+  {"name": "purchase mark-unresolved", "summary": "Record purchase mark-unresolved locally", "positionals": ["attempt-ref"], "flags": {"reason": "value"}, "requiredFlags": ["reason"]},
+  {"name": "purchase close-unresolved", "summary": "Record purchase close-unresolved locally", "positionals": ["attempt-ref"], "flags": {"reason": "value", "utterance": "value", "accept-duplicate-risk": "bool"}, "requiredFlags": ["reason", "utterance"]},
   { name: "export", summary: "Export the whole store as versioned JSON", positionals: [], flags: { out: V } },
   { name: "import", summary: "Import an export into an empty store (path or - for stdin)", positionals: ["path"], flags: {} },
   { name: "delete-all", summary: "Delete the whole store (requires --confirm-delete-all)", positionals: [], flags: { "confirm-delete-all": B } },
@@ -148,6 +164,21 @@ const HANDLERS = {
   "watch notifications": watches.watchNotifications,
   "watch confirm-delivery": watches.watchConfirmDelivery,
   "watch fail-delivery": watches.watchFailDelivery,
+  "purchase prepare": commands.purchasePrepare,
+  "purchase show": commands.purchaseShow,
+  "purchase list": commands.purchaseList,
+  "purchase update": commands.purchaseUpdate,
+  "purchase preflight": commands.purchasePreflight,
+  "purchase note": commands.purchaseNote,
+  "purchase abandon": commands.purchaseAbandon,
+  "purchase expire": commands.purchaseExpire,
+  "purchase fail": commands.purchaseFail,
+  "purchase approve": commands.purchaseApprove,
+  "purchase void-approval": commands.purchaseVoidApproval,
+  "purchase begin-completion": commands.purchaseBeginCompletion,
+  "purchase confirm": commands.purchaseConfirm,
+  "purchase mark-unresolved": commands.purchaseMarkUnresolved,
+  "purchase close-unresolved": commands.purchaseCloseUnresolved,
   info: commands.info,
   export: exportCommand,
   import: importCommand,
@@ -300,13 +331,14 @@ function exportCommand(ctx, { flags }) {
   const doc = exportStore(ctx);
   if (flags.out !== undefined) {
     try {
-      fs.writeFileSync(flags.out, `${JSON.stringify(doc, null, 2)}\n`, { flag: "wx" });
+      fs.writeFileSync(flags.out, `${JSON.stringify(doc, null, 2)}\n`, { flag: "wx", mode: 0o600 });
     } catch (e) {
       if (e.code === "EEXIST") throw new CliError("output_exists", `output file already exists: ${flags.out}`);
       throw new CliError("io_error", `cannot write export to ${flags.out}: ${e.message}`);
     }
     const counts = { lists: doc.data.lists.length, items: doc.data.items.length };
     for (const t of ["candidate_offers", "decisions", "watches", "watch_check_runs", "watch_observations", "watch_notifications", "watch_notification_offers", "order_references", "todero_mappings"]) counts[t] = (doc.data[t] || []).length;
+    Object.assign(counts,purchaseCollectionCounts(doc.data));
     return { data: { path: flags.out, counts } };
   }
   return { data: doc };
@@ -341,7 +373,8 @@ function makeNow(env) {
       return () => fixed;
     }
   }
-  return () => new Date().toISOString();
+  const fixed = new Date().toISOString();
+  return () => fixed;
 }
 
 export async function main(argv, env = process.env) {
@@ -365,7 +398,7 @@ export async function main(argv, env = process.env) {
     }
     const found = findCommand(args);
     if (!found) {
-      throw new CliError("unknown_command", `unknown command: ${args.join(" ")}`);
+      throw new CliError("unknown_command", "unknown command; use wants help");
     }
     const { spec, rest } = found;
     if (spec.name === "--version") {

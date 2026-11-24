@@ -100,3 +100,24 @@ export function resolveCandidateRef(db, ref) {
   }
   throw new CliError("not_found", `candidate not found: ${ref}`);
 }
+
+// Preserve foundation title matching without reflecting a mistyped secret.
+export function resolvePurchaseItemRef(db,ref) {
+  try { return resolveItemRef(db,ref); }
+  catch (e) {
+    if (e instanceof CliError && ['not_found','ambiguous'].includes(e.code)) e.message=`purchase item reference ${e.code==='not_found'?'not found':'is ambiguous'}`;
+    throw e;
+  }
+}
+export function resolveAttemptRef(db, ref) {
+  const s=String(ref??'');
+  if (isUlid(s)) {
+    const a=db.prepare('SELECT * FROM purchase_attempts WHERE id=?').get(s.toUpperCase());
+    if (a) return a;
+    throw new CliError('not_found','purchase attempt not found');
+  }
+  const item=resolvePurchaseItemRef(db,ref);
+  const a=db.prepare('SELECT a.* FROM purchase_attempts a JOIN purchase_attempt_lines l ON l.attempt_id=a.id WHERE l.item_id=? AND l.open=1').get(item.id);
+  if (!a) throw new CliError('not_found','item has no open purchase attempt; use purchase list for history');
+  return a;
+}
