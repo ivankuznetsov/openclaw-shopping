@@ -9,6 +9,7 @@ import { mapSqliteError } from "./store.mjs";
 import {
   canonicalTimestamp, invalid, nameCi, optionalText, validateCurrency, validateDate, validateEnum, validateMoney, validateName, validateQuantity, validateTimestamp,
 } from "./validate.mjs";
+import { materialiseConfirmedOrder } from "./orders.mjs";
 
 export function requirementsFor(db, itemId) {
   const byKind = { must: [], prefer: [], avoid: [] };
@@ -448,6 +449,7 @@ export function info(ctx) {
   const candidates = ctx.db.prepare("SELECT COUNT(*) AS c FROM candidate_offers").get().c;
   const decisions = ctx.db.prepare("SELECT COUNT(*) AS c FROM decisions").get().c;
   const purchaseCounts=Object.fromEntries(['purchase_attempts','purchase_approvals','purchase_attempt_events','order_references'].map(t=>[t,ctx.db.prepare(`SELECT COUNT(*) AS n FROM ${t}`).get().n]));
+  const orderCounts={orders:ctx.db.prepare("SELECT COUNT(*) AS n FROM orders").get().n,open_orders:ctx.db.prepare("SELECT COUNT(*) AS n FROM orders WHERE status NOT IN ('delivered','cancelled') AND disposition IS NULL").get().n};
   const purchaseStates=Object.fromEntries(PURCHASE_STATES.map(state=>[state,ctx.db.prepare('SELECT COUNT(*) AS n FROM purchase_attempts WHERE state=?').get(state).n]));
   const versionRow = ctx.db.prepare("PRAGMA user_version").get();
   return {
@@ -455,7 +457,7 @@ export function info(ctx) {
       db_path: ctx.dbPath,
       schema_version: versionRow.user_version,
       default_list_id: def.id,
-      counts: { lists, items, active_items: active, candidates, decisions, ...purchaseCounts },
+      counts: { lists, items, active_items: active, candidates, decisions, ...purchaseCounts, ...orderCounts },
       purchase_states: purchaseStates,
     },
   };
@@ -1490,6 +1492,7 @@ export function purchaseConfirm(ctx,{positionals,flags}) {
       insertPurchaseRow(ctx.db,'order_references',{id:ctx.idgen(),item_id:l.item_id,provider:'shop',order_ref:order,status:'confirmed',placed_at:ts,notes:null,created_at:ts,updated_at:ts,attempt_id:a.id,checkout_id:a.checkout_id,shop:a.shop,paid_total_minor:total,currency,permalink_url:flags['permalink-url']??null,confirmation_source:source});
       ctx.db.prepare("UPDATE items SET status='purchased',purchase_date=?,purchase_amount=NULL,purchase_currency=NULL,purchase_where=?,purchase_order_ref=NULL,updated_at=? WHERE id=?").run(ts.slice(0,10),a.shop,ts,l.item_id);
     }
+    materialiseConfirmedOrder(ctx,{attempt:a,orderRef:order,paidTotalMinor:total,currency,permalinkUrl:flags['permalink-url']??null});
     patchPurchaseRow(ctx.db,'purchase_attempts',a.id,{state:'confirmed',confirmed_at:ts,updated_at:ts});
     ctx.db.prepare('UPDATE purchase_attempt_lines SET open=0 WHERE attempt_id=?').run(a.id);
     recordAttemptEvent(ctx,a,'confirmed',{new_state:'confirmed',provider_status:'completed',checked_at:source==='get'?ts:null,user_requested:source==='get'?1:0});
