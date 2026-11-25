@@ -382,6 +382,87 @@ fails with `invalid_input`; an `expired` notice can be confirmed
 from `pending` or `undelivered` (the same notice retried, never
 duplicated).
 
+## Orders
+
+After-purchase tracking records live in `orders` (schema v5), one row
+per tracked order, created automatically by `purchase confirm` for
+provider orders or by `order add` for manual records. An unresolved
+checkout never creates one. The order view has stable keys with
+explicit nulls: `id`, `source` (`provider`/`manual`),
+`manually_tracked`, `provider`, `retailer`, `order_ref`,
+`order_reference_id`, `item_id`, `item_title`, `carrier`,
+`tracking_number`, `tracking_link`, `tracking_link_out`, `items`
+(plain-text `{text, status}` entries; no quantity/unit/variant
+fields), `ordered_at`, `status` (`placed`, `shipped`,
+`partially_shipped`, `partially_delivered`, `delivered`,
+`cancelled`), `disposition` (`returned`/`kept`/null), `amount_paid`
+(`{amount, currency}` or null), `delivery_estimate` and
+`return_deadline` (`YYYY-MM-DD` dates), `delivery_estimate_text`,
+`estimate_source`, `estimate_checked_at`, `return_deadline_source`,
+`links` grouped by kind (`product`, `retailer_order`, `returns`,
+`manufacturer`, `warranty_registration`), `polling`
+(`enabled`, `enabled_at`, `next_poll_at`, `last_checked_at`,
+`stop_reason`, `destination`), the pending `reminder` or null,
+`delivered_at`, `cancelled_at`, `in_history`, `last_check`,
+`tracking_state`, and `availability_notes`. Dates are day-granular
+UTC; check and reminder times are ISO instants. `in_history` is
+derived: cancelled, returned, or delivered and (past a known return
+deadline, or 30 days after delivery with no known deadline). Links
+are shown as stored and never re-checked; every stored URL is
+absolute http/https without embedded credentials, enforced at
+intake. No command accepts address or payment fields, and free text
+passes the shared card/credential guard.
+
+| Command | Purpose |
+| --- | --- |
+| order add | Manual record: `--retailer` (required) plus at least one of `--order-ref`, `--tracking-number`, `--item` (repeatable), `--items-text`. Optional `--provider` (record stays `source: manual`), `--carrier`, `--tracking-link`, `--ordered-at` (date or instant; dates stored at `T00:00:00.000Z`), `--status`, `--amount`+`--currency`, `--return-deadline`, `--delivery-estimate`, `--item-ref`, repeatable `--link kind=url` with `--link-source`. Same non-`manual` provider+order-ref, or same retailer+tracking-number on an open order, merges in place (`created:false`); a second-key collision with a different order is `invalid_input` naming it. |
+| order list | `--status open` (default), `history`, `all`, or a lifecycle status; `--item <ref>` filters. Open first, then newest. |
+| order show | One order by ULID, exact order reference, exact tracking number, or linked item (open orders first; ambiguity returns candidate summaries). |
+| order edit | Patch semantics with `--clear-*` partners (contradictory pairs refused). `--status` is the user-correction path out of delivered/cancelled (clears the matching stamp, never restarts polling). Deadline changes report `reminder_rescheduled`; clearing a deadline cancels an offset reminder and reports `reminder_cancelled`. |
+| order mark-returned | Sets the `returned` disposition marker (record-keeping only), stops polling, cancels any pending reminder; idempotent. |
+| order mark-kept | Sets the `kept` disposition marker (record-keeping only), stops polling, cancels any pending reminder; idempotent. |
+| order remove | Deletes the order and its children; the linked item and purchase `order_references` row are untouched. Removing the item instead retains the order with nulled links. |
+| order record-check | Records one strict `openclaw-shopping-order-check` document (see `references/order-check-format.md`); `--scheduled` marks automation-tick checks, the only ones that can queue notifications. Returns `{order, check, changes, notification, reminder_rescheduled, reminder_cancelled}`. |
+| order start-polling | Per-order opt-in at ~6h cadence; `--destination` stores the alert destination. Refused for delivered/cancelled/returned/kept. Nothing enables polling implicitly. |
+| order stop-polling | Stops polling (`stop_reason: user`) and supersedes pending notifications; idempotent. |
+| order due | Applies stop rules (delivered, cancelled, estimate + 14 days, 30 days without an estimate since `poll_enabled_at`, disposition), returns due orders, `stopped` ids, and `reminders_due`. |
+| order notifications | Default: the delivery queue (pending plus undelivered retries). `--status`, `--order` filters. Payloads carry ready-to-send `text` and `destination`. |
+| order confirm-delivery | Confirms from `pending` or `undelivered`; re-verifies destination and polling inside the transaction. Delivered/cancelled kinds stay confirmable after their own automatic poll stop (matching `stop_reason`); a stale notice is superseded and refused. |
+| order fail-delivery | Marks a pending notice `undelivered` for one retry per tick. |
+| order reminder-add | The only reminder creation path. `--destination` (required) is stored on the reminder. Default offset mode: 3 days before the deadline at 09:00 UTC (`--offset-days` to change; needs a known deadline, clamps to now with `due_immediately` when already past); `--at <instant>` is explicit mode. One pending reminder per order. Returns the reminder plus `schedule.name` (`openclaw-shopping return reminder <id>`). |
+| order reminder-list | Default pending, by `fire_at`; `--status`, `--order` filters. |
+| order reminder-show | One reminder with freshly rendered text (inspection only; delivery must claim first). |
+| order reminder-cancel | Cancels a pending reminder; idempotent; returns the schedule name to remove. |
+| order reminder-claim | Atomic pre-send claim: pending + due + eligible order transitions to `claimed` and returns `text`, `destination`, `idempotency_key`. Otherwise `claimed:false` with a reason and nothing is sent. |
+| order reminder-sent | Acknowledges `claimed` → `sent`; already-sent reports `changed:false`; pending/cancelled are refused. |
+| order reminder-reclaim | Returns a `claimed` reminder older than one tick cadence (6h) to `pending` when no send landed. Ambiguous outcomes stay `claimed` until re-acknowledged or reclaimed; no exactly-once delivery is claimed. |
+
+Reminder text is rendered by the CLI from current order fields:
+item text, order reference, retailer, return deadline, and the
+returns link when one is stored. Offset reminders reschedule when
+the deadline moves; explicit reminders do not. See
+`references/orders.md` for the agent procedure.
+
+Store, WAL/SHM, migration-backup, and export files are created
+owner-only (`0600`) under a data directory created `0700` by the
+tool; a pre-existing user-chosen parent directory is never chmodded,
+but files created inside it via `--db`/`--out` are still `0600`.
+
+## Schema v5 migration
+
+Opening a v4 store migrates it to schema 5 automatically (with the
+usual pre-migration backup): additive `orders`, `order_items`,
+`order_links`, `order_notifications`, and `order_reminders` tables.
+Existing `order_references` backfill one `orders` row per distinct
+non-null `(provider, order_ref)` group (earliest reference linked;
+one row per reference when `order_ref` is null; legacy null fields
+become provider/retailer `unknown`). Estimates, deadlines, and
+carriers start null — nothing is invented. Exports before v5
+materialize the same backfill on import; at v5 an intentionally
+removed order stays removed. Order data is never part of any Todero
+sync shape: `todero_mappings.local_entity_type` stays
+`('list','item')`.
+
 ## Lifecycle
 
 Status moves `active -> purchased` or `active -> archived`;
@@ -435,7 +516,7 @@ warning.
 
 `export` produces a versioned JSON document
 (`{"format":"openclaw-shopping-export","format_version":1,
-"schema_version":4,"exported_at":...,"data":{...}}`) containing every
+"schema_version":5,"exported_at":...,"data":{...}}`) containing every
 entity: lists, items (including `chosen_candidate_id`), candidates in
 storage form (the candidate view without the computed
 `delivered_total`, with `evidence`, points, and `history`), decisions
@@ -443,7 +524,7 @@ in insertion order (the order that carries latest-wins timestamp
 ties — never reorder them), watches with their check runs,
 observations, notifications, and notification offers in the
 `watch_check_runs`, `watch_observations`, `watch_notifications`, and
-`watch_notification_offers` arrays, typed order_references and reserved todero_mappings arrays. Purchase attempts
+`watch_notification_offers` arrays, typed order_references, orders (with nested items/links) plus order_notifications and order_reminders arrays, and reserved todero_mappings arrays. Purchase attempts
 include nested lines/approvals/events (original history order breaks equal-clock
 ties); computed expiry/current flags and line open flags are excluded. Locks are
 reconstructed from state on import. Export validates the document with the
@@ -536,8 +617,10 @@ real watch needs are simply never due.
 
 ## Not in this version
 
-Order tracking, returns/refunds, confirmed-purchase reversal and account/Todero
-sync remain deferred. Purchase commands record local procedure only; live
+Receipt-email import, return/refund execution, warranty expiry
+tracking, confirmed-purchase reversal and account/Todero sync remain
+deferred (order details are excluded from Todero sync; returned/kept
+are record-keeping markers only). Purchase commands record local procedure only; live
 Shop calls belong to the agent workflow in `references/purchase.md`. Price-watch checks and
 product research happen in the agent workflow (see `SKILL.md` and
 `references/research.md`) — the CLI itself makes no network calls

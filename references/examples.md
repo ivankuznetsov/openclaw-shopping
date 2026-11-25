@@ -97,6 +97,27 @@ wants --db fresh-store.sqlite3 import shopping-export.json
 wants --db fresh-store.sqlite3 item list
 ```
 
+## 11. Manual order record with tracking number and a return reminder
+
+```sh
+wants order add --retailer Amazon --tracking-number TBA123456789 --carrier Amazon --item "Sony WH-1000XM5 headphones" --return-deadline 2026-02-01
+wants order show TBA123456789
+wants order reminder-add TBA123456789 --destination "this conversation"
+wants order reminder-list
+```
+
+## 12. Order status question with an on-demand refresh
+
+The check document echoes the stored order reference exactly; the
+agent relays the returned `changes` and `availability_notes`.
+
+```sh
+wants order add --retailer "Sound Shop" --provider shop --order-ref "SS-1001" --item "Sony earbuds"
+wants order record-check "SS-1001" --input-json '{"format":"openclaw-shopping-order-check","format_version":1,"outcome":"ok","source":"shop","order":{"order_ref":"SS-1001","status":"shipped","delivery_estimate":"2026-01-10"}}'
+wants order show "SS-1001"
+wants order list
+```
+
 ## Purchase assistance
 
 The complete synthetic local purchase recording example, including explicit

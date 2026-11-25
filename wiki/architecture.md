@@ -145,3 +145,18 @@ refusal guards and CLI currency-exponent validation. A real-clock purchase
 prepare/approve/begin/confirm/export/delete/import test covers restorable history.
 Installed purchase digest recipes resolve helpers from `WANTS_SKILL_DIR`, the
 absolute directory containing the loaded skill, including symlink installations.
+
+- `src/orders.mjs` — after-purchase tracking (schema v5): durable
+  `orders` records (separate from purchase-confirmation
+  `order_references`) with plain-text items, typed links, a
+  latest-check summary on the order row (no check-history table),
+  strict `openclaw-shopping-order-check` recording with identifier
+  binding, per-order ~6h polling with stop rules, deduplicated
+  change notifications through the two-phase delivery handoff, and
+  request-only return-deadline reminders with an atomic pre-send
+  claim. `purchase confirm` materialises the order row in its
+  transaction. `src/order-records.mjs` holds shared enums and the
+  derived history rule; `src/order-transfer.mjs` holds the export
+  storage form, typed document validation, import, and the pre-v5
+  backfill shared with the v5 migration. The CLI stays network-free;
+  the agent performs each live check per `references/orders.md`.
