@@ -120,6 +120,24 @@ export function validateTimestamp(value, label = "timestamp") {
   return canonical;
 }
 
+export function validateNonNegativeInt(value, label = "value") {
+  let n;
+  if (typeof value === "number") n = value;
+  else if (typeof value === "string" && /^\d+$/.test(value.trim())) n = Number(value.trim());
+  else invalid(`${label} must be a non-negative integer`);
+  if (!Number.isInteger(n) || n < 0) invalid(`${label} must be a non-negative integer`);
+  return n;
+}
+
+// Shared order URL rule: parseable absolute http/https, no credentials.
+export function validateHttpUrl(value, label = "url") {
+  if (typeof value !== "string" || !value.trim() || value.length > 8192) invalid(`${label} must be an HTTP(S) URL`);
+  let u;
+  try { u = new URL(value); } catch { invalid(`${label} must be an HTTP(S) URL`); }
+  if (!["http:", "https:"].includes(u.protocol) || u.username || u.password) invalid(`${label} must be an HTTP(S) URL without embedded credentials`);
+  return value;
+}
+
 export const CONDITIONS = ["new", "used", "refurbished", "open-box"];
 export const FREQUENCIES = ["6h", "12h", "daily", "weekly"];
 export const FREQUENCY_SECONDS = { "6h": 21600, "12h": 43200, daily: 86400, weekly: 604800 };

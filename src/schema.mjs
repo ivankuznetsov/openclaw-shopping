@@ -1,8 +1,10 @@
 import { CliError } from "./errors.mjs";
 import { createIdGenerator } from "./ids.mjs";
-import { canonicalTimestamp } from "./validate.mjs";
+import { catalogMinorText } from "./money.mjs";
+import { ORDER_STATUSES } from "./order-records.mjs";
+import { canonicalTimestamp, nameCi } from "./validate.mjs";
 
-export const CURRENT_SCHEMA_VERSION = 4;
+export const CURRENT_SCHEMA_VERSION = 5;
 
 const V1_DDL = `
 CREATE TABLE lists (
@@ -417,6 +419,149 @@ CREATE INDEX purchase_events_attempt ON purchase_attempt_events(attempt_id,recor
 `);
 }
 
+function paidMinorToText(minor, currency) {
+  if (minor === null || minor === undefined || !currency) return null;
+  try { return catalogMinorText(minor, currency); } catch { return null; }
+}
+
+// Grouping shared by the v5 backfill: one order per distinct non-null
+// (provider, order_ref); one per reference when order_ref is NULL.
+export function groupOrderReferences(refs) {
+  const sorted = [...refs].sort((a, b) => {
+    const ca = String(a.created_at ?? ""); const cb = String(b.created_at ?? "");
+    if (ca !== cb) return ca < cb ? -1 : 1;
+    return String(a.id) < String(b.id) ? -1 : String(a.id) > String(b.id) ? 1 : 0;
+  });
+  const groups = [];
+  const byKey = new Map();
+  for (const r of sorted) {
+    const ref = r.order_ref === null || r.order_ref === undefined || String(r.order_ref) === "" ? null : String(r.order_ref);
+    if (ref === null) { groups.push([r]); continue; }
+    const provider = r.provider === null || r.provider === undefined || String(r.provider) === "" ? "unknown" : String(r.provider);
+    const key = JSON.stringify([provider, ref]);
+    if (!byKey.has(key)) { const g = []; byKey.set(key, g); groups.push(g); }
+    byKey.get(key).push(r);
+  }
+  return groups;
+}
+
+function upTo5(db) {
+  db.exec(`
+CREATE TABLE orders (
+  id TEXT PRIMARY KEY,
+  item_id TEXT REFERENCES items(id) ON DELETE SET NULL,
+  order_reference_id TEXT UNIQUE REFERENCES order_references(id) ON DELETE SET NULL,
+  source TEXT NOT NULL CHECK(source IN ('provider','manual')),
+  provider TEXT NOT NULL,
+  retailer TEXT NOT NULL,
+  retailer_ci TEXT NOT NULL,
+  order_ref TEXT,
+  carrier TEXT,
+  tracking_number TEXT,
+  tracking_link TEXT,
+  items_text TEXT,
+  ordered_at TEXT,
+  status TEXT NOT NULL DEFAULT 'placed' CHECK(status IN ('placed','shipped','partially_shipped','partially_delivered','delivered','cancelled')),
+  disposition TEXT CHECK(disposition IN ('returned','kept')),
+  disposition_at TEXT,
+  delivery_estimate TEXT,
+  delivery_estimate_text TEXT,
+  estimate_source TEXT,
+  estimate_checked_at TEXT,
+  return_deadline TEXT,
+  return_deadline_source TEXT CHECK(return_deadline_source IN ('provider','user')),
+  amount_paid TEXT,
+  amount_currency TEXT,
+  poll_enabled INTEGER NOT NULL DEFAULT 0 CHECK(poll_enabled IN (0,1)),
+  poll_enabled_at TEXT,
+  next_poll_at TEXT,
+  last_checked_at TEXT,
+  last_check_outcome TEXT CHECK(last_check_outcome IN ('ok','failed','auth_required','unsupported')),
+  last_check_source TEXT,
+  poll_stop_reason TEXT CHECK(poll_stop_reason IN ('delivered','cancelled','estimate_passed','no_estimate','returned','kept','user')),
+  notification_destination TEXT,
+  delivered_at TEXT,
+  cancelled_at TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  CHECK((amount_paid IS NULL) = (amount_currency IS NULL))
+);
+CREATE UNIQUE INDEX orders_provider_ref ON orders(provider, order_ref) WHERE order_ref IS NOT NULL AND provider <> 'manual';
+CREATE INDEX orders_retailer_tracking ON orders(retailer_ci, tracking_number) WHERE tracking_number IS NOT NULL;
+CREATE INDEX orders_item ON orders(item_id);
+CREATE TABLE order_items (
+  id TEXT PRIMARY KEY,
+  order_id TEXT NOT NULL REFERENCES orders(id) ON DELETE CASCADE,
+  text TEXT NOT NULL,
+  status TEXT CHECK(status IN ('placed','shipped','partially_shipped','partially_delivered','delivered','cancelled')),
+  position INTEGER NOT NULL,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  UNIQUE(order_id, position)
+);
+CREATE TABLE order_links (
+  id TEXT PRIMARY KEY,
+  order_id TEXT NOT NULL REFERENCES orders(id) ON DELETE CASCADE,
+  kind TEXT NOT NULL CHECK(kind IN ('product','retailer_order','returns','manufacturer','warranty_registration')),
+  url TEXT NOT NULL,
+  source TEXT NOT NULL CHECK(source IN ('provider','research','user')),
+  position INTEGER NOT NULL,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  UNIQUE(order_id, kind, url)
+);
+CREATE TABLE order_notifications (
+  id TEXT PRIMARY KEY,
+  order_id TEXT NOT NULL REFERENCES orders(id) ON DELETE CASCADE,
+  kind TEXT NOT NULL CHECK(kind IN ('shipped','estimate_moved','delivered','cancelled','return_deadline_changed')),
+  dedupe_key TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','delivered','undelivered','superseded')),
+  payload TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  delivered_at TEXT
+);
+CREATE INDEX order_notifications_order ON order_notifications(order_id, status);
+CREATE INDEX order_notifications_dedupe ON order_notifications(order_id, dedupe_key);
+CREATE TABLE order_reminders (
+  id TEXT PRIMARY KEY,
+  order_id TEXT NOT NULL REFERENCES orders(id) ON DELETE CASCADE,
+  mode TEXT NOT NULL CHECK(mode IN ('offset','explicit')),
+  offset_days INTEGER CHECK(offset_days IS NULL OR offset_days >= 0),
+  fire_at TEXT NOT NULL,
+  destination TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','claimed','sent','cancelled')),
+  claimed_at TEXT,
+  sent_at TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  CHECK((mode = 'offset') = (offset_days IS NOT NULL))
+);
+CREATE UNIQUE INDEX order_reminders_one_pending ON order_reminders(order_id) WHERE status = 'pending';
+`);
+  // Backfill confirmed provider orders; nothing is invented.
+  const idgen = createIdGenerator();
+  const refs = db.prepare("SELECT * FROM order_references").all();
+  const itemIds = new Set(db.prepare("SELECT id FROM items").all().map((r) => r.id));
+  const insert = db.prepare(`INSERT INTO orders(id,item_id,order_reference_id,source,provider,retailer,retailer_ci,order_ref,ordered_at,status,amount_paid,amount_currency,delivered_at,cancelled_at,created_at,updated_at)
+    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`);
+  for (const group of groupOrderReferences(refs)) {
+    const r = group[0];
+    const provider = r.provider === null || r.provider === undefined || String(r.provider) === "" ? "unknown" : String(r.provider);
+    const retailer = r.shop ? String(r.shop) : provider;
+    const status = ORDER_STATUSES.includes(r.status) ? r.status : "placed";
+    const orderedAt = canonicalTimestamp(r.placed_at) ?? canonicalTimestamp(r.created_at);
+    const amount = paidMinorToText(r.paid_total_minor, r.currency);
+    const ts = canonicalTimestamp(r.created_at) ?? orderedAt ?? new Date().toISOString();
+    insert.run(
+      idgen(), r.item_id && itemIds.has(r.item_id) ? r.item_id : null, r.id, "provider",
+      provider, retailer, nameCi(retailer),
+      r.order_ref === null || r.order_ref === undefined || String(r.order_ref) === "" ? null : String(r.order_ref),
+      orderedAt, status, amount, amount ? r.currency : null,
+      status === "delivered" ? orderedAt : null, status === "cancelled" ? orderedAt : null, ts, ts,
+    );
+  }
+}
+
 export const MIGRATIONS = [
   {
     to: 1,
@@ -437,4 +582,5 @@ export const MIGRATIONS = [
     },
   },
   { to: 4, up: upTo4 },
+  { to: 5, up: upTo5 },
 ];
