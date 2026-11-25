@@ -50,7 +50,9 @@ Key modules:
 - `src/money.mjs` — preserves research's canonical 2dp text arithmetic and
   adds exact currency-exponent-aware purchase conversion/comparison using the
   checked-in SIX ISO List One metadata in `src/currency-exponents.json`.
-  Unknown exponents/unrepresentable values fail; no rounding or FX.
+  Unknown exponents/unrepresentable values fail; no rounding or FX. Order
+  `amount_paid` uses exponent-aware text (2dp minimum, widened to the currency
+  exponent) on write, check, confirm, migration, backfill, and import.
 - `src/purchase-records.mjs` — shared field allowlists/validators, purchase
   state constants, shared event transition map and approval TTL, canonical
   safe-terms digest, original approval expiry,

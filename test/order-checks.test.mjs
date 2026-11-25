@@ -153,3 +153,39 @@ test("terminal notification survives automatic poll stop for confirm; user stop 
   ok(["order", "stop-polling", p.id], d);
   assert.equal(run(["order", "confirm-delivery", shipN.id], d).json.error.code, "invalid_input");
 });
+
+test("default notification queue hides notices for a superseded destination", () => {
+  const d = db();
+  const o = addOrder(d);
+  ok(["order", "start-polling", o.id, "--destination", "chat-1"], d);
+  ok(["order", "record-check", o.id, "--scheduled", "--input-json", check({ order_ref: "AUD-1", status: "shipped" })], d, "2026-11-02T10:00:00.000Z");
+  assert.ok(ok(["order", "notifications"], d).notifications.length >= 1);
+  ok(["order", "start-polling", o.id, "--destination", "chat-2"], d, "2026-11-02T11:00:00.000Z");
+  assert.deepEqual(ok(["order", "notifications"], d).notifications, []);
+  assert.ok(ok(["order", "notifications", "--status", "all"], d).notifications.length >= 1);
+});
+
+test("newer estimate supersedes an undelivered estimate notice", () => {
+  const d = db();
+  const o = addOrder(d);
+  ok(["order", "start-polling", o.id, "--destination", "chat-1"], d);
+  ok(["order", "record-check", o.id, "--scheduled", "--input-json", check({ order_ref: "AUD-1", delivery_estimate: "2026-11-10" })], d, "2026-11-02T10:00:00.000Z");
+  const first = ok(["order", "notifications", "--status", "all"], d).notifications.find((n) => n.kind === "estimate_moved");
+  assert.ok(first);
+  ok(["order", "fail-delivery", first.id], d);
+  ok(["order", "record-check", o.id, "--scheduled", "--input-json", check({ order_ref: "AUD-1", delivery_estimate: "2026-11-12" })], d, "2026-11-03T10:00:00.000Z");
+  const all = ok(["order", "notifications", "--status", "all"], d).notifications;
+  assert.equal(all.find((n) => n.id === first.id).status, "superseded");
+  assert.ok(all.some((n) => n.kind === "estimate_moved" && n.status === "pending" && n.id !== first.id));
+});
+
+test("check validates the effective retailer/tracking pair after a retailer change", () => {
+  const d = db();
+  const a = addOrder(d);
+  ok(["order", "add", "--retailer", "OtherShop", "--tracking-number", "TRK9"], d);
+  const r = run(["order", "record-check", a.id, "--input-json", check({ order_ref: "AUD-1", retailer: "OtherShop", tracking_number: "TRK9" })], d, "2026-11-02T10:00:00.000Z");
+  assert.equal(r.json.error.code, "invalid_input");
+  const shown = ok(["order", "show", a.id], d).order;
+  assert.equal(shown.retailer, "AudioStore");
+  assert.equal(shown.tracking_number, null);
+});

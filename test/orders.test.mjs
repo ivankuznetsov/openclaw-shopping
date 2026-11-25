@@ -156,6 +156,48 @@ test("order remove deletes only the order; item remove retains order with nulled
   assert.equal(run(["order", "show", a.id], d).json.error.code, "not_found");
 });
 
+test("add-merge reschedules reminders, then cancels reminder and polling on cancelled", () => {
+  const d = db();
+  const a = ok(["order", "add", "--retailer", "AudioStore", "--provider", "shop", "--order-ref", "M-9", "--return-deadline", "2026-12-01"], d).order;
+  const reminder = ok(["order", "reminder-add", a.id, "--destination", "chat-1"], d).reminder;
+  ok(["order", "start-polling", a.id, "--destination", "chat-1"], d);
+  const moved = ok(["order", "add", "--retailer", "AudioStore", "--provider", "shop", "--order-ref", "M-9", "--return-deadline", "2026-12-10"], d);
+  assert.equal(moved.created, false);
+  assert.equal(moved.reminder_rescheduled, true);
+  assert.equal(ok(["order", "reminder-show", reminder.id], d).reminder.fire_at, "2026-12-07T09:00:00.000Z");
+  const cancelled = ok(["order", "add", "--retailer", "AudioStore", "--provider", "shop", "--order-ref", "M-9", "--status", "cancelled"], d);
+  assert.equal(cancelled.reminder_cancelled, true);
+  assert.equal(cancelled.order.polling.enabled, false);
+  assert.equal(cancelled.order.polling.stop_reason, "cancelled");
+  assert.deepEqual(ok(["order", "reminder-list"], d).reminders, []);
+});
+
+test("add-merge keeps an explicitly supplied provider for later reference dedupe", () => {
+  const d = db();
+  const a = ok(["order", "add", "--retailer", "MegaStore", "--tracking-number", "TRK-P"], d).order;
+  assert.equal(a.provider, "manual");
+  const merged = ok(["order", "add", "--retailer", "MegaStore", "--tracking-number", "TRK-P", "--provider", "shop", "--order-ref", "O-P"], d);
+  assert.equal(merged.created, false);
+  assert.equal(merged.order.provider, "shop");
+  const again = ok(["order", "add", "--retailer", "MegaStore", "--provider", "shop", "--order-ref", "O-P"], d);
+  assert.equal(again.created, false);
+  assert.equal(again.order.id, a.id);
+});
+
+test("clear-delivery-estimate clears text, source and checked-at too", () => {
+  const d = db();
+  const a = ok(["order", "add", "--retailer", "AudioStore", "--provider", "shop", "--order-ref", "E-1"], d).order;
+  const doc = JSON.stringify({ format: "openclaw-shopping-order-check", format_version: 1, outcome: "ok", source: "shop", order: { order_ref: "E-1", delivery_estimate: "2026-11-10", delivery_estimate_text: "by Nov 10" } });
+  const checked = ok(["order", "record-check", a.id, "--input-json", doc], d, "2026-11-02T10:00:00.000Z").order;
+  assert.equal(checked.delivery_estimate_text, "by Nov 10");
+  const cleared = ok(["order", "edit", a.id, "--clear-delivery-estimate"], d).order;
+  assert.equal(cleared.delivery_estimate, null);
+  assert.equal(cleared.delivery_estimate_text, null);
+  assert.equal(cleared.estimate_source, null);
+  assert.equal(cleared.estimate_checked_at, null);
+  assert.ok(cleared.availability_notes.includes("estimate not available"));
+});
+
 test("store files are owner-only (U0 gate)", { skip: process.platform === "win32" }, () => {
   const dir = makeTempDir();
   const d = path.join(dir, "sub", "s.sqlite3");

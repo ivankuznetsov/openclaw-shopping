@@ -64,6 +64,10 @@ test("malformed order documents refused with the store unchanged", () => {
     "reminder without destination": (x) => { x.data.order_reminders[0].destination = ""; },
     "credentialed url": (x) => { x.data.orders[0].tracking_link = "https://u:p@example.invalid/"; },
     "pan in item text": (x) => { x.data.orders[0].items[0].text = "card 4111 1111 1111 1111"; },
+    "credential in estimate source": (x) => { x.data.orders[0].estimate_source = "token: abc"; },
+    "credential in last check source": (x) => { x.data.orders[0].last_check_source = "password: abc"; },
+    "credential in notification destination": (x) => { x.data.orders[0].notification_destination = "secret: abc"; },
+    "credential in reminder destination": (x) => { x.data.order_reminders[0].destination = "token: abc"; },
     "todero order mapping": (x) => { x.data.todero_mappings = [{ id: "01ARZ3NDEKTSV4RRFFQ69G5FAV", local_entity_type: "order", local_id: x.data.orders[0].id, todero_id: "t-1", created_at: T0 }]; },
     "dangling item": (x) => { x.data.orders[0].item_id = "01ARZ3NDEKTSV4RRFFQ69G5FAV"; },
   };
@@ -102,6 +106,35 @@ test("pre-v5 export materializes orders from confirmed references; removed order
   const target2 = db();
   assert.equal(runCli(["import", "-"], { db: target2, input: JSON.stringify(current) }).json?.ok, true);
   assert.equal(ok(["order", "list", "--status", "all"], target2).orders.length, 0);
+});
+
+test("long item text and three-decimal paid amounts survive export/import", () => {
+  const d = db();
+  const longText = "x".repeat(1001);
+  ok(["order", "add", "--retailer", "MegaStore", "--provider", "shop", "--order-ref", "L-1", "--item", longText, "--amount", "1.001", "--currency", "KWD"], d);
+  const doc = ok(["export"], d);
+  const target = db();
+  const r = runCli(["import", "-"], { db: target, input: JSON.stringify(doc), env: { OPENCLAW_SHOPPING_NOW: T0 } });
+  assert.equal(r.json?.ok, true, JSON.stringify(r.json));
+  const [order] = ok(["order", "list", "--status", "all"], target).orders;
+  assert.equal(order.items[0].text, longText);
+  assert.deepEqual(order.amount_paid, { amount: "1.001", currency: "KWD" });
+});
+
+test("pre-v5 backfill preserves an exact three-decimal paid total", async () => {
+  const { session, ready, approve, begin } = await import("./support/purchase-session.mjs");
+  const s = session();
+  let a = ready(s); a = approve(s, a);
+  assert.equal(begin(s, a).status, 0);
+  s.ok(["purchase", "confirm", a.id, "--checkout-id", a.checkout_id, "--provider-status", "completed", "--order-id", "ORD-KWD-1", "--source", "complete", "--paid-total-minor", "1001", "--currency", "KWD"]);
+  assert.deepEqual(s.ok(["order", "list", "--status", "all"]).orders[0].amount_paid, { amount: "1.001", currency: "KWD" });
+  const legacy = structuredClone(s.ok(["export"]));
+  legacy.schema_version = 4;
+  delete legacy.data.orders; delete legacy.data.order_notifications; delete legacy.data.order_reminders;
+  const target = db();
+  const imported = runCli(["import", "-"], { db: target, input: JSON.stringify(legacy) });
+  assert.equal(imported.json?.ok, true, JSON.stringify(imported.json));
+  assert.deepEqual(ok(["order", "list", "--status", "all"], target).orders[0].amount_paid, { amount: "1.001", currency: "KWD" });
 });
 
 test("recycled tracking number shared by history and open rows imports cleanly", () => {

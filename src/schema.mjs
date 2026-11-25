@@ -1,6 +1,6 @@
 import { CliError } from "./errors.mjs";
 import { createIdGenerator } from "./ids.mjs";
-import { catalogMinorText } from "./money.mjs";
+import { exponentMinorText } from "./money.mjs";
 import { ORDER_STATUSES } from "./order-records.mjs";
 import { canonicalTimestamp, nameCi } from "./validate.mjs";
 
@@ -421,7 +421,7 @@ CREATE INDEX purchase_events_attempt ON purchase_attempt_events(attempt_id,recor
 
 function paidMinorToText(minor, currency) {
   if (minor === null || minor === undefined || !currency) return null;
-  try { return catalogMinorText(minor, currency); } catch { return null; }
+  try { return exponentMinorText(minor, currency); } catch { return null; }
 }
 
 // Grouping shared by the v5 backfill: one order per distinct non-null

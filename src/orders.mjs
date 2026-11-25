@@ -2,7 +2,7 @@ import fs from "node:fs";
 import { txn } from "./commands.mjs";
 import { CliError } from "./errors.mjs";
 import { isUlid } from "./ids.mjs";
-import { catalogMinorText } from "./money.mjs";
+import { exponentMinorText, validateExponentMoney } from "./money.mjs";
 import {
   ORDER_CHECK_OUTCOMES, ORDER_LINK_KINDS, ORDER_LINK_SOURCES,
   ORDER_NOTIFICATION_STATUSES, ORDER_POLL_INTERVAL_MS, ORDER_STATUSES,
@@ -12,7 +12,7 @@ import { purchaseText } from "./purchase-records.mjs";
 import { resolveItemRef } from "./resolve.mjs";
 import {
   invalid, nameCi, optionalText, validateCurrency, validateDate, validateEnum,
-  validateHttpUrl, validateMoney, validateName, validateNonNegativeInt, validateTimestamp,
+  validateHttpUrl, validateName, validateNonNegativeInt, validateTimestamp,
 } from "./validate.mjs";
 
 // Free text passes the shared PAN/credential guard (never echoes the value).
@@ -209,7 +209,7 @@ export function applyPollStopRules(db, row, now) {
   return reason;
 }
 function supersedePendingNotifications(db, orderId) {
-  db.prepare("UPDATE order_notifications SET status='superseded' WHERE order_id=? AND status='pending'").run(orderId);
+  db.prepare("UPDATE order_notifications SET status='superseded' WHERE order_id=? AND status IN ('pending','undelivered')").run(orderId);
 }
 function findProviderRefOrder(db, provider, orderRef) {
   if (!orderRef || provider === "manual") return null;
@@ -241,7 +241,8 @@ function parseAmountFlags(flags, amountFlag = "amount", currencyFlag = "currency
   const hasA = flags[amountFlag] !== undefined; const hasC = flags[currencyFlag] !== undefined;
   if (hasA !== hasC) invalid("amount and currency must be given together");
   if (!hasA) return null;
-  return { amount: validateMoney(flags[amountFlag], "amount"), currency: validateCurrency(flags[currencyFlag], "currency") };
+  const currency = validateCurrency(flags[currencyFlag], "currency");
+  return { amount: validateExponentMoney(flags[amountFlag], currency, "amount"), currency };
 }
 function parseItemFlags(flags) {
   const items = (flags.item ?? []).map((v) => ({ text: guardFreeText(String(v), "item"), status: null })).filter((i) => i.text);
@@ -272,17 +273,28 @@ export function orderAdd(ctx, { flags }) {
   const itemRow = flags["item-ref"] !== undefined ? resolveItemRef(ctx.db, flags["item-ref"]) : null;
   const links = parseLinkFlags(flags);
   const retailerCiValue = nameCi(retailer);
+  const providerSupplied = flags.provider !== undefined;
   let resultId = null; let created = true;
+  let reminderRescheduled = false; let reminderCancelled = false;
   txn(ctx.db, () => {
     let target = findProviderRefOrder(ctx.db, provider, orderRef);
     if (!target) target = findTrackingOrder(ctx.db, retailerCiValue, trackingNumber, now);
     if (target) {
-      const byProvider = findProviderRefOrder(ctx.db, provider, orderRef);
-      if (byProvider && byProvider.id !== target.id) collisionError(byProvider);
-      const byTracking = findTrackingOrder(ctx.db, retailerCiValue, trackingNumber, now);
-      if (byTracking && byTracking.id !== target.id) collisionError(byTracking);
+      const beforeDeadline = target.return_deadline ?? null;
+      const beforeStatus = target.status;
+      const effectiveProvider = providerSupplied ? provider : target.provider;
+      const effectiveRef = orderRef ?? target.order_ref;
+      if (effectiveProvider !== target.provider || effectiveRef !== target.order_ref) {
+        const byProvider = findProviderRefOrder(ctx.db, effectiveProvider, effectiveRef);
+        if (byProvider && byProvider.id !== target.id) collisionError(byProvider);
+      }
+      const effectiveTracking = trackingNumber ?? target.tracking_number;
+      if (retailerCiValue !== target.retailer_ci || effectiveTracking !== target.tracking_number) {
+        const byTracking = findTrackingOrder(ctx.db, retailerCiValue, effectiveTracking, now);
+        if (byTracking && byTracking.id !== target.id) collisionError(byTracking);
+      }
       const patch = { retailer, retailer_ci: retailerCiValue };
-      if (provider !== "manual" && !target.provider) patch.provider = provider;
+      if (providerSupplied) patch.provider = provider;
       if (orderRef) patch.order_ref = orderRef;
       if (carrier) patch.carrier = carrier;
       if (trackingNumber) patch.tracking_number = trackingNumber;
@@ -308,6 +320,14 @@ export function orderAdd(ctx, { flags }) {
         updateOrder(ctx.db, target.id, { items_text: itemsText }, now);
       }
       mergeOrderLinks(ctx, target.id, links, now);
+      const fresh = getOrderRow(ctx.db, target.id);
+      if (returnDeadline && returnDeadline !== beforeDeadline) {
+        reminderRescheduled = rescheduleReminderForDeadline(ctx.db, fresh, fresh.return_deadline, now).rescheduled;
+      }
+      if (fresh.status === "cancelled" && beforeStatus !== "cancelled") {
+        if (cancelPendingReminder(ctx.db, target.id, now)) reminderCancelled = true;
+      }
+      applyPollStopRules(ctx.db, getOrderRow(ctx.db, target.id), now);
       resultId = target.id; created = false;
       return;
     }
@@ -325,7 +345,7 @@ export function orderAdd(ctx, { flags }) {
     mergeOrderLinks(ctx, id, links, now);
     resultId = id;
   });
-  return { data: { order: buildOrderView(ctx.db, getOrderRow(ctx.db, resultId), now), created } };
+  return { data: { order: buildOrderView(ctx.db, getOrderRow(ctx.db, resultId), now), created, reminder_rescheduled: reminderRescheduled, reminder_cancelled: reminderCancelled } };
 }
 
 // Confirmation hook (U2): called inside purchaseConfirm's transaction after
@@ -339,7 +359,7 @@ export function materialiseConfirmedOrder(ctx, { attempt, orderRef, paidTotalMin
   const retailer = attempt.shop;
   let amount = null;
   if (paidTotalMinor !== null && paidTotalMinor !== undefined && currency) {
-    try { amount = catalogMinorText(paidTotalMinor, currency); } catch { amount = null; }
+    try { amount = exponentMinorText(paidTotalMinor, currency); } catch { amount = null; }
   }
   const links = [];
   const firstItem = db.prepare("SELECT * FROM items WHERE id=?").get(earliest.item_id);
@@ -431,7 +451,7 @@ export function orderEdit(ctx, { positionals, flags }) {
       patch.delivery_estimate = validateDate(flags["delivery-estimate"], "delivery-estimate");
       patch.estimate_source = "user"; patch.estimate_checked_at = now;
     }
-    if (flags["clear-delivery-estimate"]) { patch.delivery_estimate = null; patch.estimate_source = null; }
+    if (flags["clear-delivery-estimate"]) { patch.delivery_estimate = null; patch.delivery_estimate_text = null; patch.estimate_source = null; patch.estimate_checked_at = null; }
     if (itemRow) patch.item_id = itemRow.id;
     if (flags["clear-item"]) patch.item_id = null;
     if (flags.status !== undefined) {
@@ -533,7 +553,7 @@ export function parseOrderCheckDocument(text) {
       delivery_estimate: optString(o.delivery_estimate, "delivery_estimate") !== null ? validateDate(o.delivery_estimate, "delivery_estimate") : null,
       delivery_estimate_text: optString(o.delivery_estimate_text, "delivery_estimate_text") !== null ? guardFreeText(o.delivery_estimate_text, "delivery_estimate_text", 500) : null,
       return_deadline: optString(o.return_deadline, "return_deadline") !== null ? validateDate(o.return_deadline, "return_deadline") : null,
-      amount: hasAmt ? { amount: validateMoney(o.amount_amount, "amount_amount"), currency: validateCurrency(o.amount_currency, "amount_currency") } : null,
+      amount: hasAmt ? (() => { const currency = validateCurrency(o.amount_currency, "amount_currency"); return { amount: validateExponentMoney(o.amount_amount, currency, "amount_amount"), currency }; })() : null,
       retailer: optString(o.retailer, "retailer") !== null ? guardFreeText(o.retailer, "retailer", 500) : null,
       items: null, links: null,
     };
@@ -586,9 +606,9 @@ function maybeNotify(ctx, { before, after, checkedAt }) {
   const what = derivedItemsText(db, after) ?? view.item_title ?? "your order";
   for (const kind of kinds) {
     const key = `${kind}|${after.status}|${after.delivery_estimate ?? ""}|${after.return_deadline ?? ""}`;
-    const pendingSame = db.prepare("SELECT id FROM order_notifications WHERE order_id=? AND dedupe_key=? AND status='pending'").get(after.id, key);
+    const pendingSame = db.prepare("SELECT id FROM order_notifications WHERE order_id=? AND dedupe_key=? AND status IN ('pending','undelivered')").get(after.id, key);
     if (pendingSame) continue;
-    db.prepare("UPDATE order_notifications SET status='superseded' WHERE order_id=? AND kind=? AND status='pending'").run(after.id, kind);
+    db.prepare("UPDATE order_notifications SET status='superseded' WHERE order_id=? AND kind=? AND status IN ('pending','undelivered')").run(after.id, kind);
     const head = kind === "shipped" ? "Order shipped" : kind === "delivered" ? "Order delivered" : kind === "cancelled" ? "Order cancelled"
       : kind === "return_deadline_changed" ? "Return deadline changed"
       : (before.delivery_estimate && after.delivery_estimate > before.delivery_estimate ? "Delivery delayed" : "Delivery estimate moved");
@@ -648,12 +668,10 @@ export function orderRecordCheck(ctx, { positionals, flags }) {
         const other = findProviderRefOrder(ctx.db, row.provider, o.order_ref);
         if (other && other.id !== row.id) collisionError(other);
       }
-      if (!row.tracking_number && o.tracking_number) {
-        const other = findTrackingOrder(ctx.db, row.retailer_ci, o.tracking_number, now);
-        if (other && other.id !== row.id) collisionError(other);
-      }
-      if (row.order_ref && o.tracking_number && o.tracking_number !== row.tracking_number) {
-        const other = findTrackingOrder(ctx.db, row.retailer_ci, o.tracking_number, now);
+      const effectiveCi = o.retailer ? nameCi(o.retailer) : row.retailer_ci;
+      const effectiveTracking = o.tracking_number ?? row.tracking_number;
+      if (effectiveTracking && (effectiveCi !== row.retailer_ci || effectiveTracking !== row.tracking_number)) {
+        const other = findTrackingOrder(ctx.db, effectiveCi, effectiveTracking, now);
         if (other && other.id !== row.id) collisionError(other);
       }
     }
@@ -759,6 +777,14 @@ export function orderDue(ctx) {
     },
   };
 }
+function notificationEligible(db, n) {
+  const o = getOrderRow(db, n.order_id);
+  if (!o) return false;
+  let payload = null; try { payload = JSON.parse(n.payload); } catch { payload = null; }
+  const destOk = (payload?.destination ?? null) === (o.notification_destination ?? null);
+  const terminalExempt = ["delivered", "cancelled"].includes(n.kind) && o.poll_stop_reason === n.kind;
+  return destOk && !o.disposition && (Boolean(o.poll_enabled) || terminalExempt);
+}
 export function orderNotifications(ctx, { flags }) {
   const status = flags.status !== undefined ? validateEnum(flags.status, [...ORDER_NOTIFICATION_STATUSES, "all"], "status") : undefined;
   let rows = ctx.db.prepare("SELECT * FROM order_notifications ORDER BY created_at, id").all();
@@ -766,7 +792,7 @@ export function orderNotifications(ctx, { flags }) {
     const o = resolveOrderRef(ctx.db, flags.order, { now: ctx.now() });
     rows = rows.filter((r) => r.order_id === o.id);
   }
-  if (status === undefined) rows = rows.filter((r) => ["pending", "undelivered"].includes(r.status));
+  if (status === undefined) rows = rows.filter((r) => ["pending", "undelivered"].includes(r.status) && notificationEligible(ctx.db, r));
   else if (status !== "all") rows = rows.filter((r) => r.status === status);
   return { data: { notifications: rows.map((r) => buildOrderNotificationView(ctx.db, r)) } };
 }
@@ -784,11 +810,7 @@ export function orderConfirmDelivery(ctx, { positionals }) {
     if (!n) throw new CliError("not_found", `notification not found: ${positionals[0]}`);
     if (n.status === "delivered") return;
     if (!["pending", "undelivered"].includes(n.status)) invalid(`notification is ${n.status} and cannot be confirmed`);
-    const o = getOrderRow(ctx.db, n.order_id);
-    let payload = null; try { payload = JSON.parse(n.payload); } catch { payload = null; }
-    const destOk = (payload?.destination ?? null) === (o?.notification_destination ?? null);
-    const terminalExempt = ["delivered", "cancelled"].includes(n.kind) && o && o.poll_stop_reason === n.kind;
-    if (!o || !destOk || o.disposition || (!o.poll_enabled && !terminalExempt)) {
+    if (!notificationEligible(ctx.db, n)) {
       ctx.db.prepare("UPDATE order_notifications SET status='superseded' WHERE id=?").run(n.id);
       stale = true; return;
     }

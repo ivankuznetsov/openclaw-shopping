@@ -58,6 +58,23 @@ test("v4 store migrates to v5 with backup and grouped order backfill", () => {
   assert.ok(names.includes("order_reminders"));
 });
 
+test("v5 migration preserves an exact three-decimal paid total", () => {
+  const d = path.join(makeTempDir(), "s.sqlite3");
+  const made = runSqliteChild("create-previous-store", {
+    db: d,
+    rows: {
+      lists: [{ id: IDS.list, name: "Wants", name_ci: "wants", is_default: 1, created_at: TS, updated_at: TS }],
+      items: [{ id: IDS.item1, list_id: IDS.list, title: "Coat", created_at: TS, updated_at: TS }],
+      order_references: [
+        { id: IDS.ref1, item_id: IDS.item1, provider: "shop", order_ref: "ORD-KWD", status: "confirmed", placed_at: TS, notes: null, created_at: TS, updated_at: TS, shop: "fixture.example", paid_total_minor: 1001, currency: "KWD" },
+      ],
+    },
+  });
+  assert.equal(made.json.ok, true, JSON.stringify(made));
+  const orders = runCli(["order", "list", "--status", "all"], { db: d }).json.data.orders;
+  assert.deepEqual(orders[0].amount_paid, { amount: "1.001", currency: "KWD" });
+});
+
 test("provider partial unique index rejects duplicate references at SQL level", () => {
   const d = path.join(makeTempDir(), "s.sqlite3");
   runCli(["order", "add", "--retailer", "S", "--provider", "shop", "--order-ref", "DUP-1"], { db: d });

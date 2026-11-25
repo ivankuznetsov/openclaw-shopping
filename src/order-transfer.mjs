@@ -1,5 +1,5 @@
 import { isUlid } from "./ids.mjs";
-import { catalogMinorText } from "./money.mjs";
+import { exponentMinorText, validateExponentMoney } from "./money.mjs";
 import {
   ORDER_CHECK_OUTCOMES, ORDER_DISPOSITIONS, ORDER_LINK_KINDS, ORDER_LINK_SOURCES,
   ORDER_NOTIFICATION_KINDS, ORDER_NOTIFICATION_STATUSES, ORDER_POLL_STOP_REASONS,
@@ -7,7 +7,7 @@ import {
 } from "./order-records.mjs";
 import { purchaseText } from "./purchase-records.mjs";
 import {
-  canonicalTimestamp, invalid, isValidDate, nameCi, validateCurrency, validateHttpUrl, validateMoney,
+  canonicalTimestamp, invalid, isValidDate, nameCi, validateCurrency, validateHttpUrl,
 } from "./validate.mjs";
 
 export const ORDER_TABLES = ["orders", "order_items", "order_links", "order_notifications", "order_reminders"];
@@ -107,12 +107,13 @@ export function validateOrderDocument(data, exportedAt) {
     optText(o, "carrier", { guard: true, max: 500 });
     optText(o, "items_text", { guard: true });
     optText(o, "delivery_estimate_text", { guard: true, max: 500 });
-    optText(o, "estimate_source"); optText(o, "last_check_source"); optText(o, "notification_destination");
+    optText(o, "estimate_source", { guard: true, max: 200 }); optText(o, "last_check_source", { guard: true, max: 200 }); optText(o, "notification_destination", { guard: true, max: 500 });
     if (o.tracking_link !== null && o.tracking_link !== undefined) validateHttpUrl(o.tracking_link, "orders.tracking_link"); else o.tracking_link = null;
     if (o.amount_paid !== null && o.amount_paid !== undefined) {
       if (!plain(o.amount_paid)) invalid("orders.amount_paid must be an object or null");
       for (const k of Object.keys(o.amount_paid)) if (!["amount", "currency"].includes(k)) invalid(`orders.amount_paid has unknown field ${k}`);
-      o.amount_paid = { amount: validateMoney(o.amount_paid.amount, "amount_paid amount"), currency: validateCurrency(o.amount_paid.currency, "amount_paid currency") };
+      const amountCurrency = validateCurrency(o.amount_paid.currency, "amount_paid currency");
+      o.amount_paid = { amount: validateExponentMoney(o.amount_paid.amount, amountCurrency, "amount_paid amount"), currency: amountCurrency };
     } else o.amount_paid = null;
     if (![true, false, 0, 1].includes(o.poll_enabled)) invalid("orders.poll_enabled must be a boolean");
     o.items ??= []; o.links ??= [];
@@ -122,7 +123,7 @@ export function validateOrderDocument(data, exportedAt) {
       for (const k of Object.keys(it)) if (!["id", "text", "status", "position", "created_at", "updated_at"].includes(k)) invalid(`order_items row has unknown field ${k}`);
       if (!isUlid(it.id) || childIds.has(it.id)) invalid("order_items.id must be a unique ULID"); childIds.add(it.id);
       if (typeof it.text !== "string" || !it.text.trim()) invalid("order_items.text must be a non-empty string");
-      purchaseText(it.text, "order_items.text");
+      purchaseText(it.text, "order_items.text", 5000);
       if (it.status !== null && it.status !== undefined && !ORDER_STATUSES.includes(it.status)) invalid("order_items.status is not a valid value");
       it.status ??= null;
       if (!Number.isInteger(it.position) || it.position < 0 || positions.has(it.position)) invalid("order_items.position must be unique per order");
@@ -175,6 +176,7 @@ export function validateOrderDocument(data, exportedAt) {
     if (r.mode === "offset" && (!Number.isInteger(r.offset_days) || r.offset_days < 0)) invalid("offset reminders require a non-negative offset_days");
     if (r.mode === "explicit" && r.offset_days !== null && r.offset_days !== undefined) invalid("explicit reminders must not carry offset_days");
     if (typeof r.destination !== "string" || !r.destination.trim()) invalid("order_reminders.destination is required");
+    purchaseText(r.destination, "order_reminders.destination", 500);
     if (!REMINDER_STATUSES.includes(r.status)) invalid("order_reminders.status is not a valid value");
     if (r.status === "pending") {
       if (pendingByOrder.has(r.order_id)) invalid("two pending reminders for one order");
@@ -235,7 +237,7 @@ export function backfillOrdersFromReferences(refs, itemIds, idgen) {
     const orderedAt = canonicalTimestamp(r.placed_at) ?? canonicalTimestamp(r.created_at);
     let amount = null;
     if (r.paid_total_minor !== null && r.paid_total_minor !== undefined && r.currency) {
-      try { amount = { amount: catalogMinorText(r.paid_total_minor, r.currency), currency: r.currency }; } catch { amount = null; }
+      try { amount = { amount: exponentMinorText(r.paid_total_minor, r.currency), currency: r.currency }; } catch { amount = null; }
     }
     const tsValue = canonicalTimestamp(r.created_at) ?? orderedAt ?? "1970-01-01T00:00:00.000Z";
     return {
