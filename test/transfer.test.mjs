@@ -98,7 +98,7 @@ test("import refusals: non-empty, newer schema, malformed, dangling list ref", (
   fs.writeFileSync(dangleFile, JSON.stringify(doc2));
   const rd = runCli(["import", dangleFile], { db: empty });
   assert.equal(rd.status, 2, rd.stdout);
-  assert.deepEqual(runCli(["info"], { db: empty }).json.data.counts, { lists: 1, items: 0, active_items: 0, candidates: 0, decisions: 0, purchase_attempts: 0, purchase_approvals: 0, purchase_attempt_events: 0, order_references: 0 });
+  assert.deepEqual(runCli(["info"], { db: empty }).json.data.counts, { lists: 1, items: 0, active_items: 0, candidates: 0, decisions: 0, purchase_attempts: 0, purchase_approvals: 0, purchase_attempt_events: 0, order_references: 0, orders: 0, open_orders: 0 });
 });
 
 test("import validation: bad reserved enum, absent reserved ref, two defaults, sqlite-only constraint", () => {
@@ -115,7 +115,7 @@ test("import validation: bad reserved enum, absent reserved ref, two defaults, s
     const r = runCli(["import", f], { db: target });
     assert.equal(r.status, 2, `${label}: ${r.stdout}`);
     assert.equal(r.json.error.code, "invalid_input");
-    assert.deepEqual(runCli(["info"], { db: target }).json.data.counts, { lists: 1, items: 0, active_items: 0, candidates: 0, decisions: 0, purchase_attempts: 0, purchase_approvals: 0, purchase_attempt_events: 0, order_references: 0 }, `${label} target untouched`);
+    assert.deepEqual(runCli(["info"], { db: target }).json.data.counts, { lists: 1, items: 0, active_items: 0, candidates: 0, decisions: 0, purchase_attempts: 0, purchase_approvals: 0, purchase_attempt_events: 0, order_references: 0, orders: 0, open_orders: 0 }, `${label} target untouched`);
   }
   const clone = () => JSON.parse(JSON.stringify(base));
   let d = clone();

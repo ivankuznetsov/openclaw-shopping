@@ -1,0 +1,155 @@
+import assert from "node:assert/strict";
+import path from "node:path";
+import test from "node:test";
+import { makeTempDir, runCli } from "./helpers.mjs";
+
+const T0 = "2026-11-01T10:00:00.000Z";
+function db() { return path.join(makeTempDir(), "s.sqlite3"); }
+function run(args, d, now = T0) { return runCli(args, { db: d, env: { OPENCLAW_SHOPPING_NOW: now } }); }
+function ok(args, d, now) { const r = run(args, d, now); assert.equal(r.json?.ok, true, JSON.stringify(r.json)); return r.json.data; }
+function check(order, extra = {}) {
+  return JSON.stringify({ format: "openclaw-shopping-order-check", format_version: 1, outcome: "ok", source: "shop", order, ...extra });
+}
+function addOrder(d, extra = []) {
+  return ok(["order", "add", "--retailer", "AudioStore", "--order-ref", "AUD-1", "--provider", "shop", ...extra], d).order;
+}
+
+test("acceptance 2: estimate updates in place; failed check preserves it", () => {
+  const d = db();
+  const o = addOrder(d);
+  const r1 = ok(["order", "record-check", o.id, "--input-json", check({ order_ref: "AUD-1", status: "shipped", delivery_estimate: "2026-11-10" })], d, "2026-11-02T10:00:00.000Z");
+  assert.equal(r1.order.id, o.id);
+  assert.equal(r1.order.delivery_estimate, "2026-11-10");
+  assert.equal(r1.order.estimate_source, "shop");
+  const r2 = ok(["order", "record-check", o.id, "--input-json", check({ order_ref: "AUD-1", delivery_estimate: "2026-11-14" })], d, "2026-11-03T10:00:00.000Z");
+  assert.equal(r2.order.id, o.id);
+  assert.equal(r2.order.delivery_estimate, "2026-11-14");
+  assert.deepEqual(r2.changes, [{ field: "delivery_estimate", from: "2026-11-10", to: "2026-11-14" }]);
+  assert.equal(ok(["order", "list", "--status", "all"], d).orders.length, 1);
+  const failed = JSON.stringify({ format: "openclaw-shopping-order-check", format_version: 1, outcome: "failed", source: "shop" });
+  const r3 = ok(["order", "record-check", o.id, "--input-json", failed], d, "2026-11-04T10:00:00.000Z");
+  assert.equal(r3.order.delivery_estimate, "2026-11-14");
+  assert.equal(r3.order.estimate_checked_at, "2026-11-03T10:00:00.000Z");
+  assert.equal(r3.order.status, "shipped");
+  assert.equal(r3.order.last_check.outcome, "failed");
+  assert.ok(r3.order.availability_notes.some((n) => n.startsWith("Couldn't reach AudioStore just now (last checked 2026-11-03")));
+  assert.equal(r3.order.tracking_state, "unreachable");
+});
+
+test("check document strictness and identifier binding write nothing on refusal", () => {
+  const d = db();
+  const o = addOrder(d);
+  const before = ok(["order", "show", o.id], d).order;
+  const cases = [
+    JSON.stringify({ format: "openclaw-shopping-order-check", format_version: 1, outcome: "ok", source: "shop", order: { order_ref: "AUD-1" }, bogus: 1 }),
+    JSON.stringify({ format: "wrong", format_version: 1, outcome: "ok", source: "shop", order: { order_ref: "AUD-1" } }),
+    JSON.stringify({ format: "openclaw-shopping-order-check", format_version: 1, outcome: "failed", source: "shop", order: { order_ref: "AUD-1" } }),
+    check({ order_ref: "AUD-1", amount_amount: "10.00" }),
+    check({ order_ref: "OTHER", status: "shipped" }),
+    check({ status: "shipped" }),
+    check({ order_ref: "AUD-1", tracking_link: "https://u:p@example.invalid/" }),
+    check({ order_ref: "AUD-1", items: [{ text: "card 4111 1111 1111 1111" }] }),
+  ];
+  for (const doc of cases) {
+    assert.equal(run(["order", "record-check", o.id, "--input-json", doc], d).json.error?.code, "invalid_input", doc);
+  }
+  assert.deepEqual(ok(["order", "show", o.id], d).order, before);
+});
+
+test("unsupported and auth_required degradation wordings are distinct (acceptance 4)", () => {
+  const d = db();
+  const o = addOrder(d);
+  const un = ok(["order", "record-check", o.id, "--input-json", JSON.stringify({ format: "openclaw-shopping-order-check", format_version: 1, outcome: "unsupported", source: "shop" })], d);
+  assert.equal(un.order.tracking_state, "unsupported");
+  assert.ok(un.order.availability_notes.includes("Tracking isn't available from AudioStore"));
+  assert.equal(un.order.delivery_estimate, null);
+  const auth = ok(["order", "record-check", o.id, "--input-json", JSON.stringify({ format: "openclaw-shopping-order-check", format_version: 1, outcome: "auth_required", source: "shop" })], d, "2026-11-02T10:00:00.000Z");
+  assert.equal(auth.order.tracking_state, "auth_required");
+  assert.ok(auth.order.availability_notes.includes("AudioStore needs you to reconnect"));
+  // Manual deadline entry still works on an unsupported order.
+  assert.equal(ok(["order", "edit", o.id, "--return-deadline", "2026-12-20"], d).order.return_deadline, "2026-12-20");
+});
+
+test("item-level derivation and terminal stickiness", () => {
+  const d = db();
+  const o = addOrder(d);
+  const mixed = ok(["order", "record-check", o.id, "--input-json", check({ order_ref: "AUD-1", items: [{ text: "A", status: "delivered" }, { text: "B", status: "shipped" }] })], d);
+  assert.equal(mixed.order.status, "partially_delivered");
+  const unknown = ok(["order", "record-check", o.id, "--input-json", check({ order_ref: "AUD-1", items: [{ text: "A" }] })], d, "2026-11-02T10:00:00.000Z");
+  assert.equal(unknown.order.status, "partially_delivered");
+  const done = ok(["order", "record-check", o.id, "--input-json", check({ order_ref: "AUD-1", status: "delivered" })], d, "2026-11-03T10:00:00.000Z");
+  assert.equal(done.order.status, "delivered");
+  const later = ok(["order", "record-check", o.id, "--input-json", check({ order_ref: "AUD-1", status: "shipped" })], d, "2026-11-04T10:00:00.000Z");
+  assert.equal(later.order.status, "delivered");
+  assert.equal(later.order.last_check.outcome, "ok");
+});
+
+test("polling is opt-in only; due cadence and stop rules", () => {
+  const d = db();
+  const o = addOrder(d);
+  assert.equal(o.polling.enabled, false);
+  assert.deepEqual(ok(["order", "due"], d).due, []);
+  ok(["order", "start-polling", o.id, "--destination", "chat-1"], d);
+  assert.equal(ok(["order", "due"], d).due.length, 1);
+  const checked = ok(["order", "record-check", o.id, "--scheduled", "--input-json", check({ order_ref: "AUD-1", status: "placed" })], d, "2026-11-01T12:00:00.000Z");
+  assert.equal(checked.order.polling.next_poll_at, "2026-11-01T18:00:00.000Z");
+  assert.deepEqual(ok(["order", "due"], d, "2026-11-01T17:00:00.000Z").due, []);
+  // 30 days without an estimate pauses polling; manual refresh still works.
+  const dueLater = ok(["order", "due"], d, "2026-12-02T10:00:01.000Z");
+  assert.deepEqual(dueLater.due, []);
+  assert.deepEqual(dueLater.stopped, [o.id]);
+  const shown = ok(["order", "show", o.id], d, "2026-12-02T10:00:01.000Z").order;
+  assert.equal(shown.polling.stop_reason, "no_estimate");
+  const manual = ok(["order", "record-check", o.id, "--input-json", check({ order_ref: "AUD-1", delivery_estimate: "2026-12-20" })], d, "2026-12-02T11:00:00.000Z");
+  assert.equal(manual.order.delivery_estimate, "2026-12-20");
+  // Estimate + 14 days boundary.
+  ok(["order", "start-polling", o.id], d, "2026-12-02T12:00:00.000Z");
+  assert.equal(ok(["order", "due"], d, "2027-01-03T12:00:00.000Z").stopped.length, 0);
+  assert.deepEqual(ok(["order", "due"], d, "2027-01-04T00:00:00.000Z").stopped, [o.id]);
+  assert.equal(ok(["order", "show", o.id], d).order.polling.stop_reason, "estimate_passed");
+  assert.equal(run(["order", "start-polling", o.id], d).json.ok, true);
+  const delivered = ok(["order", "add", "--retailer", "X", "--order-ref", "D-1", "--status", "delivered"], d).order;
+  assert.equal(run(["order", "start-polling", delivered.id], d).json.error.code, "invalid_input");
+});
+
+test("scheduled notifications dedupe; on-demand never queues; A-B-A re-notifies", () => {
+  const d = db();
+  const o = addOrder(d);
+  ok(["order", "start-polling", o.id, "--destination", "chat-1"], d);
+  const ship = (now, est) => ok(["order", "record-check", o.id, "--scheduled", "--input-json", check({ order_ref: "AUD-1", status: "shipped", delivery_estimate: est })], d, now);
+  const n1 = ship("2026-11-02T10:00:00.000Z", "2026-11-10");
+  assert.ok(n1.notification);
+  assert.equal(ok(["order", "notifications", "--status", "all"], d).notifications.filter((x) => x.status === "pending").length >= 1, true);
+  const n2 = ship("2026-11-02T16:00:00.000Z", "2026-11-10");
+  assert.equal(n2.notification, null);
+  assert.ok(ship("2026-11-03T10:00:00.000Z", "2026-11-12").notification, "A -> B notifies");
+  assert.ok(ship("2026-11-04T10:00:00.000Z", "2026-11-10").notification, "B -> A re-notifies");
+  assert.equal(ship("2026-11-04T16:00:00.000Z", "2026-11-10").notification, null, "repeated A stays silent");
+  // On-demand: changes returned, nothing queued.
+  const before = ok(["order", "notifications", "--status", "all"], d).notifications.length;
+  const onDemand = ok(["order", "record-check", o.id, "--input-json", check({ order_ref: "AUD-1", delivery_estimate: "2026-11-15" })], d, "2026-11-05T10:00:00.000Z");
+  assert.equal(onDemand.notification, null);
+  assert.equal(onDemand.changes.length, 1);
+  assert.equal(ok(["order", "notifications", "--status", "all"], d).notifications.length, before);
+});
+
+test("terminal notification survives automatic poll stop for confirm; user stop makes it stale", () => {
+  const d = db();
+  const o = addOrder(d);
+  ok(["order", "start-polling", o.id, "--destination", "chat-1"], d);
+  const done = ok(["order", "record-check", o.id, "--scheduled", "--input-json", check({ order_ref: "AUD-1", status: "delivered" })], d, "2026-11-05T10:00:00.000Z");
+  assert.equal(done.order.polling.enabled, false);
+  assert.equal(done.order.polling.stop_reason, "delivered");
+  const pending = ok(["order", "notifications"], d).notifications.find((n) => n.kind === "delivered");
+  assert.ok(pending);
+  assert.equal(ok(["order", "fail-delivery", pending.id], d).changed, true);
+  assert.ok(ok(["order", "notifications"], d).notifications.some((n) => n.id === pending.id), "undelivered retried in default queue");
+  assert.equal(ok(["order", "confirm-delivery", pending.id], d).changed, true);
+  // User stop supersedes a pending non-terminal notice.
+  const p = ok(["order", "add", "--retailer", "Y", "--order-ref", "Y-1", "--provider", "shop"], d).order;
+  ok(["order", "start-polling", p.id, "--destination", "chat-9"], d);
+  ok(["order", "record-check", p.id, "--scheduled", "--input-json", check({ order_ref: "Y-1", status: "shipped" })], d, "2026-11-06T10:00:00.000Z");
+  const shipN = ok(["order", "notifications", "--order", p.id], d).notifications[0];
+  ok(["order", "stop-polling", p.id], d);
+  assert.equal(run(["order", "confirm-delivery", shipN.id], d).json.error.code, "invalid_input");
+});

@@ -843,7 +843,7 @@ export function orderReminderAdd(ctx, { positionals, flags }) {
       if (fireAt < now) fireAt = now;
     }
     reminderId = ctx.idgen();
-    // The single INSERT INTO order_reminders in the codebase (request-only).
+    // The single reminder insert in the codebase (request-only).
     ctx.db.prepare("INSERT INTO order_reminders(id,order_id,mode,offset_days,fire_at,destination,status,claimed_at,sent_at,created_at,updated_at) VALUES (?,?,?,?,?,?,'pending',NULL,NULL,?,?)")
       .run(reminderId, row.id, mode, offsetDays, fireAt, destination, now, now);
   });

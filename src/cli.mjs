@@ -1,3 +1,4 @@
+import { orderCollectionCounts } from "./order-transfer.mjs";
 import { purchaseCollectionCounts } from "./purchase-transfer.mjs";
 import fs from "node:fs";
 import * as commands from "./commands.mjs";
@@ -389,6 +390,7 @@ function exportCommand(ctx, { flags }) {
     const counts = { lists: doc.data.lists.length, items: doc.data.items.length };
     for (const t of ["candidate_offers", "decisions", "watches", "watch_check_runs", "watch_observations", "watch_notifications", "watch_notification_offers", "order_references", "todero_mappings"]) counts[t] = (doc.data[t] || []).length;
     Object.assign(counts,purchaseCollectionCounts(doc.data));
+    Object.assign(counts,orderCollectionCounts(doc.data));
     return { data: { path: flags.out, counts } };
   }
   return { data: doc };
