@@ -6,7 +6,13 @@ manual smoke), and drives the deterministic JSON-only `wants` CLI,
 which is the only writer of a local versioned SQLite store.
 
 Data flow: user -> OpenClaw agent -> `wants` (`bin/wants.mjs` ->
-`src/cli.mjs` dispatch) -> per-store lifecycle lease
+`src/cli.mjs` dispatch, where each `COMMANDS` registry entry carries
+its own `handler` and execution `mode` — `no-store`, `delete-all`, or
+`store` — and a once-built name→spec map backs lookup; `main()`
+dispatches on `mode`, so `no-store` commands never probe SQLite or
+touch a DB path, `delete-all` checks confirmation before filesystem
+work and delegates to its exclusive lease, and only `store` commands
+take the probe/lease/open path) -> per-store lifecycle lease
 (`src/lifecycle-lock.mjs`) -> `src/store.mjs`/`src/schema.mjs` (open,
 migrate, backup) -> `src/commands.mjs` / `src/transfer.mjs` -> SQLite
 file at the canonical path. One JSON object on stdout per invocation.

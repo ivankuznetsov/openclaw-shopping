@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
 import { CURRENT_SCHEMA_VERSION } from "../src/schema.mjs";
@@ -114,4 +115,87 @@ test("ULID shape, ordering, determinism and uniqueness", () => {
   const many = new Set();
   for (let i = 0; i < 10000; i++) many.add(gen2());
   assert.equal(many.size, 10000);
+});
+
+test("no-store commands create no DB file or parent directory", () => {
+  const dir = makeTempDir();
+  const nested = path.join(dir, "sub", "s.sqlite3");
+  for (const r of [
+    runCli(["--db", nested, "help"]),
+    runCli(["--db", nested, "--version"]),
+    runCli(["help"], { db: nested }),
+  ]) {
+    assert.equal(r.status, 0, r.stdout);
+    assert.equal(r.stderr, "");
+    assert.equal(r.json.ok, true);
+    assert.equal(fs.existsSync(nested), false);
+    assert.equal(fs.existsSync(path.join(dir, "sub")), false);
+  }
+  const forced = runCli(["--db", nested, "--version"], { env: { OPENCLAW_SHOPPING_FORCE_SQLITE_REEXEC: "1" } });
+  assert.equal(forced.status, 0, forced.stdout);
+  assert.equal(forced.stderr, "");
+  assert.equal(fs.existsSync(nested), false);
+  assert.equal(fs.existsSync(path.join(dir, "sub")), false);
+});
+
+test("help JSON entries expose only catalogue keys with sorted flags", () => {
+  const r = runCli(["help"]);
+  assert.equal(r.status, 0);
+  for (const entry of r.json.data.commands) {
+    assert.deepEqual(Object.keys(entry).sort(), ["flags", "name", "positionals", "summary"]);
+    assert.deepEqual(entry.flags, [...entry.flags].sort());
+  }
+  const topic = runCli(["help", "item-add"]);
+  assert.equal(topic.status, 0);
+  assert.deepEqual(Object.keys(topic.json.data.command).sort(), ["flags", "name", "positionals", "summary"]);
+});
+
+test("help raw-topic and empty-args message contracts", () => {
+  const bogus = runCli(["help", "--bogus"]);
+  assert.equal(bogus.status, 2);
+  assert.equal(bogus.json.error.code, "invalid_input");
+  assert.equal(bogus.json.error.message, "unknown help topic: --bogus");
+  assert.equal(bogus.stderr, "");
+  const abc = runCli(["help", "a", "b", "c"]);
+  assert.equal(abc.status, 2);
+  assert.equal(abc.json.error.code, "invalid_input");
+  assert.equal(abc.json.error.message, "unknown help topic: a b c");
+  assert.equal(abc.stderr, "");
+  const empty = runCli([]);
+  assert.equal(empty.status, 2);
+  assert.equal(empty.json.error.code, "unknown_command");
+  assert.equal(empty.json.error.message, "no command given; run wants help");
+  assert.equal(empty.stderr, "");
+});
+
+test("--version contract: exact keys, arity error, --db stripped", () => {
+  const r = runCli(["--version"]);
+  assert.equal(r.status, 0);
+  assert.deepEqual(Object.keys(r.json.data).sort(), ["schema_version", "version"]);
+  assert.equal(r.json.data.schema_version, CURRENT_SCHEMA_VERSION);
+  const extra = runCli(["--version", "extra"]);
+  assert.equal(extra.status, 2);
+  assert.equal(extra.json.error.code, "invalid_input");
+  assert.equal(extra.json.error.message, "--version takes no arguments");
+  assert.equal(extra.stderr, "");
+  const dir = makeTempDir();
+  const nested = path.join(dir, "sub", "s.sqlite3");
+  const withDb = runCli(["--version", "--db", nested]);
+  assert.equal(withDb.status, 0, withDb.stdout);
+  assert.equal(fs.existsSync(nested), false);
+  assert.equal(fs.existsSync(path.join(dir, "sub")), false);
+});
+
+test("delete-all confirmation precedes filesystem work; usage errors win", () => {
+  const dir = makeTempDir();
+  const nested = path.join(dir, "sub", "s.sqlite3");
+  const r = runCli(["--db", nested, "delete-all"]);
+  assert.equal(r.status, 8, r.stdout);
+  assert.equal(r.json.error.code, "confirmation_required");
+  assert.equal(r.stderr, "");
+  assert.equal(fs.existsSync(path.join(dir, "sub")), false);
+  const bogus = runCli(["--db", nested, "delete-all", "--bogus"]);
+  assert.equal(bogus.status, 2);
+  assert.equal(bogus.json.error.code, "invalid_input");
+  assert.equal(fs.existsSync(path.join(dir, "sub")), false);
 });
