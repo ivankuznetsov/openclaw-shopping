@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
 import { makeTempDir, runCli } from "./helpers.mjs";
@@ -93,4 +94,101 @@ test("duplicates: same link warns, different model no warning, purchased no warn
   runCli(["item", "add", "generic title"], { db });
   const titleOnly = runCli(["item", "add", "generic title"], { db });
   assert.equal(titleOnly.json.warnings, undefined);
+});
+
+function seedListItemCandidate(db) {
+  let list;
+  for (let i = 0; ; i++) {
+    const r = runCli(["list", "create", `SeedList${i}`], { db });
+    assert.equal(r.status, 0, r.stdout);
+    list = r.json.data.list;
+    if (list.id !== list.id.toLowerCase()) break;
+  }
+  let item;
+  for (let i = 0; ; i++) {
+    const r = runCli(["item", "add", `seed widget ${i}`, "--list", list.id], { db });
+    assert.equal(r.status, 0, r.stdout);
+    item = r.json.data.item;
+    if (item.id !== item.id.toLowerCase()) break;
+  }
+  let candidate;
+  for (let i = 0; ; i++) {
+    const r = runCli([
+      "candidate", "add", item.id,
+      "--seller", `Shop ${i}`, "--link", `https://example.invalid/a${i}`,
+      "--checked-at", "2026-11-05T10:00:00Z", "--evidence", "https://example.invalid/a",
+    ], { db });
+    assert.equal(r.status, 0, r.stdout);
+    candidate = r.json.data.candidate;
+    if (candidate.id !== candidate.id.toLowerCase()) break;
+  }
+  return { list, item, candidate };
+}
+
+test("lowercase ULID resolves list, item, and candidate offer", () => {
+  const db = freshDb();
+  const { list, item, candidate } = seedListItemCandidate(db);
+  const renamed = runCli(["list", "rename", list.id.toLowerCase(), "--name", "RenamedList"], { db });
+  assert.equal(renamed.status, 0, renamed.stdout);
+  assert.equal(renamed.json.data.list.id, list.id);
+  const shownItem = runCli(["item", "show", item.id.toLowerCase()], { db });
+  assert.equal(shownItem.status, 0, shownItem.stdout);
+  assert.equal(shownItem.json.data.item.id, item.id);
+  const shownCandidate = runCli(["candidate", "show", candidate.id.toLowerCase()], { db });
+  assert.equal(shownCandidate.status, 0, shownCandidate.stdout);
+  assert.equal(shownCandidate.json.data.candidate.id, candidate.id);
+});
+
+test("imported lowercase-stored ULIDs resolve by exact lowercase ref", () => {
+  const dir = makeTempDir();
+  const db = path.join(dir, "s.sqlite3");
+  const { list, item, candidate } = seedListItemCandidate(db);
+  const outFile = path.join(dir, "export.json");
+  const exp = runCli(["export", "--out", outFile], { db });
+  assert.equal(exp.status, 0, exp.stdout);
+  let text = fs.readFileSync(outFile, "utf8");
+  for (const id of [list.id, item.id, candidate.id]) {
+    text = text.split(id).join(id.toLowerCase());
+  }
+  const lowerFile = path.join(dir, "lower.json");
+  fs.writeFileSync(lowerFile, text);
+  const target = path.join(dir, "target.sqlite3");
+  const imp = runCli(["import", lowerFile], { db: target });
+  assert.equal(imp.status, 0, imp.stdout);
+  const renamed = runCli(["list", "rename", list.id.toLowerCase(), "--name", "LowerList"], { db: target });
+  assert.equal(renamed.status, 0, renamed.stdout);
+  assert.equal(renamed.json.data.list.id, list.id.toLowerCase());
+  const shownItem = runCli(["item", "show", item.id.toLowerCase()], { db: target });
+  assert.equal(shownItem.status, 0, shownItem.stdout);
+  assert.equal(shownItem.json.data.item.id, item.id.toLowerCase());
+  const shownCandidate = runCli(["candidate", "show", candidate.id.toLowerCase()], { db: target });
+  assert.equal(shownCandidate.status, 0, shownCandidate.stdout);
+  assert.equal(shownCandidate.json.data.candidate.id, candidate.id.toLowerCase());
+});
+
+test("ULID misses keep caller-specific errors", () => {
+  const db = freshDb();
+  runCli(["item", "add", "something"], { db });
+  for (const ref of ["01ARZ3NDEKTSV4RRFFQ69G5FAV", "01arz3ndektsv4rrffq69g5fav"]) {
+    const itemR = runCli(["item", "show", ref], { db });
+    assert.equal(itemR.status, 3, itemR.stdout);
+    assert.equal(itemR.json.error.code, "not_found");
+    assert.deepEqual(itemR.json.error.details.candidates, []);
+    const candR = runCli(["candidate", "show", ref], { db });
+    assert.equal(candR.status, 3, candR.stdout);
+    assert.equal(candR.json.error.message, `candidate not found: ${ref}`);
+    assert.equal(candR.json.error.details, undefined);
+    const listR = runCli(["list", "rename", ref, "--name", "X"], { db });
+    assert.equal(listR.status, 3, listR.stdout);
+    assert.equal(listR.json.error.message, `list not found: ${ref}`);
+    assert.equal(listR.json.error.details, undefined);
+  }
+});
+
+test("non-ULID candidate ref is not_found without details", () => {
+  const db = freshDb();
+  const r = runCli(["candidate", "show", "nonsense-ref"], { db });
+  assert.equal(r.status, 3, r.stdout);
+  assert.equal(r.json.error.message, "candidate not found: nonsense-ref");
+  assert.equal(r.json.error.details, undefined);
 });

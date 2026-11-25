@@ -49,7 +49,10 @@ Key modules:
   manual item order references are additive. A partial unique open-member index
   protects every item in a grouped checkout.
 - `src/resolve.mjs` — item reference resolution: ULID, exact title,
-  one combined substring tier; `ambiguous` changes nothing.
+  one combined substring tier; `ambiguous` changes nothing. List,
+  item, and candidate by-ID resolution share one private
+  uppercase-first-then-original-case probe (fixed SQL per entity);
+  each caller keeps its own errors and fallbacks.
 - `src/validate.mjs` — single validation point (enums, money as
   2dp decimal text + currency, dates, quantity), shared by
   add/edit/purchase/import.

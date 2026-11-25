@@ -10,5 +10,13 @@ parsing then confirmation for `delete-all`, probe→lease→open→handler for
 the `--version` arity check. No observable CLI behavior changes: same
 stdout JSON, empty stderr, exit codes, and filesystem side effects.
 
-Validation (U1): `node --test test/cli-shell.test.mjs` passed; full
-`npm test` run before the final commit.
+`src/resolve.mjs`: `resolveListRef`, `resolveItemRef`, and
+`resolveCandidateRef` now share one private, unexported by-ID lookup
+(uppercase first, then original case only if different) with fixed
+string-literal SQL per entity. Caller empty-ref handling, errors,
+`details`, and text fallbacks are unchanged; purchase attempt
+resolution and watch resolution are untouched.
+
+Validation: `node --test test/cli-shell.test.mjs` and
+`node --test test/resolve.test.mjs` passed; full `npm test` run before
+the final commit.
