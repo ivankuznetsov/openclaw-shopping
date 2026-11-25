@@ -157,7 +157,10 @@ absolute directory containing the loaded skill, including symlink installations.
   change notifications through the two-phase delivery handoff, and
   request-only return-deadline reminders with an atomic pre-send
   claim. `purchase confirm` materialises the order row in its
-  transaction. `src/order-records.mjs` holds shared enums and the
+  transaction. Retailer/tracking dedupe is judged on the effective
+  post-update row at the shared order-update point, so an update that
+  reopens a history order is refused when an open order already holds
+  the recycled key. `src/order-records.mjs` holds shared enums and the
   derived history rule; `src/order-transfer.mjs` holds the export
   storage form, typed document validation, import, and the pre-v5
   backfill shared with the v5 migration. The CLI stays network-free;

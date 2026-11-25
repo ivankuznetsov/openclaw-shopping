@@ -198,6 +198,31 @@ test("clear-delivery-estimate clears text, source and checked-at too", () => {
   assert.ok(cleared.availability_notes.includes("estimate not available"));
 });
 
+test("reopening a history order onto recycled tracking is refused on every mutating path", () => {
+  const now = "2026-11-25T10:00:00.000Z";
+  // add-merge via provider+order-ref extending the deadline.
+  const d = db();
+  const a = ok(["order", "add", "--retailer", "Shop", "--tracking-number", "T", "--provider", "shop", "--order-ref", "A-1", "--status", "delivered", "--return-deadline", "2026-11-01"], d, now).order;
+  assert.equal(a.in_history, true);
+  const b = ok(["order", "add", "--retailer", "Shop", "--tracking-number", "T"], d, now).order;
+  const merged = run(["order", "add", "--retailer", "Shop", "--provider", "shop", "--order-ref", "A-1", "--return-deadline", "2026-12-01"], d, now);
+  assert.equal(merged.json.error.code, "invalid_input");
+  assert.equal(merged.json.error.details.conflicting_order_id, b.id);
+  assert.equal(ok(["order", "show", a.id], d, now).order.return_deadline, "2026-11-01");
+  // Edit: reopening refused, a non-reopening edit on the history row is fine.
+  assert.equal(run(["order", "edit", a.id, "--return-deadline", "2026-12-01"], d, now).json.error.code, "invalid_input");
+  const carrier = ok(["order", "edit", a.id, "--carrier", "CarrierCo"], d, now).order;
+  assert.equal(carrier.carrier, "CarrierCo");
+  assert.equal(carrier.in_history, true);
+  // mark-kept after mark-returned would reopen via disposition.
+  const d2 = db();
+  const c = ok(["order", "add", "--retailer", "Shop", "--tracking-number", "T", "--status", "delivered", "--return-deadline", "2026-12-01"], d2, now).order;
+  ok(["order", "mark-returned", c.id], d2, now);
+  ok(["order", "add", "--retailer", "Shop", "--tracking-number", "T"], d2, now);
+  assert.equal(run(["order", "mark-kept", c.id], d2, now).json.error.code, "invalid_input");
+  assert.equal(ok(["order", "show", c.id], d2, now).order.disposition, "returned");
+});
+
 test("store files are owner-only (U0 gate)", { skip: process.platform === "win32" }, () => {
   const dir = makeTempDir();
   const d = path.join(dir, "sub", "s.sqlite3");

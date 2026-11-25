@@ -156,9 +156,22 @@ export function resolveOrderRef(db, ref, { now } = {}) {
   if (!rows.length) throw new CliError("not_found", `order not found: ${ref}`, { details: { candidates: [] } });
   return pick(rows);
 }
+// Dedupe is judged on the effective post-update row: a patch that reopens a
+// history order (via return_deadline, status, disposition, delivered_at, or
+// the delivered_at fallback to updated_at) must not leave two open orders
+// sharing one retailer/tracking-number key.
+function assertNoOpenTrackingCollision(db, candidate, now) {
+  if (!candidate?.tracking_number || isOrderInHistory(candidate, now)) return;
+  const rows = db.prepare("SELECT * FROM orders WHERE retailer_ci=? AND tracking_number=? AND id<>? ORDER BY created_at, id")
+    .all(candidate.retailer_ci, candidate.tracking_number, candidate.id ?? "");
+  const other = rows.find((r) => !isOrderInHistory(r, now));
+  if (other) collisionError(other);
+}
 function updateOrder(db, id, patch, now) {
   const keys = Object.keys(patch);
   if (!keys.length) return;
+  const current = getOrderRow(db, id);
+  if (current) assertNoOpenTrackingCollision(db, { ...current, ...patch, updated_at: now }, now);
   db.prepare(`UPDATE orders SET ${keys.map((k) => `${k}=?`).join(",")}, updated_at=? WHERE id=?`).run(...keys.map((k) => patch[k]), now, id);
 }
 function setOrderItems(ctx, orderId, items, now) {
@@ -288,11 +301,7 @@ export function orderAdd(ctx, { flags }) {
         const byProvider = findProviderRefOrder(ctx.db, effectiveProvider, effectiveRef);
         if (byProvider && byProvider.id !== target.id) collisionError(byProvider);
       }
-      const effectiveTracking = trackingNumber ?? target.tracking_number;
-      if (retailerCiValue !== target.retailer_ci || effectiveTracking !== target.tracking_number) {
-        const byTracking = findTrackingOrder(ctx.db, retailerCiValue, effectiveTracking, now);
-        if (byTracking && byTracking.id !== target.id) collisionError(byTracking);
-      }
+      // Tracking dedupe is enforced on the effective row in updateOrder.
       const patch = { retailer, retailer_ci: retailerCiValue };
       if (providerSupplied) patch.provider = provider;
       if (orderRef) patch.order_ref = orderRef;
@@ -333,6 +342,11 @@ export function orderAdd(ctx, { flags }) {
     }
     const id = ctx.idgen();
     const finalStatus = status ?? "placed";
+    assertNoOpenTrackingCollision(ctx.db, {
+      id, retailer_ci: retailerCiValue, tracking_number: trackingNumber, status: finalStatus,
+      disposition: null, return_deadline: returnDeadline,
+      delivered_at: finalStatus === "delivered" ? now : null, updated_at: now,
+    }, now);
     ctx.db.prepare(`INSERT INTO orders(id,item_id,order_reference_id,source,provider,retailer,retailer_ci,order_ref,carrier,tracking_number,tracking_link,items_text,ordered_at,status,delivery_estimate,estimate_source,estimate_checked_at,return_deadline,return_deadline_source,amount_paid,amount_currency,delivered_at,cancelled_at,created_at,updated_at)
       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
       .run(id, itemRow ? itemRow.id : null, null, "manual", provider, retailer, retailerCiValue,
@@ -460,14 +474,11 @@ export function orderEdit(ctx, { positionals, flags }) {
       if (next !== "delivered") patch.delivered_at = null; else if (!row.delivered_at) patch.delivered_at = now;
       if (next !== "cancelled") patch.cancelled_at = null; else if (!row.cancelled_at) patch.cancelled_at = now;
     }
-    // Dedupe collisions are refused, never merged.
+    // Dedupe collisions are refused, never merged. The tracking key is
+    // judged on the effective post-update row in updateOrder.
     const nextRef = patch.order_ref !== undefined ? patch.order_ref : row.order_ref;
     const byProvider = findProviderRefOrder(ctx.db, row.provider, nextRef);
     if (byProvider && byProvider.id !== row.id) collisionError(byProvider);
-    const nextTracking = patch.tracking_number !== undefined ? patch.tracking_number : row.tracking_number;
-    const nextCi = patch.retailer_ci ?? row.retailer_ci;
-    const byTracking = findTrackingOrder(ctx.db, nextCi, nextTracking, now);
-    if (byTracking && byTracking.id !== row.id) collisionError(byTracking);
     updateOrder(ctx.db, row.id, patch, now);
     if (items.length) { setOrderItems(ctx, row.id, items, now); updateOrder(ctx.db, row.id, { items_text: null }, now); }
     else if (itemsText) { ctx.db.prepare("DELETE FROM order_items WHERE order_id=?").run(row.id); updateOrder(ctx.db, row.id, { items_text: itemsText }, now); }
@@ -668,12 +679,9 @@ export function orderRecordCheck(ctx, { positionals, flags }) {
         const other = findProviderRefOrder(ctx.db, row.provider, o.order_ref);
         if (other && other.id !== row.id) collisionError(other);
       }
-      const effectiveCi = o.retailer ? nameCi(o.retailer) : row.retailer_ci;
-      const effectiveTracking = o.tracking_number ?? row.tracking_number;
-      if (effectiveTracking && (effectiveCi !== row.retailer_ci || effectiveTracking !== row.tracking_number)) {
-        const other = findTrackingOrder(ctx.db, effectiveCi, effectiveTracking, now);
-        if (other && other.id !== row.id) collisionError(other);
-      }
+      // Tracking dedupe is enforced on the effective row in updateOrder,
+      // so a deadline/status change that reopens this order is rechecked
+      // even when retailer/tracking themselves do not change.
     }
     const patch = { last_checked_at: checkedAt, last_check_outcome: doc.outcome, last_check_source: doc.source };
     if (row.poll_enabled) patch.next_poll_at = addMs(checkedAt, ORDER_POLL_INTERVAL_MS);

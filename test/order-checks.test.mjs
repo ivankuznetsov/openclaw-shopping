@@ -189,3 +189,27 @@ test("check validates the effective retailer/tracking pair after a retailer chan
   assert.equal(shown.retailer, "AudioStore");
   assert.equal(shown.tracking_number, null);
 });
+
+test("deadline extension reopening a history order onto recycled tracking is refused, writes nothing", () => {
+  const d = db();
+  const now = "2026-11-25T10:00:00.000Z";
+  const a = ok(["order", "add", "--retailer", "Shop", "--tracking-number", "T", "--status", "delivered", "--return-deadline", "2026-11-01"], d, now).order;
+  assert.equal(a.in_history, true);
+  const b = ok(["order", "add", "--retailer", "Shop", "--tracking-number", "T"], d, now).order;
+  assert.notEqual(b.id, a.id);
+  assert.equal(b.in_history, false);
+  // Retailer/tracking do not change, but the effective post-update row would
+  // be open again and collide with the recycled open order.
+  const r = run(["order", "record-check", a.id, "--input-json", check({ tracking_number: "T", return_deadline: "2026-12-01" })], d, now);
+  assert.equal(r.json.error.code, "invalid_input");
+  assert.equal(r.json.error.details.conflicting_order_id, b.id);
+  const shown = ok(["order", "show", a.id], d, now).order;
+  assert.equal(shown.return_deadline, "2026-11-01");
+  assert.equal(shown.in_history, true);
+  assert.equal(shown.last_check, null);
+  assert.equal(run(["export"], d, now).json.ok, true);
+  // A deadline change that keeps the order in history stays allowed.
+  const stillHistory = ok(["order", "record-check", a.id, "--input-json", check({ tracking_number: "T", return_deadline: "2026-11-02" })], d, now);
+  assert.equal(stillHistory.order.return_deadline, "2026-11-02");
+  assert.equal(stillHistory.order.in_history, true);
+});
