@@ -98,30 +98,42 @@ test("duplicates: same link warns, different model no warning, purchased no warn
 
 function seedListItemCandidate(db) {
   let list;
-  for (let i = 0; ; i++) {
+  for (let i = 0; i < 5; i++) {
     const r = runCli(["list", "create", `SeedList${i}`], { db });
     assert.equal(r.status, 0, r.stdout);
-    list = r.json.data.list;
-    if (list.id !== list.id.toLowerCase()) break;
+    const created = r.json.data.list;
+    if (created.id !== created.id.toLowerCase()) {
+      list = created;
+      break;
+    }
   }
+  if (!list) assert.fail("could not seed an id containing a letter");
   let item;
-  for (let i = 0; ; i++) {
+  for (let i = 0; i < 5; i++) {
     const r = runCli(["item", "add", `seed widget ${i}`, "--list", list.id], { db });
     assert.equal(r.status, 0, r.stdout);
-    item = r.json.data.item;
-    if (item.id !== item.id.toLowerCase()) break;
+    const created = r.json.data.item;
+    if (created.id !== created.id.toLowerCase()) {
+      item = created;
+      break;
+    }
   }
+  if (!item) assert.fail("could not seed an id containing a letter");
   let candidate;
-  for (let i = 0; ; i++) {
+  for (let i = 0; i < 5; i++) {
     const r = runCli([
       "candidate", "add", item.id,
       "--seller", `Shop ${i}`, "--link", `https://example.invalid/a${i}`,
       "--checked-at", "2026-11-05T10:00:00Z", "--evidence", "https://example.invalid/a",
     ], { db });
     assert.equal(r.status, 0, r.stdout);
-    candidate = r.json.data.candidate;
-    if (candidate.id !== candidate.id.toLowerCase()) break;
+    const created = r.json.data.candidate;
+    if (created.id !== created.id.toLowerCase()) {
+      candidate = created;
+      break;
+    }
   }
+  if (!candidate) assert.fail("could not seed an id containing a letter");
   return { list, item, candidate };
 }
 
