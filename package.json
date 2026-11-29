@@ -10,5 +10,34 @@
   },
   "scripts": {
     "test": "node --test"
-  }
+  },
+  "description": "A local shopping notebook for OpenClaw. Compare offers, watch prices and remember return deadlines.",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/ivankuznetsov/openclaw-shopping.git"
+  },
+  "files": [
+    ".codex-plugin/plugin.json",
+    "openclaw.plugin.json",
+    "SKILL.md",
+    "assets/icon.png",
+    "examples/live-gateway.json",
+    "bin/wants.mjs",
+    "src/*.mjs",
+    "src/currency-exponents.json",
+    "references/catalogue-install.md",
+    "references/check-format.md",
+    "references/cli.md",
+    "references/examples.md",
+    "references/live-verification.md",
+    "references/order-check-format.md",
+    "references/orders.md",
+    "references/private-terms-digest.mjs",
+    "references/purchase.md",
+    "references/research.md",
+    "references/smoke.md",
+    "scripts/telegram-export-evidence.mjs",
+    "scripts/verify-local-gateway.mjs",
+    "scripts/verify-local-telegram.mjs"
+  ]
 }

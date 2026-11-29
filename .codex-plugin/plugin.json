@@ -1,0 +1,14 @@
+{
+  "name": "openclaw-shopping",
+  "description": "A local shopping notebook for OpenClaw. Compare offers, watch prices and remember return deadlines.",
+  "version": "0.1.0",
+  "skills": "./",
+  "interface": {
+    "displayName": "Shopping",
+    "defaultPrompt": [
+      "Save a pair of noise-cancelling headphones under £150.",
+      "Compare the options I shortlisted.",
+      "When is the return deadline for my latest order?"
+    ]
+  }
+}

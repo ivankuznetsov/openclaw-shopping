@@ -5,15 +5,16 @@
   dependencies; no `dependencies` in `package.json`, no install step
   needed to run tests (`node --test`) or the CLI
   (`node bin/wants.mjs`).
-- Host: OpenClaw loads the skill (`SKILL.md` + `references/`); skill
-  install metadata declares `install: [{kind: node, package:
-  "openclaw-shopping", bins: ["wants"]}]`. npm publication is not yet
-  done (see [[gaps]]); the repo-checkout invocation is the interim
-  path.
+- OpenClaw discovers the packaged skill through the Codex bundle manifest.
+  The agent needs Node on its path and uses `node "{baseDir}/bin/wants.mjs"`
+  from the installed bundle. The public registry install remains unverified.
+  See `references/catalogue-install.md` for the tested local archive install.
 - Explicitly no dependency on Todero, Hive, Shopify Shop, or any
   network service for the wants runtime. Local recording is fully offline; `test/offline.test.mjs`
   scans `src/` and `bin/` for network/third-party imports.
-- Development: `node:test` + `node:assert/strict` only.
+- Unit tests use `node:test` and `node:assert/strict`. The clean-profile
+  install test needs npm, OpenClaw, jq and a POSIX shell. The live gateway
+  and Telegram checks run separately from the offline suite.
 
 - Optional purchase capability: the OpenClaw agent uses the independently installed
   Shopify Shop skill/CLI, discovered through `shop tools` and command schemas.

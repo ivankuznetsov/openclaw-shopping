@@ -1,7 +1,7 @@
 ---
 name: openclaw-shopping
 description: Save and manage shopping wants locally, research candidate offers with the Shop skill and web tools, compare them, remember accept/reject decisions across sessions, run explicit user-requested price watches with alerts, and track confirmed orders after purchase: delivery status and estimates, opt-in delivery polling, and request-only return-deadline reminders (lists, items, budgets, candidates, decisions, shortlists, price watches, purchases made elsewhere, orders, export and deletion). Use when the user wants to remember something to buy later, review outstanding wants, research or compare offers for a saved item, watch a price, record a purchase, ask where an order is or what its order number is, or set a return-deadline reminder. Use explicit purchase assistance through the external Shop CLI when requested; wants only records procedure.
-metadata: {"openclaw":{"requires":{"bins":["wants"]},"install":[{"kind":"node","package":"openclaw-shopping","bins":["wants"]}]}}
+metadata: {"openclaw":{"requires":{"bins":["node"]}}}
 ---
 
 # OpenClaw Shopping: wants, research and purchase assistance
@@ -18,10 +18,11 @@ skill and web tools, and `wants` only records what was found. Read
 `references/examples.md` for worked examples, and
 `references/purchase.md` for guarded Shop purchase assistance.
 
-If the `wants` binary is not installed globally, run it from a checkout
-of this repository as `node <skill-dir>/bin/wants.mjs ...` with the same
-arguments. Running it from a checkout requires Node >=22.5 (the same
-floor as `engines` in `package.json`).
+Run each `wants` example below and in the references with
+`node "{baseDir}/bin/wants.mjs"` followed by the same arguments.
+OpenClaw resolves `{baseDir}` to the installed skill directory. The
+bundled CLI requires Node 22.5 or newer. In a shell with the matching
+`wants` CLI installed, the examples also run as written.
 
 ## When to use this skill
 

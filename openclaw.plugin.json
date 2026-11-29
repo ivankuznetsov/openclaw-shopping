@@ -1,0 +1,13 @@
+{
+  "id": "openclaw-shopping",
+  "name": "Shopping",
+  "description": "A local shopping notebook for OpenClaw. Compare offers, watch prices and remember return deadlines.",
+  "categories": [
+    "productivity"
+  ],
+  "configSchema": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {}
+  }
+}

@@ -172,3 +172,7 @@ absolute directory containing the loaded skill, including symlink installations.
   storage form, typed document validation, import, and the pre-v5
   backfill shared with the v5 migration. The CLI stays network-free;
   the agent performs each live check per `references/orders.md`.
+
+### Live shopping verification
+
+`scripts/verify-local-gateway.mjs` uses distinct sessions on the local gateway to save and recall a tagged fixture. It checks the SQLite record independently. The optional `--examples` run also checks a fictional order and two UK retailer variants against their current storefront prices. `scripts/verify-local-telegram.mjs` generates prompts for a private bot chat and correlates the tagged item, manual order and reminder state with evidence from the receiving client. The two checks and their usage are documented in `references/live-verification.md`.
