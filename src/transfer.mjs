@@ -1,10 +1,11 @@
+import { ORDER_TABLES, backfillOrdersFromReferences, exportOrders, importOrders, orderCollectionCounts, validateOrderDocument } from "./order-transfer.mjs";
 import { exportPurchases, importPurchases, purchaseCollectionCounts, validatePurchaseDocument } from "./purchase-transfer.mjs";
 import { purchaseRef, purchaseText, purchaseTimestamp } from "./purchase-records.mjs";
 import fs from "node:fs";
 import path from "node:path";
 import { candidateStorageForm, decisionScopeKey, effectiveRejection, itemStorageForm } from "./commands.mjs";
 import { CliError } from "./errors.mjs";
-import { isUlid } from "./ids.mjs";
+import { createIdGenerator, isUlid } from "./ids.mjs";
 import { acquireLifecycleLease } from "./lifecycle-lock.mjs";
 import { canonicalizeDbPath, resolveDbPath } from "./paths.mjs";
 import { CANDIDATE_AVAILABILITIES, CANDIDATE_CONDITIONS, CURRENT_SCHEMA_VERSION, RESERVED_TABLES } from "./schema.mjs";
@@ -12,7 +13,7 @@ import { CANDIDATE_AVAILABILITIES, CANDIDATE_CONDITIONS, CURRENT_SCHEMA_VERSION,
 export const FIRST_CLASS_TABLES = ["candidate_offers", "decisions", "order_references"];
 export const WATCH_HISTORY_TABLES = ["watch_check_runs", "watch_observations", "watch_notifications", "watch_notification_offers"];
 const PURCHASE_TABLES = ["purchase_attempts", "purchase_attempt_lines", "purchase_approvals", "purchase_attempt_events"];
-const COUNT_TABLES = [...FIRST_CLASS_TABLES, ...RESERVED_TABLES, ...WATCH_HISTORY_TABLES, ...PURCHASE_TABLES];
+const COUNT_TABLES = [...FIRST_CLASS_TABLES, ...RESERVED_TABLES, ...WATCH_HISTORY_TABLES, ...PURCHASE_TABLES, ...ORDER_TABLES];
 import { mapSqliteError } from "./store.mjs";
 import {
   canonicalTimestamp, CONDITIONS, FREQUENCIES, invalid, isValidDate, isValidMoney, nameCi, validateCurrency, validateDate, validateEnum, validateMoney, validateName, validateQuantity,
@@ -59,6 +60,7 @@ export function exportStore(ctx, { hooks = {} } = {}) {
       data[t] = rows;
     }
     exportPurchases(db,data);
+    exportOrders(db,data);
     const doc = {
       format: "openclaw-shopping-export",
       format_version: 1,
@@ -210,7 +212,20 @@ function migratePurchaseDocument(doc) {
   }
   return {...doc,schema_version:4};
 }
-export const EXPORT_MIGRATION_STEPS = [migrateV1Document,migratePurchaseDocument];
+function migrateOrderDocument(doc) {
+  if (!doc || !Number.isInteger(doc.schema_version) || doc.schema_version<1 || doc.schema_version>=5 || !doc.data) return doc;
+  doc.data.order_notifications ??= [];
+  doc.data.order_reminders ??= [];
+  if (doc.data.orders === undefined) {
+    // Pre-tracking documents materialize orders from confirmed references
+    // (grouped per provider/order_ref, polling and reminders off).
+    const itemIds = new Set((Array.isArray(doc.data.items) ? doc.data.items : []).map((r) => r && r.id));
+    const refs = Array.isArray(doc.data.order_references) ? doc.data.order_references.filter((r) => r && typeof r === "object") : [];
+    doc.data.orders = backfillOrdersFromReferences(refs, itemIds, createIdGenerator());
+  }
+  return {...doc,schema_version:5};
+}
+export const EXPORT_MIGRATION_STEPS = [migrateV1Document,migratePurchaseDocument,migrateOrderDocument];
 
 export function migrateExportDocument(doc, steps = EXPORT_MIGRATION_STEPS) {
   let current = doc;
@@ -465,6 +480,7 @@ function validateDocument(doc) {
     }
   }
   validatePurchaseDocument(data);
+  validateOrderDocument(data, doc.exported_at);
   // Reserved
   for (const t of RESERVED_TABLES) {
     const rows = data[t] || [];
@@ -755,6 +771,7 @@ export function importStore(ctx, rawDoc, { hooks = {} } = {}) {
       }
     }
     importPurchases(db,data);
+    importOrders(db,data);
     const fk = db.prepare("PRAGMA foreign_key_check").all();
     if (fk.length) {
       throw new CliError("invalid_input", `import failed foreign key check on ${fk[0].table}`, { details: { table: fk[0].table } });
@@ -763,6 +780,7 @@ export function importStore(ctx, rawDoc, { hooks = {} } = {}) {
     const out = { counts: { lists: (data.lists || []).length, items: items.length } };
     for (const t of COUNT_TABLES) out.counts[t] = (data[t] || []).length;
     Object.assign(out.counts,purchaseCollectionCounts(data));
+    Object.assign(out.counts,orderCollectionCounts(data));
     if (warnings.length) out.warnings = warnings;
     return out;
   } catch (e) {

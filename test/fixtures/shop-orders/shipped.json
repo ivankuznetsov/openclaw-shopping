@@ -1,0 +1,1 @@
+{"provider":"shop","result":"ok","order_id":"123-1234567-1234567","status":"shipped","carrier":"FixturePost","tracking_number":"FX123456789","tracking_link":"https://example.invalid/track/FX123456789","delivery_estimate_latest":"2026-11-20","delivery_estimate_text":"18-20 Nov","return_deadline":"2026-12-20","items":[{"title":"Coat","status":"shipped"}]}

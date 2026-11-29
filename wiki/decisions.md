@@ -85,3 +85,11 @@
   and rebuilds locks rather than trusting open flags. Existing manual/reserved
   records gain no invented provider proof. Restoring pre-v4 backups or delete-all
   loses later guards/recovery history and is never a recovery-buy shortcut.
+- 2026-11-25 — After-purchase tracking (schema v5): a separate
+  `orders` table is the tracking record while `order_references`
+  stays the purchase-confirmation record; delivery estimates and
+  return deadlines are day-granular dates while checks/reminders are
+  instants; push notifications are scheduled-check-only and
+  deduplicated per transition; reminders are request-only local
+  records delivered through an atomic claim (no exactly-once claim);
+  order details are excluded from any Todero sync shape.

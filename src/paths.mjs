@@ -29,8 +29,12 @@ function ioError(message) {
 
 function realParent(parent, createParent, original) {
   if (createParent) {
+    const existed = fs.existsSync(parent);
     try {
-      fs.mkdirSync(parent, { recursive: true });
+      fs.mkdirSync(parent, { recursive: true, mode: 0o700 });
+      // Owner-only for directories this tool created; never chmod a
+      // pre-existing user-owned parent.
+      if (!existed) try { fs.chmodSync(parent, 0o700); } catch { /* filesystem may not support modes */ }
     } catch (e) {
       throw ioError(`cannot create directory for database path ${original}: ${e.message}`);
     }

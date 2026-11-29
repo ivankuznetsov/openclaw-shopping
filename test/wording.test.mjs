@@ -138,3 +138,18 @@ test('unconfirmed workflow messages do not assert a purchase; confirmed/manual/p
     for(const m of f.data.checkout.messages)assert.equal(unconfirmedPurchaseAssertion(m.content,f.data.checkout.status),false);
   }
 });
+
+test("order docs never assert delivery facts for unsupported tracking; skill no longer defers tracking", () => {
+  const skill = fs.readFileSync(path.join(REPO, "SKILL.md"), "utf8");
+  assert.ok(!skill.includes("Order tracking is deferred"));
+  assert.ok(!skill.includes("Tracking remains deferred"));
+  const guaranteedDelivery = /\bwill (?:arrive|be delivered) on\b|\bguaranteed delivery\b|\barrives on \d/i;
+  for (const rel of ["references/orders.md", "references/order-check-format.md", "references/examples.md"]) {
+    const text = fs.readFileSync(path.join(REPO, rel), "utf8");
+    assert.ok(!guaranteedDelivery.test(text), `${rel} asserts a delivery fact`);
+  }
+  const orders = fs.readFileSync(path.join(REPO, "references/orders.md"), "utf8");
+  assert.ok(orders.includes("Tracking isn't available from <retailer>"));
+  assert.ok(orders.includes("needs you to reconnect"));
+  assert.ok(guaranteedDelivery.test("It will arrive on Tuesday"), "negative control fires");
+});

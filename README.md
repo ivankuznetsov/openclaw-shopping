@@ -7,13 +7,15 @@ The product direction is in [docs/product-brief.md](docs/product-brief.md)
 (part A is this product; part C covers the optional Todero connection).
 
 Current status: the JSON-only, stdlib Node >=22.5 `wants` CLI stores lists,
-research candidates/history/decisions, shortlists, price watches and guarded
-purchase-attempt records in local SQLite (schema v4). The OpenClaw agent follows
+research candidates/history/decisions, shortlists, price watches, guarded
+purchase-attempt records and after-purchase order tracking (delivery
+estimates, opt-in polling, return-deadline reminders) in local SQLite
+(schema v5). The OpenClaw agent follows
 [the purchase workflow](references/purchase.md) and uses the optional external
 Shop CLI for live supported checkouts. Wants never makes network calls or
 handles payment credentials. Every purchase needs explicit user approval;
 uncertain outcomes remain locked until a confirming requested read or warned
-user closure. Tracking and Todero sync remain deferred.
+user closure. Todero sync remains deferred; order details are never synced.
 
 Run `node bin/wants.mjs …` from this checkout. `node --test` runs offline local
 recording and synthetic workflow tests; these do not establish live merchant,
