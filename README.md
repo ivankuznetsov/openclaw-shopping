@@ -1,65 +1,55 @@
 # OpenClaw Shopping
 
-Keep a wishlist in the chat where you thought of the item. Tell OpenClaw what matters, compare offers when you're ready, and keep the return date alongside the order.
+Keep a wishlist in chat. When you're ready to choose, see the products, what they cost and which one fits what you asked for.
 
-> **You** · Save a “Pocket field notebook” with a £12 budget. I want a navy cover and dotted pages.
+> **You** · I'm after a little navy notebook with dotted pages, about £12. Can you save that for later?
 >
-> **You, in a fresh chat** · What budget and cover or page details did I save for the Pocket field notebook?
+> **Later** · Wait, how much did I say I wanted to spend on the notebook?
 >
-> **OpenClaw** · Target budget: £12.00. Navy cover, dotted pages.
+> **OpenClaw** · You said about £12.
 
-The reply above came from a live OpenClaw gateway reading the saved record in a new session. The demo used a private test database. [Run the same check](references/live-verification.md) · [See the live test result](examples/live-gateway.json)
+That exchange happened in Telegram. Shopping saved the notebook and its budget locally. On the same gateway, a separate test also recovered the saved budget and preferences from a fresh conversation.
 
-## What to ask
+## “Which would you get?”
 
-| When | Try asking |
+The shopper had spotted two Rhodia A6 pads at Cult Pens. They asked to see both with pictures. OpenClaw recommended the black wirebound pad because it had the dotted pages they wanted. It also pointed out that neither cover was navy.
+
+| What showed up in chat | What mattered |
 | --- | --- |
-| Comparing offers | “Compare the two notebooks I shortlisted. Include delivery to the UK and flag any shipping price you couldn't verify.” |
-| Waiting for a better price | “Watch the dotted notebook and tell me if the delivered price drops below £10.” |
-| Recording a purchase elsewhere | “I bought the notebook at Paper Corner. Save receipt DEMO-NB-1042 and the 12 December return deadline.” |
-| Remembering a return | “Remind me in this chat three days before the return deadline.” |
+| **Rhodia A6 wirebound · £3.60** | Black cover, dotted pages. The closer match for someone who wants to sketch or plan on a dot grid. |
+| **Rhodia No. 13 head-stapled · £1.89** | Orange cover and a slimmer top edge. The retailer offered lined or squared paper. |
 
-Saving an item leaves research and price watches off until you ask. Supported purchases use Shopify's Shop CLI and require your approval. The shopping records live in a local SQLite database. Your configured chat, model and any services used for research or checkout receive the information needed for their part.
+The Telegram reply included both product photos and retailer links. The individual wirebound card also offered a **View at Cult Pens** button for the exact dotted variant. These are UK item prices checked on 29 November 2026. Postage and delivered totals were unknown. [View the wirebound notebook at Cult Pens](https://cultpens.com/products/rhodia-classic-wirebound-notepad-a6-105-x-148?variant=43185211867379) · [View the stapled notebook at Cult Pens](https://cultpens.com/products/rhodia-head-stapled-notepad-no-13-a6-105-x-148-orange?variant=43185207738611)
 
-[Install from a local package](references/catalogue-install.md) · [Live verification](references/live-verification.md) · [Worked CLI examples](references/examples.md)
+## Try it in your chat
 
-## Which notebook actually fits?
+- **Something to come back to** — “I'm after a little navy notebook with dotted pages, about £12. Can you save that for later?”
+- **Help deciding** — “Can you show me those two with pictures? Which would you get?”
+- **After buying elsewhere** — “I bought the dotted one in the end. The shop gives me 14 days for returns. Can you remind me the day before?”
 
-For the notebook above, OpenClaw compared two real A6 pads from Cult Pens. The £3.60 wirebound pad had dotted pages in black or orange. The £1.89 black head-stapled pad came lined or squared. Both fit the item budget. Neither offered the requested navy cover, and the comparison left the delivered totals unknown. These were UK prices observed on 29 November 2026. [Wirebound A6](https://cultpens.com/products/rhodia-classic-wirebound-notepad-a6-105-x-148) · [Head-stapled No. 13](https://cultpens.com/products/rhodia-head-stapled-notepad-no-13-a6-105-x-148-black)
+In the live Telegram run, the shopper asked for a reminder in five minutes. One reminder appeared, and the shopper replied directly to it 83 seconds later.
 
-## Where did I buy that?
+Saving and comparing work without a shopping account. Your lists and receipts live in SQLite on your machine. Research uses your agent's web tools or the optional Shop skill. Your chat provider receives the replies. You choose when to start a price watch or set a reminder. Supported checkouts need the separate Shopify Shop CLI and your explicit approval.
 
-A purchase made elsewhere can go into the same notebook as an online order. In a live gateway example, OpenClaw linked a manual receipt from the fictional retailer Paper Corner to the saved notebook. When asked for the return deadline, it answered **12 December 2026**. The date was stored on the order. The user could still decide whether to request a reminder.
+## Try the local package
 
-## How it works
+Install a reviewed bundle into your test profile and confirm the skill is available to your agent:
 
-The JSON-only `wants` CLI runs on Node 22.5 or later and stores lists,
-research candidates/history/decisions, shortlists, price watches, guarded
-purchase-attempt records and after-purchase order tracking (delivery
-estimates, opt-in polling, return-deadline reminders) in local SQLite
-(schema v5). The OpenClaw agent follows
-[the purchase workflow](references/purchase.md) and uses the optional external
-Shop CLI for live supported checkouts. Wants never makes network calls or
-handles payment credentials. Every purchase needs explicit user approval;
-uncertain outcomes remain locked until a confirming requested read or warned
-user closure. Todero sync remains deferred; order details are never synced.
+```sh
+openclaw plugins install ./openclaw-shopping-0.1.0.tgz --force --accept-capabilities
+openclaw skills info openclaw-shopping --agent main --json
+```
 
-Run `node bin/wants.mjs …` from this checkout. `node --test` runs offline local
-recording and synthetic workflow tests; these do not establish live merchant,
-UK delivery or arbitrary future agent behavior. MacOS/Node-floor/live smoke
-coverage must be reported separately. Schema upgrades make private backups;
-restoring an older backup loses later purchase/recovery protections. There is
-no lossless downgrade. Exports contain private complete checkout/order links.
+The package includes the guides `references/catalogue-install.md` and `references/live-verification.md`, recorded results at `examples/live-gateway.json` and `examples/live-telegram.json`, and a portable product card at `examples/product-card.json`. Open these paths in the installed package or checkout. Use the install command shown by ClawHub once a public release is available.
 
-Boundaries that every change must respect:
+## Reproduce the examples
 
-- Works fully without Todero or any Todero account; connecting is a choice,
-  never a prerequisite or a repeated prompt.
-- Shopping records (lists, wants, research, decisions, watches, order
-  references) live in a local structured store with deterministic CLI
-  operations and portable export/delete.
-- Reuses OpenClaw for conversation, input, tools and scheduling, and the
-  Shopify Shop skill/CLI for supported catalogue, cart, checkout and orders;
-  never copies payment logic or stores payment credentials.
-- No unattended buying, proprietary catalogue, hosted storage requirement,
-  automatic email ingestion, or dependence on Hive.
+From a checkout, use a local agent that shares the gateway workspace:
+
+```sh
+node scripts/verify-local-gateway.mjs --agent main --workspace "$AGENT_WORKSPACE" --examples
+node scripts/verify-local-telegram.mjs plan --bot-username MyShoppingBot
+node scripts/verify-product-cards.mjs "$OPENCLAW_SOURCE"
+```
+
+The gateway runner checks live retail prices and a fictional order in an isolated store. The Telegram runner checks the receiving chat separately. The card check exercises OpenClaw's channel renderers offline. In the checkout, `node --test` runs the local regression suite. The bundled `wants` CLI uses Node 22.5 or newer and supports export and deletion. Exports may include private order and checkout links.

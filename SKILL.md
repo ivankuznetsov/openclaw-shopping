@@ -107,6 +107,14 @@ The full workflow is in `references/research.md`; the essentials:
    best offer found among the sources checked, naming those sources;
    never claim an offer is the best or lowest beyond the sources
    checked.
+   When shoppers ask what to get or to see options, send a compact product
+   card for each of the best two or three eligible offers. Use OpenClaw’s
+   shared `message` send action in the current conversation: a real retailer
+   product photo as `media`, a caption with the exact model, variant, price,
+   postage and why it fits, and a retailer URL button in `presentation`.
+   Use the same fields and clickable link in channels with text-only
+   delivery. Follow the example in `references/research.md`, section 7.
+   Keep internal item IDs, test labels and CLI terminology out of the chat.
 5. Re-verify any candidate marked `stale` (checked more than 7 days
    ago) at the source before recommending it, and re-record it.
 6. Record the user's accept/reject decisions immediately with

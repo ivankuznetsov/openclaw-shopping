@@ -1,14 +1,14 @@
 {
   "name": "openclaw-shopping",
-  "description": "A local shopping notebook for OpenClaw. Compare offers, watch prices and remember return deadlines.",
+  "description": "Save a wishlist in chat, compare products with photos and prices, and remember when to return what you bought.",
   "version": "0.1.0",
   "skills": "./",
   "interface": {
     "displayName": "Shopping",
     "defaultPrompt": [
-      "Save a pair of noise-cancelling headphones under £150.",
-      "Compare the options I shortlisted.",
-      "When is the return deadline for my latest order?"
+      "I'm after a little navy notebook with dotted pages, about £12. Can you save that for later?",
+      "I need a pocket notebook under £12. Can you show me a couple with dotted pages?",
+      "I bought a pair of shoes today and have 14 days to return them. Can you remind me the day before?"
     ]
   }
 }

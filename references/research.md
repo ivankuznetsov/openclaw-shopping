@@ -118,6 +118,36 @@ Present offers only from `wants candidate compare <item-ref>` output:
   you actually read and say what remains unverified; do not present
   the text match as a verdict either way.
 
+### Product cards in conversation
+
+Start with the choice a shopper faces. If they ask “Which would you get?”,
+give one sentence about the deciding feature. Send the strongest matching
+offer first. Usually two cards fit on a phone. Use the user's words for
+follow-ups such as “Do you want dots or is lined paper fine?”
+
+For each eligible offer, use OpenClaw's `message` tool with `action: "send"`
+to the **current chat or thread**. Supply the retailer's HTTPS product image
+as `media` when the page identifies the product it depicts. Prefer the exact
+variant and a photo of that single product. A shared image that illustrates a
+different colour is misleading. If no suitable image is available, send the
+card without a photo. The `message` field is its visible caption. Keep it to
+a title and two or three short lines with the merchant, item price, known
+delivered total or unknown postage, decisive fit or mismatch, and checked
+date. Pass its one shopping link in the portable `presentation` field:
+
+```json
+{"blocks":[{"type":"buttons","buttons":[{"label":"View at Cult Pens","action":{"type":"url","url":"https://cultpens.com/products/rhodia-classic-wirebound-notepad-a6-105-x-148"}}]}]}
+```
+
+The package includes a complete dated example in `examples/product-card.json`. Telegram can display the photo, caption and inline URL button. Other channel
+adapters render supported controls. For a plain chat or a chat without the
+send tool, reply inline with the same title, price, fit and retailer URL.
+After sending through the message tool, avoid repeating its cards in a
+second reply. A failed media fetch can fall back to a text card once the
+channel has confirmed failure. An uncertain delivery should be checked
+before another send. The retailer button opens a product page. Saving,
+watching and buying follow their usual conversation and approval flows.
+
 ## 8. Freshness
 
 Stored prices are labelled, never rechecked silently. Before

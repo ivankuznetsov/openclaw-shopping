@@ -38,6 +38,9 @@ isolated node --input-type=module -e '
 ' "$skill_dir/assets/icon.png"
 test -f "$skill_dir/references/private-terms-digest.mjs"
 test -f "$skill_dir/references/live-verification.md"
+test -f "$skill_dir/examples/product-card.json"
+test -f "$skill_dir/examples/live-telegram.json"
+isolated node "$skill_dir/scripts/verify-product-cards.mjs" --help > /dev/null 2>&1
 test -f "$skill_dir/scripts/verify-local-gateway.mjs"
 test -f "$skill_dir/scripts/telegram-export-evidence.mjs"
 # This also resolves the export evidence module in the installed package.

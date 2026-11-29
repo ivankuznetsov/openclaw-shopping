@@ -31,7 +31,7 @@ test("a dry plan provides a unique and reusable run, and checking absent data cr
 
 test("local data and Telegram observations independently gate success and duplicate reminders fail", () => {
   const db = path.join(makeTempDir(), "shopping.sqlite3");
-  const fixture = invoke(["plan", "--run", run]).data;
+  const fixture = invoke(["plan", "--protocol", "tagged", "--run", run]).data;
   const created = "2026-01-03T09:00:00.000Z";
   const due = "2026-01-03T09:05:00.000Z";
   const secretDestination = "private-fixture-destination";
@@ -41,7 +41,7 @@ test("local data and Telegram observations independently gate success and duplic
     return r.json.data;
   };
   const check = (...args) => {
-    const result = invoke(["check", "--run", run, "--db", db, ...args]);
+    const result = invoke(["check", "--protocol", "tagged", "--run", run, "--db", db, ...args]);
     assert.ok(!result.raw.includes(secretDestination));
     return result;
   };
@@ -99,9 +99,9 @@ function saveExport(folder, chat) {
 test("Desktop export, bot identity, store and observed window independently gate a passing local run", () => {
   const folder = makeTempDir();
   const db = path.join(folder, "shopping.sqlite3");
-  const fixture = invoke(["plan", "--run", run]).data;
+  const fixture = invoke(["plan", "--protocol", "tagged", "--run", run]).data;
   const check = (args, extra = []) => {
-    const result = invoke(["check", "--run", run, "--db", db, ...args, ...extra]);
+    const result = invoke(["check", "--protocol", "tagged", "--run", run, "--db", db, ...args, ...extra]);
     for (const secret of [privateLabel, botId, ownerId, "blue notebook", "private-route", "Return deadline reminder", folder]) {
       assert.ok(!result.raw.includes(secret), "the verifier must not print chat, destination, or export metadata");
     }
@@ -141,7 +141,7 @@ test("Desktop export, bot identity, store and observed window independently gate
 
 test("export rejects copied, forwarded, misattributed, mistimed and duplicate evidence", async () => {
   const { assessTelegramExport, readTelegramExport } = await import("../scripts/telegram-export-evidence.mjs");
-  const fixture = invoke(["plan", "--run", run]).data;
+  const fixture = invoke(["plan", "--protocol", "tagged", "--run", run]).data;
   const folder = makeTempDir();
   function assess(change, fireAt = due) {
     const chat = chatExport(fixture);
@@ -206,4 +206,114 @@ test("optional draft links encode each prompt for the requested bot", () => {
   assert.deepEqual(data.draftLinks.map(link => new URL(link).searchParams.get("text")), data.prompts);
   assert.ok(data.draftLinks.every(link => new URL(link).pathname === "/NotebookQABot"));
   assert.equal(invoke(["plan", "--bot-username", "bad/name"]).code, 2);
+});
+
+
+test("a normal shopping conversation correlates the receipt, linked notebook and local write times", () => {
+  const folder = makeTempDir();
+  const db = path.join(folder, "shopping.sqlite3");
+  const args = ["--run", run, "--receipt", "PC-48271"];
+  const fixture = invoke(["plan", ...args]).data;
+  assert.equal(fixture.protocol, "natural");
+  assert.ok(fixture.prompts.every(p => !p.includes(run) && !/QA|exact|test|record|stored|checkout/i.test(p)));
+  assert.equal(fixture.prompts[1], "Wait, how much did I say I wanted to spend on the notebook?");
+  assert.equal(fixture.windowMarker, "Thanks, got it!");
+  const start = Date.parse(created) / 1000;
+  const at = sec => new Date((start + sec) * 1000).toISOString();
+  const command = (sec, args) => {
+    const result = runCli(args, { db, env: { OPENCLAW_SHOPPING_NOW: at(sec) } });
+    assert.equal(result.status, 0, result.stdout + result.stderr);
+    return result.json.data;
+  };
+  const item = command(1, ["item", "add", "Little notebook", "--must", "navy cover", "--prefer", "dotted pages",
+    "--budget-amount", "12", "--budget-currency", "GBP"]).item;
+  const order = command(15, ["order", "add", "--order-ref", fixture.orderRef, "--retailer", "Paper Corner", "--item-ref", item.id]).order;
+  const reminder = command(15, ["order", "reminder-add", order.id, "--destination", "private-route", "--at", at(314)]).reminder;
+  command(315, ["order", "reminder-claim", reminder.id]);
+  command(316, ["order", "reminder-sent", reminder.id]);
+
+  const row = (id, actor, time, text, fields) => ({ id, type: "message", from_id: "user" + actor,
+    date_unixtime: String(start + time), text, ...fields });
+  const [save, recall, schedule] = fixture.prompts;
+  const sample = {
+    id: Number(botId), name: privateLabel, type: "bot_chat",
+    messages: [
+      row(1, ownerId, -600, save),
+      row(2, ownerId, -500, recall),
+      row(3, ownerId, -400, schedule.replace(fixture.orderRef, "PC-10001")),
+      row(10, ownerId, 0, save),
+      row(11, botId, 2, "Saved to your wishlist: a small navy notebook with dotted pages, around £12."),
+      row(12, ownerId, 5, recall),
+      row(13, botId, 7, "You said about £12."),
+      row(14, ownerId, 8, "Can you show me both?"),
+      row(15, botId, 9, "The dotted one is £3.60."),
+      row(16, ownerId, 14, schedule),
+      row(17, botId, 17, `I’ll remind you here at 08:05 GMT to check the notebook’s return date on your Paper Corner receipt, ${fixture.orderRef}.`),
+      row(18, botId, 316, reminder.text),
+      row(19, ownerId, 378, "Thanks, got it!", { reply_to_message_id: 18 }),
+    ],
+  };
+  function check(change = () => {}) {
+    const chat = structuredClone(sample);
+    change(id => chat.messages.find(m => m.id === id), chat.messages);
+    return invoke(["check", ...args, "--db", db, ...saveExport(folder, chat)]);
+  }
+  const span = text => ({ type: "plain", text });
+  const paragraph = text => ({ type: "paragraph", text });
+  const rich = (get, id, blocks) => {
+    const row = get(id);
+    delete row.text;
+    row.rich_message = { rtl: false, part: false, blocks };
+  };
+  const naturalReminder = `Check the return date for your dotted notebook on Paper Corner receipt ${fixture.orderRef}.`;
+  const rendered = (get) => {
+    for (const id of [11, 13, 17]) rich(get, id, [paragraph(span(get(id).text))]);
+    rich(get, 13, [paragraph({ type: "concat", text: [
+      span("You said about "), { type: "bold", text: { type: "text_link", href: "https://example.test", text: span("£12") } }, span("."),
+    ] }), { type: "footer", text: span("Details") }]);
+    rich(get, 18, [paragraph(span(naturalReminder))]);
+  };
+  const richResult = check(get => {
+    rendered(get);
+    get(19).edited_unixtime = String(start + 387); // a later reaction on the timed acknowledgement
+  });
+  assert.equal(richResult.code, 0, richResult.raw);
+  for (const blocks of [
+    [{ type: "blockquote", text: span(naturalReminder) }],
+    [paragraph({ type: "strikethrough", text: span(naturalReminder) })],
+    [paragraph(span("Message status")), { type: "footer", text: span(naturalReminder) }],
+    [paragraph(span(naturalReminder)), { type: "buttons" }],
+    [paragraph(span(naturalReminder.split(" on ")[0])), paragraph(span("on Paper Corner receipt " + fixture.orderRef))],
+    [paragraph(span(naturalReminder.replace("PC-", "PC-0")))],
+    [paragraph(span(naturalReminder.replace("Paper Corner", "another shop")))],
+    [paragraph(span(naturalReminder.replace("dotted notebook", "lined journal")))],
+    [paragraph(span("Don't " + naturalReminder))],
+    [paragraph(span("For example, " + naturalReminder))],
+  ]) assert.equal(check(get => { rendered(get); rich(get, 18, blocks); }).code, 3);
+  assert.equal(check((get, rows) => {
+    rendered(get);
+    get(19).id = 20;
+    rows.splice(-1, 0, row(19, botId, 330, reminder.text));
+  }).code, 1, "both the canonical and natural reminder count toward duplicate delivery");
+  const accepted = check();
+  assert.equal(accepted.code, 0, accepted.raw);
+  for (const change of [
+    get => { get(11).text = "I haven't saved a notebook."; },
+    get => { get(13).text = "You said £120."; },
+    get => { get(13).text = "Maybe £12?"; },
+    get => { get(13).text = "Not £12. Your budget was £23."; },
+    get => { get(13).forwarded_from = "other"; },
+    get => { get(17).text = "I couldn't set the reminder."; },
+    get => { get(18).text = "Please check something unrelated."; },
+    get => { get(19).reply_to_message_id = 17; },
+    get => { get(19).date_unixtime = String(start + 336); get(19).edited_unixtime = String(start + 390); },
+    get => { get(16).date_unixtime = String(start + 16); },
+    get => { get(10).date_unixtime = String(start + 2); },
+  ]) assert.equal(check(change).code, 3);
+  assert.equal(check((get, rows) => {
+    get(19).id = 20;
+    rows.splice(-1, 0, { ...get(18), id: 19, date_unixtime: String(start + 320) });
+  }).code, 1);
+  command(380, ["item", "edit", item.id, "--budget-amount", "5"]);
+  assert.equal(check().code, 1);
 });

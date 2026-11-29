@@ -1,0 +1,50 @@
+{
+  "date": "2026-11-29",
+  "openclaw": "2026.11.6",
+  "client": "Telegram Desktop",
+  "evidence": "Single-chat export and independent local shopping-store inspection",
+  "status": "passed",
+  "wishlist": {
+    "saved": true,
+    "recalledBudget": {
+      "amount": "12.00",
+      "currency": "GBP"
+    }
+  },
+  "comparison": {
+    "productPhotos": 2,
+    "offers": [
+      {
+        "product": "Rhodia Classic Wirebound Notepad A6 (105 x 148)",
+        "variant": "Dot Grid / Black",
+        "currency": "GBP",
+        "itemPrice": "3.60",
+        "retailerUrl": "https://cultpens.com/products/rhodia-classic-wirebound-notepad-a6-105-x-148?variant=43185211867379"
+      },
+      {
+        "product": "Rhodia Head-Stapled Notepad No.13 A6 (105 x 148) Orange",
+        "variant": "5 x 5 squared / Single",
+        "currency": "GBP",
+        "itemPrice": "1.89",
+        "retailerUrl": "https://cultpens.com/products/rhodia-head-stapled-notepad-no-13-a6-105-x-148-orange?variant=43185207738611"
+      }
+    ]
+  },
+  "retailerButton": {
+    "label": "View at Cult Pens",
+    "url": "https://cultpens.com/products/rhodia-classic-wirebound-notepad-a6-105-x-148?variant=43185211867379",
+    "photoWidth": 500,
+    "photoHeight": 500
+  },
+  "reminder": {
+    "delivered": 1,
+    "observationSeconds": 83,
+    "verifiedNativeReply": true,
+    "store": {
+      "status": "passed",
+      "fireAt": "2026-11-29T12:45:38.000Z",
+      "claimedAt": "2026-11-29T12:45:46.032Z",
+      "sentAt": "2026-11-29T12:45:55.298Z"
+    }
+  }
+}
