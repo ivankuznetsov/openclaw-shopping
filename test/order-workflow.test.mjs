@@ -36,6 +36,30 @@ function confirmedOrder() {
 }
 const LATER = "2026-11-15T12:00:00.000Z";
 
+test("manual tracking updates preserve the identity of a confirmed Shop order", () => {
+  const s = confirmedOrder();
+  const order = s.ok(["order", "show", "Coat"]).order;
+  const byTracking = ["order", "add", "--retailer", order.retailer, "--tracking-number", "TRK-1"];
+  const byReference = ["order", "add", "--retailer", order.retailer, "--provider", "shop", "--order-ref", order.order_ref];
+  s.ok(["order", "edit", order.id, "--tracking-number", "TRK-1"]);
+
+  for (const args of [
+    [...byTracking, "--provider", "manual"], [...byTracking, "--provider", "other"],
+    [...byTracking, "--order-ref", "OTHER-REF"],
+    ["order", "edit", order.id, "--order-ref", "OTHER-REF"], ["order", "edit", order.id, "--order-ref", ""],
+  ]) {
+    const result = s.call([...args, "--carrier", "Wrong carrier"]);
+    assert.equal(result.json?.error?.code, "invalid_input", JSON.stringify(args));
+    assert.equal(s.ok(["order", "show", order.id]).order.carrier, null);
+  }
+
+  const merged = s.ok([...byTracking, "--carrier", "Courier"]);
+  assert.equal(merged.created, false);
+  assert.equal(merged.order.order_reference_id, order.order_reference_id);
+  assert.equal(s.ok(byReference).order.id, order.id);
+  assert.equal(s.ok(["order", "list", "--status", "all"]).orders.length, 1);
+});
+
 test("acceptance 1: confirmed Shop purchase auto-records an order, recallable after restart", () => {
   const s = confirmedOrder();
   const orders = s.ok(["order", "list", "--status", "all"]).orders;

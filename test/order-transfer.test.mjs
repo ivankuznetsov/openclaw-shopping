@@ -148,3 +148,31 @@ test("recycled tracking number shared by history and open rows imports cleanly",
   assert.equal(r.json?.ok, true, JSON.stringify(r.json));
   assert.equal(ok(["order", "list", "--status", "all"], target).orders.length, 2);
 });
+
+test("polling an imported undated delivery preserves history when its tracking number has been reused", () => {
+  const d = db();
+  const now = "2026-12-15T10:00:00.000Z";
+  const add = ["order", "add", "--retailer", "MegaStore", "--tracking-number", "RECYCLED1"];
+  const previous = ok([...add, "--status", "delivered", "--provider", "shop", "--order-ref", "OLD-1"], d).order;
+  const current = ok(add, d, now).order;
+  ok(["order", "start-polling", current.id], d, now);
+  const doc = ok(["export"], d, now);
+  const legacy = doc.data.orders.find((o) => o.id === previous.id);
+  Object.assign(legacy, { delivered_at: null, poll_enabled: true, poll_enabled_at: T0, next_poll_at: T0 });
+
+  const target = db();
+  ok(["import", "-"], target, now, { input: JSON.stringify(doc) });
+  const tick = ok(["order", "due"], target, now);
+  assert.deepEqual(tick.stopped, [previous.id]);
+  assert.deepEqual(tick.due.map((o) => o.id), [current.id]);
+  ok(["order", "stop-polling", previous.id], target, now);
+  ok(["order", "edit", previous.id, "--status", "delivered"], target, now);
+  ok([...add, "--status", "delivered", "--provider", "shop", "--order-ref", "OLD-1"], target, now);
+  const restored = db();
+  ok(["import", "-"], restored, now, { input: JSON.stringify(ok(["export"], target, now)) });
+  const [history] = ok(["order", "list", "--status", "history"], restored, now).orders;
+  assert.equal(history.id, previous.id);
+  assert.equal(history.delivered_at, null);
+  const reopen = run(["order", "edit", previous.id, "--status", "shipped"], restored, now);
+  assert.equal(reopen.json.error.code, "invalid_input");
+});

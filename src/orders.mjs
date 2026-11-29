@@ -171,8 +171,25 @@ function updateOrder(db, id, patch, now) {
   const keys = Object.keys(patch);
   if (!keys.length) return;
   const current = getOrderRow(db, id);
-  if (current) assertNoOpenTrackingCollision(db, { ...current, ...patch, updated_at: now }, now);
-  db.prepare(`UPDATE orders SET ${keys.map((k) => `${k}=?`).join(",")}, updated_at=? WHERE id=?`).run(...keys.map((k) => patch[k]), now, id);
+  if (!current) return;
+  const candidate = { ...current, ...patch };
+  // Undated legacy deliveries use their last update to anchor the 30-day
+  // history window. Preserve it until the order leaves that state.
+  if (candidate.status !== "delivered" || candidate.delivered_at) candidate.updated_at = now;
+  assertNoOpenTrackingCollision(db, candidate, now);
+  db.prepare(`UPDATE orders SET ${keys.map((k) => `${k}=?`).join(",")}, updated_at=? WHERE id=?`).run(...keys.map((k) => patch[k]), candidate.updated_at, id);
+  if (candidate.status !== current.status && ["delivered", "cancelled"].includes(current.status)) {
+    supersedePendingNotifications(db, id);
+  } else if (candidate.return_deadline !== current.return_deadline) {
+    db.prepare("UPDATE order_notifications SET status='superseded' WHERE order_id=? AND kind='return_deadline_changed' AND status IN ('pending','undelivered')").run(id);
+  }
+}
+function setOrderStatus(patch, row, status, at) {
+  patch.status = status;
+  if (status !== "delivered") patch.delivered_at = null;
+  else if (row.status !== status) patch.delivered_at = at;
+  if (status !== "cancelled") patch.cancelled_at = null;
+  else if (row.status !== status) patch.cancelled_at = at;
 }
 function setOrderItems(ctx, orderId, items, now) {
   ctx.db.prepare("DELETE FROM order_items WHERE order_id=?").run(orderId);
@@ -227,6 +244,11 @@ function supersedePendingNotifications(db, orderId) {
 function findProviderRefOrder(db, provider, orderRef) {
   if (!orderRef || provider === "manual") return null;
   return db.prepare("SELECT * FROM orders WHERE provider=? AND order_ref=? ORDER BY created_at, id LIMIT 1").get(provider, orderRef) ?? null;
+}
+function assertConfirmedIdentity(row, provider, orderRef) {
+  if (row.source !== "provider") return;
+  if (provider !== row.provider) invalid("cannot change the provider of a confirmed order");
+  if (row.order_ref !== null && orderRef !== row.order_ref) invalid("cannot change the reference of a confirmed order");
 }
 function findTrackingOrder(db, retailerCiValue, trackingNumber, now) {
   if (!trackingNumber) return null;
@@ -300,6 +322,7 @@ export function orderAdd(ctx, { flags }) {
       if (effectiveProvider !== target.provider || effectiveRef !== target.order_ref) {
         const byProvider = findProviderRefOrder(ctx.db, effectiveProvider, effectiveRef);
         if (byProvider && byProvider.id !== target.id) collisionError(byProvider);
+        assertConfirmedIdentity(target, effectiveProvider, effectiveRef);
       }
       // Tracking dedupe is enforced on the effective row in updateOrder.
       const patch = { retailer, retailer_ci: retailerCiValue };
@@ -309,11 +332,7 @@ export function orderAdd(ctx, { flags }) {
       if (trackingNumber) patch.tracking_number = trackingNumber;
       if (trackingLink) patch.tracking_link = trackingLink;
       if (orderedAt) patch.ordered_at = orderedAt;
-      if (status) {
-        patch.status = status;
-        if (status === "delivered" && !target.delivered_at) patch.delivered_at = now;
-        if (status === "cancelled" && !target.cancelled_at) patch.cancelled_at = now;
-      }
+      if (status) setOrderStatus(patch, target, status, now);
       if (amount) { patch.amount_paid = amount.amount; patch.amount_currency = amount.currency; }
       if (returnDeadline) { patch.return_deadline = returnDeadline; patch.return_deadline_source = "user"; }
       if (deliveryEstimate) { patch.delivery_estimate = deliveryEstimate; patch.estimate_source = "user"; patch.estimate_checked_at = now; }
@@ -469,16 +488,14 @@ export function orderEdit(ctx, { positionals, flags }) {
     if (itemRow) patch.item_id = itemRow.id;
     if (flags["clear-item"]) patch.item_id = null;
     if (flags.status !== undefined) {
-      const next = validateEnum(flags.status, ORDER_STATUSES, "status");
-      patch.status = next;
-      if (next !== "delivered") patch.delivered_at = null; else if (!row.delivered_at) patch.delivered_at = now;
-      if (next !== "cancelled") patch.cancelled_at = null; else if (!row.cancelled_at) patch.cancelled_at = now;
+      setOrderStatus(patch, row, validateEnum(flags.status, ORDER_STATUSES, "status"), now);
     }
     // Dedupe collisions are refused, never merged. The tracking key is
     // judged on the effective post-update row in updateOrder.
     const nextRef = patch.order_ref !== undefined ? patch.order_ref : row.order_ref;
     const byProvider = findProviderRefOrder(ctx.db, row.provider, nextRef);
     if (byProvider && byProvider.id !== row.id) collisionError(byProvider);
+    assertConfirmedIdentity(row, row.provider, nextRef);
     updateOrder(ctx.db, row.id, patch, now);
     if (items.length) { setOrderItems(ctx, row.id, items, now); updateOrder(ctx.db, row.id, { items_text: null }, now); }
     else if (itemsText) { ctx.db.prepare("DELETE FROM order_items WHERE order_id=?").run(row.id); updateOrder(ctx.db, row.id, { items_text: itemsText }, now); }
@@ -603,6 +620,9 @@ function buildOrderNotificationView(db, row) {
   try { payload = JSON.parse(row.payload); } catch { payload = null; }
   return { id: row.id, order_id: row.order_id, kind: row.kind, status: row.status, dedupe_key: row.dedupe_key, payload, created_at: row.created_at, delivered_at: row.delivered_at ?? null };
 }
+function notificationKey(kind, order) {
+  return `${kind}|${order.status}|${order.delivery_estimate ?? ""}|${order.return_deadline ?? ""}`;
+}
 function maybeNotify(ctx, { before, after, checkedAt }) {
   const db = ctx.db;
   const kinds = [];
@@ -616,7 +636,7 @@ function maybeNotify(ctx, { before, after, checkedAt }) {
   const view = buildOrderView(db, after, checkedAt);
   const what = derivedItemsText(db, after) ?? view.item_title ?? "your order";
   for (const kind of kinds) {
-    const key = `${kind}|${after.status}|${after.delivery_estimate ?? ""}|${after.return_deadline ?? ""}`;
+    const key = notificationKey(kind, after);
     const pendingSame = db.prepare("SELECT id FROM order_notifications WHERE order_id=? AND dedupe_key=? AND status IN ('pending','undelivered')").get(after.id, key);
     if (pendingSame) continue;
     db.prepare("UPDATE order_notifications SET status='superseded' WHERE order_id=? AND kind=? AND status IN ('pending','undelivered')").run(after.id, kind);
@@ -690,9 +710,7 @@ export function orderRecordCheck(ctx, { positionals, flags }) {
       let nextStatus = o.status ?? deriveStatusFromItems(o.items);
       if (terminal) nextStatus = null;
       if (nextStatus && nextStatus !== row.status) {
-        patch.status = nextStatus;
-        if (nextStatus === "delivered" && !row.delivered_at) patch.delivered_at = checkedAt;
-        if (nextStatus === "cancelled" && !row.cancelled_at) patch.cancelled_at = checkedAt;
+        setOrderStatus(patch, row, nextStatus, checkedAt);
         changes.push({ field: "status", from: row.status, to: nextStatus });
       }
       if (o.order_ref && !row.order_ref) patch.order_ref = o.order_ref;
@@ -750,6 +768,9 @@ export function orderStartPolling(ctx, { positionals, flags }) {
     if (["delivered", "cancelled"].includes(row.status) || row.disposition) invalid("cannot start polling for a delivered, cancelled, returned or kept order");
     const patch = { poll_enabled: 1, poll_enabled_at: now, next_poll_at: now, poll_stop_reason: null };
     if (flags.destination !== undefined) patch.notification_destination = guardFreeText(flags.destination, "destination", 500);
+    if (!row.poll_enabled || (patch.notification_destination !== undefined && patch.notification_destination !== row.notification_destination)) {
+      supersedePendingNotifications(ctx.db, row.id);
+    }
     updateOrder(ctx.db, row.id, patch, now);
   });
   return { data: { order: buildOrderView(ctx.db, getOrderRow(ctx.db, resolved.id), now) } };
@@ -787,11 +808,19 @@ export function orderDue(ctx) {
 }
 function notificationEligible(db, n) {
   const o = getOrderRow(db, n.order_id);
-  if (!o) return false;
-  let payload = null; try { payload = JSON.parse(n.payload); } catch { payload = null; }
-  const destOk = (payload?.destination ?? null) === (o.notification_destination ?? null);
-  const terminalExempt = ["delivered", "cancelled"].includes(n.kind) && o.poll_stop_reason === n.kind;
-  return destOk && !o.disposition && (Boolean(o.poll_enabled) || terminalExempt);
+  if (!o || o.disposition) return false;
+  let payload; try { payload = JSON.parse(n.payload); } catch { return false; }
+  if (!payload || (payload.destination ?? null) !== (o.notification_destination ?? null)) return false;
+  const deadlineNotice = n.kind === "return_deadline_changed";
+  if (deadlineNotice && (!o.return_deadline || n.dedupe_key !== notificationKey(n.kind, { ...payload, return_deadline: o.return_deadline }))) return false;
+  const terminal = deadlineNotice ? payload.status : n.kind;
+  if (terminal === "delivered" || terminal === "cancelled") {
+    // Both the terminal notice and an accompanying deadline came from the
+    // last opted-in check, before it automatically stopped polling.
+    const terminalAt = terminal === "delivered" ? o.delivered_at : o.cancelled_at;
+    return o.status === terminal && o.poll_stop_reason === terminal && terminalAt != null && terminalAt === payload.checked_at;
+  }
+  return Boolean(o.poll_enabled);
 }
 export function orderNotifications(ctx, { flags }) {
   const status = flags.status !== undefined ? validateEnum(flags.status, [...ORDER_NOTIFICATION_STATUSES, "all"], "status") : undefined;

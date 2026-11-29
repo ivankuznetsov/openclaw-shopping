@@ -154,6 +154,81 @@ test("terminal notification survives automatic poll stop for confirm; user stop 
   assert.equal(run(["order", "confirm-delivery", shipN.id], d).json.error.code, "invalid_input");
 });
 
+test("delivery and a newly reported return deadline can both be notified after the automatic stop", () => {
+  const d = db();
+  const o = addOrder(d);
+  ok(["order", "start-polling", o.id, "--destination", "chat-1"], d);
+  const observe = (order) => ok(["order", "record-check", o.id, "--scheduled", "--input-json", check({ order_ref: "AUD-1", ...order })], d);
+  observe({ status: "shipped", return_deadline: "2026-12-01" });
+  observe({ status: "delivered", return_deadline: "2026-12-05" });
+  const queued = ok(["order", "notifications"], d).notifications;
+  assert.deepEqual(queued.map((n) => n.kind).sort(), ["delivered", "return_deadline_changed"]);
+  const deadline = queued.find((n) => n.kind === "return_deadline_changed");
+  assert.match(deadline.payload.text, /2026-12-01 -> 2026-12-05/);
+  assert.equal(deadline.payload.destination, "chat-1");
+  ok(["order", "fail-delivery", deadline.id], d);
+  assert.equal(ok(["order", "confirm-delivery", deadline.id], d).changed, true);
+  ok(["order", "stop-polling", o.id], d);
+  assert.deepEqual(ok(["order", "notifications"], d).notifications, []);
+});
+
+test("a corrected deadline invalidates the queued terminal check's deadline alert", () => {
+  const d = db();
+  const o = addOrder(d);
+  ok(["order", "start-polling", o.id, "--destination", "chat-1"], d);
+  const recorded = ok(["order", "record-check", o.id, "--scheduled", "--input-json",
+    check({ order_ref: "AUD-1", status: "delivered", return_deadline: "2026-12-05" })], d);
+  const deadline = recorded.notification;
+  assert.equal(deadline.kind, "return_deadline_changed");
+  ok(["order", "edit", o.id, "--return-deadline", "2026-12-09"], d);
+  ok(["order", "edit", o.id, "--return-deadline", "2026-12-05"], d);
+  assert.deepEqual(ok(["order", "notifications"], d).notifications.map((n) => n.kind), ["delivered"]);
+  assert.equal(run(["order", "confirm-delivery", deadline.id], d).json.error.code, "invalid_input");
+  assert.equal(ok(["order", "notifications", "--status", "all"], d).notifications.find((n) => n.id === deadline.id).status, "superseded");
+});
+
+test("correcting delivery or cancellation retires terminal notices even across a polling restart", () => {
+  for (const status of ["delivered", "cancelled"]) {
+    const d = db();
+    const o = addOrder(d);
+    ok(["order", "start-polling", o.id, "--destination", "chat-1"], d);
+    const event = check({ order_ref: "AUD-1", status });
+    const first = ok(["order", "record-check", o.id, "--scheduled", "--input-json", event], d).notification;
+    if (status === "delivered") {
+      ok(["order", "fail-delivery", first.id], d);
+      ok(["order", "edit", o.id, "--status", "shipped"], d);
+    } else {
+      assert.equal(addOrder(d, ["--status", "shipped"]).id, o.id);
+    }
+    assert.deepEqual(ok(["order", "notifications"], d).notifications, []);
+    ok(["order", "start-polling", o.id], d);
+    assert.deepEqual(ok(["order", "notifications"], d).notifications, []);
+    const second = ok(["order", "record-check", o.id, "--scheduled", "--input-json", event], d, "2026-11-02T10:00:00.000Z").notification;
+    assert.deepEqual(ok(["order", "notifications"], d).notifications.map((n) => n.id), [second.id]);
+    assert.notEqual(second.id, first.id);
+    assert.equal(run(["order", "confirm-delivery", first.id], d).json.error.code, "invalid_input");
+    assert.equal(ok(["order", "confirm-delivery", second.id], d).changed, true);
+  }
+});
+
+test("old queued terminal notices are ineligible when an earlier version already corrected the status", () => {
+  const d = db();
+  const o = addOrder(d);
+  ok(["order", "start-polling", o.id], d);
+  ok(["order", "record-check", o.id, "--scheduled", "--input-json",
+    check({ order_ref: "AUD-1", status: "delivered", return_deadline: "2026-12-05" })], d);
+  const doc = ok(["export"], d);
+  // Older edits cleared delivered_at but kept the stop reason and pending notices.
+  doc.data.orders[0].status = "shipped";
+  doc.data.orders[0].delivered_at = null;
+  const restored = db();
+  assert.equal(runCli(["import", "-"], { db: restored, input: JSON.stringify(doc) }).json.ok, true);
+  assert.deepEqual(ok(["order", "notifications"], restored).notifications, []);
+  for (const n of doc.data.order_notifications) {
+    assert.equal(run(["order", "confirm-delivery", n.id], restored).json.error.code, "invalid_input");
+  }
+});
+
 test("default notification queue hides notices for a superseded destination", () => {
   const d = db();
   const o = addOrder(d);
