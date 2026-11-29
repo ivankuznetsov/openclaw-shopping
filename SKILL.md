@@ -1,6 +1,6 @@
 ---
 name: openclaw-shopping
-description: Save and manage shopping wants locally, research candidate offers with the Shop skill and web tools, compare them, remember accept/reject decisions across sessions, and run explicit user-requested price watches with alerts (lists, items, budgets, candidates, decisions, shortlists, price watches, purchases made elsewhere, export and deletion). Use when the user wants to remember something to buy later, review outstanding wants, research or compare offers for a saved item, watch a price, or record a purchase. Use explicit purchase assistance through the external Shop CLI when requested; wants only records procedure. Order tracking is deferred.
+description: Save and manage shopping wants locally, research candidate offers with the Shop skill and web tools, compare them, remember accept/reject decisions across sessions, run explicit user-requested price watches with alerts, and track confirmed orders after purchase: delivery status and estimates, opt-in delivery polling, and request-only return-deadline reminders (lists, items, budgets, candidates, decisions, shortlists, price watches, purchases made elsewhere, orders, export and deletion). Use when the user wants to remember something to buy later, review outstanding wants, research or compare offers for a saved item, watch a price, record a purchase, ask where an order is or what its order number is, or set a return-deadline reminder. Use explicit purchase assistance through the external Shop CLI when requested; wants only records procedure.
 metadata: {"openclaw":{"requires":{"bins":["wants"]},"install":[{"kind":"node","package":"openclaw-shopping","bins":["wants"]}]}}
 ---
 
@@ -33,7 +33,8 @@ data, or delete it.
 
 For explicit purchase requests, follow `references/purchase.md` and the installed Shop skill.
 Keep save → shortlist → prepare checkout → approve purchase → confirmed order visible.
-Accepting an offer only chooses and shortlists it. Tracking remains deferred.
+Accepting an offer only chooses and shortlists it. A confirmed order is
+recorded for tracking automatically; see "After purchase" below.
 
 Saving an item never starts research and never starts a price watch.
 Research and watches run only when the user explicitly asks for them.
@@ -196,11 +197,23 @@ watches automatically — mention that in those confirmations.
 5. Deliver `failing` and `expired` notices the same way. The default
    queue already includes undelivered `expired` notices awaiting
    retry; deliver or retry them here, once per tick.
-6. End-of-run bookkeeping: re-run `wants watch list` and
-   `wants watch notifications`, and disable the shared automation
-   only when no active or paused watch remains and the delivery
-   queue is empty (no pending notification and no undelivered
-   `expired` notice). Expiry that happened during this run is handled
+6. Orders phase: run `wants order due`; for each due order perform one
+   live check and `wants order record-check --scheduled` (see "After
+   purchase"), deliver `wants order notifications` payloads like watch
+   payloads (including eligible `undelivered` retries, once per tick),
+   and deliver `reminders_due` only through `wants order
+   reminder-claim` → send the claimed `text` to its stored
+   `destination` (with the reminder-id idempotency key where the host
+   supports one) → `wants order reminder-sent` on success. When a send
+   outcome is ambiguous, leave the reminder `claimed` for the
+   re-acknowledge/reclaim path in `references/orders.md`.
+7. End-of-run bookkeeping: re-run `wants watch list`,
+   `wants watch notifications`, `wants order notifications`, and
+   `wants order reminder-list`, and disable the shared automation only
+   when no active or paused watch remains, no order has polling
+   enabled, both notification delivery queues are empty (no pending
+   notification and no undelivered `expired` notice), and no pending
+   reminder remains. Expiry that happened during this run is handled
    here, and unresolved final notices keep their retry ticks.
 
 Only the CLI decides matches and alerts. Never announce a price drop
@@ -247,6 +260,71 @@ do not buy again until checked”. Only requested completed+order reads confirm;
 never re-complete or issue a replacement. There is no browser/spend-request
 fallback. Manual statements and warned closure follow the same reference.
 
+## After purchase
+
+Confirmed Shop orders already have a tracking record: `purchase
+confirm` creates it in the same transaction. The full procedure is in
+`references/orders.md`; the check document format is in
+`references/order-check-format.md`.
+
+1. Answer "where's my order?" and "what's the order number for X?"
+   from `wants order show <item or order ref>` or `wants order list`.
+   When the user asks for current status, refresh first with one live
+   check (step 3), then answer from the recorded result.
+2. Record a purchase made elsewhere with `wants order add` from what
+   the user actually said: `--retailer` plus at least one of
+   `--order-ref`, `--tracking-number`, `--item`/`--items-text`. Ask
+   only for that minimum when missing, and say the record is manually
+   tracked. For a researched item, carry product/manufacturer links
+   from the chosen candidate with `--link kind=url --link-source
+   research`. Show links as stored; never re-check them.
+3. One live check: read the order via the Shop order surface for
+   `shop` orders, the carrier tracking page for a stored
+   carrier+number where the carrier exposes a readable page, or the
+   retailer order page otherwise. Write the order-check document
+   copying identifiers and links verbatim — an `ok` document always
+   echoes the stored `order_ref` (or `tracking_number` for
+   tracking-only records) exactly; the CLI refuses a mismatch and
+   writes nothing. Record with `wants order record-check` (add
+   `--scheduled` only from the automation tick). Map provider failure
+   modes to outcomes: transport/provider error → `failed`, sign-in
+   required → `auth_required`, merchant/carrier with no order-status
+   surface → `unsupported`; never guess a status to fill `ok`. Relay
+   the returned `changes` and `availability_notes` verbatim, leading
+   with the degradation message when `tracking_state` is not
+   `supported`.
+4. Polling is opt-in per order, only on an explicit ask ("keep an eye
+   on delivery"): `wants order start-polling <order> --destination
+   <current conversation>`. Confirm back the ~6-hour cadence and stop
+   conditions: delivered, cancelled, 14 days past the latest estimate,
+   returned/kept, or user stop; polling pauses after 30 days without
+   a delivery estimate while manual refresh stays available. Then
+   find-or-create-or-re-enable the one shared automation named
+   `openclaw-shopping price watches` (the same one watches use; never
+   a second automation) — its tick includes the orders phase in the
+   scheduled run above. If the host cannot manage automations from a
+   skill, use the manual setup step in `references/smoke.md`.
+5. Reminders exist only on explicit request ("remind me before the
+   return deadline"): `wants order reminder-add <order> --destination
+   <current conversation>` (default: 3 days before the deadline at
+   09:00 UTC), then create the one-off OpenClaw schedule under the
+   returned `schedule.name` (find-or-create, never duplicate) whose
+   run does `wants order reminder-claim` → send the claimed text to
+   its destination → `wants order reminder-sent`. No claim, no send.
+   When any command reports `reminder_cancelled` or
+   `reminder_rescheduled`, remove or update the matching external
+   schedule in the same turn. If one-off schedules are unavailable on
+   the host, say so, find-or-create-or-re-enable the shared
+   automation instead (the reminder request authorises the shared
+   tick, not polling consent for the order), and tell the user timing
+   is then tick-granular (up to ~6 hours late).
+6. Return deadlines come from the provider or the user, never from a
+   policy calculation. When the deadline is unknown and the user
+   mentions a returns window, offer to record it with
+   `wants order edit --return-deadline`.
+7. `wants order mark-returned` / `mark-kept` record the user's own
+   marker only; they never arrange a return or contact a retailer.
+
 ## Purchases made elsewhere
 
 When the user says they bought something, record it with
@@ -285,3 +363,9 @@ different, smaller action; never escalate it to delete-all on your own.
 - If a local command returns `busy`, retry it shortly. A lost completion
   recording result is unknown; read state and never infer permission to send again. Never delete
   store or lock files by hand.
+- Never invent an order status, delivery estimate, carrier, or return
+  deadline. A failed check is reported as failed with the stored
+  last-checked time; an absent estimate stays absent.
+- Order details are never offered for any Todero sharing or sync.
+- Marking an order returned or kept records the marker only; never
+  claim a return was arranged.

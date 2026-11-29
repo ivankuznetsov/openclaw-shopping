@@ -1,3 +1,4 @@
+import { orderCollectionCounts } from "./order-transfer.mjs";
 import { purchaseCollectionCounts } from "./purchase-transfer.mjs";
 import fs from "node:fs";
 import * as commands from "./commands.mjs";
@@ -9,6 +10,7 @@ import { CURRENT_SCHEMA_VERSION } from "./schema.mjs";
 import { ensureSqliteOrReexec, UNAVAILABLE_MESSAGE } from "./sqlite.mjs";
 import { openStore } from "./store.mjs";
 import { deleteAll, exportStore, importStore } from "./transfer.mjs";
+import * as orders from "./orders.mjs";
 import * as watches from "./watches.mjs";
 
 export const VERSION = "0.1.0";
@@ -119,6 +121,34 @@ export const COMMANDS = [
   {"name": "purchase confirm", "summary": "Record purchase confirm locally", "positionals": ["attempt-ref"], "flags": {"checkout-id": "value", "provider-status": "value", "order-id": "value", "source": "value", "paid-total-minor": "value", "currency": "value", "permalink-url": "value", "user-requested": "bool"}, "requiredFlags": ["checkout-id", "provider-status", "order-id", "source"]},
   {"name": "purchase mark-unresolved", "summary": "Record purchase mark-unresolved locally", "positionals": ["attempt-ref"], "flags": {"reason": "value"}, "requiredFlags": ["reason"]},
   {"name": "purchase close-unresolved", "summary": "Record purchase close-unresolved locally", "positionals": ["attempt-ref"], "flags": {"reason": "value", "utterance": "value", "accept-duplicate-risk": "bool"}, "requiredFlags": ["reason", "utterance"]},
+  {
+    name: "order add", summary: "Record a manually tracked order (retailer plus order ref, tracking number or item text)", positionals: [],
+    flags: { retailer: V, provider: V, "order-ref": V, carrier: V, "tracking-number": V, "tracking-link": V, item: M, "items-text": V, "ordered-at": V, status: V, amount: V, currency: V, "return-deadline": V, "delivery-estimate": V, "item-ref": V, link: M, "link-source": V },
+    requiredFlags: ["retailer"],
+  },
+  { name: "order list", summary: "List tracked orders (default: open only)", positionals: [], flags: { status: V, item: V } },
+  { name: "order show", summary: "Show one tracked order", positionals: ["order-ref"], flags: {} },
+  {
+    name: "order edit", summary: "Edit a tracked order (patch semantics)", positionals: ["order-ref"],
+    flags: { retailer: V, carrier: V, "clear-carrier": B, "tracking-number": V, "clear-tracking-number": B, "tracking-link": V, "clear-tracking-link": B, "order-ref": V, "ordered-at": V, amount: V, currency: V, "clear-amount": B, "return-deadline": V, "clear-return-deadline": B, "delivery-estimate": V, "clear-delivery-estimate": B, item: M, "items-text": V, "clear-items": B, link: M, "link-source": V, "clear-links": M, "item-ref": V, "clear-item": B, status: V },
+  },
+  { name: "order mark-returned", summary: "Mark an order returned (record-keeping only)", positionals: ["order-ref"], flags: {} },
+  { name: "order mark-kept", summary: "Mark an order kept (record-keeping only)", positionals: ["order-ref"], flags: {} },
+  { name: "order remove", summary: "Permanently delete one tracked order", positionals: ["order-ref"], flags: {} },
+  { name: "order record-check", summary: "Record one agent-conducted delivery check for an order", positionals: ["order-ref"], flags: { input: V, "input-json": V, scheduled: B } },
+  { name: "order start-polling", summary: "Opt an order in to scheduled delivery polling", positionals: ["order-ref"], flags: { destination: V } },
+  { name: "order stop-polling", summary: "Stop scheduled delivery polling for an order", positionals: ["order-ref"], flags: {} },
+  { name: "order due", summary: "List orders due for a poll and overdue reminders (also applies poll stop rules)", positionals: [], flags: {} },
+  { name: "order notifications", summary: "List order notifications (default: the delivery queue)", positionals: [], flags: { status: V, order: V } },
+  { name: "order confirm-delivery", summary: "Confirm an order notification was delivered", positionals: ["notification-id"], flags: {} },
+  { name: "order fail-delivery", summary: "Record that an order notification delivery failed", positionals: ["notification-id"], flags: {} },
+  { name: "order reminder-add", summary: "Create the single return-deadline reminder for an order (only on explicit request)", positionals: ["order-ref"], flags: { "offset-days": V, at: V, destination: V } },
+  { name: "order reminder-list", summary: "List return-deadline reminders (default: pending)", positionals: [], flags: { status: V, order: V } },
+  { name: "order reminder-show", summary: "Show one return-deadline reminder", positionals: ["reminder-id"], flags: {} },
+  { name: "order reminder-cancel", summary: "Cancel a pending return-deadline reminder", positionals: ["reminder-id"], flags: {} },
+  { name: "order reminder-claim", summary: "Atomically claim a due reminder for delivery", positionals: ["reminder-id"], flags: {} },
+  { name: "order reminder-sent", summary: "Acknowledge a claimed reminder was sent", positionals: ["reminder-id"], flags: {} },
+  { name: "order reminder-reclaim", summary: "Return a stale claimed reminder to pending when no send landed", positionals: ["reminder-id"], flags: {} },
   { name: "export", summary: "Export the whole store as versioned JSON", positionals: [], flags: { out: V } },
   { name: "import", summary: "Import an export into an empty store (path or - for stdin)", positionals: ["path"], flags: {} },
   { name: "delete-all", summary: "Delete the whole store (requires --confirm-delete-all)", positionals: [], flags: { "confirm-delete-all": B } },
@@ -179,6 +209,27 @@ const HANDLERS = {
   "purchase confirm": commands.purchaseConfirm,
   "purchase mark-unresolved": commands.purchaseMarkUnresolved,
   "purchase close-unresolved": commands.purchaseCloseUnresolved,
+  "order add": orders.orderAdd,
+  "order list": orders.orderList,
+  "order show": orders.orderShow,
+  "order edit": orders.orderEdit,
+  "order mark-returned": orders.orderMarkReturned,
+  "order mark-kept": orders.orderMarkKept,
+  "order remove": orders.orderRemove,
+  "order record-check": orders.orderRecordCheck,
+  "order start-polling": orders.orderStartPolling,
+  "order stop-polling": orders.orderStopPolling,
+  "order due": orders.orderDue,
+  "order notifications": orders.orderNotifications,
+  "order confirm-delivery": orders.orderConfirmDelivery,
+  "order fail-delivery": orders.orderFailDelivery,
+  "order reminder-add": orders.orderReminderAdd,
+  "order reminder-list": orders.orderReminderList,
+  "order reminder-show": orders.orderReminderShow,
+  "order reminder-cancel": orders.orderReminderCancel,
+  "order reminder-claim": orders.orderReminderClaim,
+  "order reminder-sent": orders.orderReminderSent,
+  "order reminder-reclaim": orders.orderReminderReclaim,
   info: commands.info,
   export: exportCommand,
   import: importCommand,
@@ -339,6 +390,7 @@ function exportCommand(ctx, { flags }) {
     const counts = { lists: doc.data.lists.length, items: doc.data.items.length };
     for (const t of ["candidate_offers", "decisions", "watches", "watch_check_runs", "watch_observations", "watch_notifications", "watch_notification_offers", "order_references", "todero_mappings"]) counts[t] = (doc.data[t] || []).length;
     Object.assign(counts,purchaseCollectionCounts(doc.data));
+    Object.assign(counts,orderCollectionCounts(doc.data));
     return { data: { path: flags.out, counts } };
   }
   return { data: doc };

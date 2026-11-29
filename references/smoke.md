@@ -110,3 +110,21 @@ Before scratch cleanup or restoring an older backup, inspect open/attempted/
 unresolved history and warn that deletion loses recovery and duplicate-charge
 protections. Deletion never cancels an order. No screenshot, recording, live
 signed-in smoke or real purchase is a release requirement.
+
+## Optional live order-tracking smoke (manual, not a gate)
+
+With a real confirmed Shop order in the store: run `wants order list`
+and confirm the order was recorded automatically at confirmation.
+Perform one live check through the Shop order surface, record it with
+`wants order record-check`, and confirm `changes` and
+`availability_notes` describe the provider result without invented
+fields. Opt the order into polling (`wants order start-polling`),
+create or re-enable the shared `openclaw-shopping price watches`
+automation manually if the host cannot do it from the skill, and run
+one tick end to end (`wants order due` → check → notification
+delivery). Add a return-deadline reminder for an order with a known
+deadline, create the one-off schedule named by `order reminder-add`,
+and verify claim → send → `reminder-sent` fires exactly once. Live
+Shop order-read fields, carrier pages, and OpenClaw one-off reminder
+schedules are unverified until this smoke runs; record the outcome in
+`wiki/gaps.md`.

@@ -50,7 +50,9 @@ Key modules:
 - `src/money.mjs` — preserves research's canonical 2dp text arithmetic and
   adds exact currency-exponent-aware purchase conversion/comparison using the
   checked-in SIX ISO List One metadata in `src/currency-exponents.json`.
-  Unknown exponents/unrepresentable values fail; no rounding or FX.
+  Unknown exponents/unrepresentable values fail; no rounding or FX. Order
+  `amount_paid` uses exponent-aware text (2dp minimum, widened to the currency
+  exponent) on write, check, confirm, migration, backfill, and import.
 - `src/purchase-records.mjs` — shared field allowlists/validators, purchase
   state constants, shared event transition map and approval TTL, canonical
   safe-terms digest, original approval expiry,
@@ -145,3 +147,28 @@ refusal guards and CLI currency-exponent validation. A real-clock purchase
 prepare/approve/begin/confirm/export/delete/import test covers restorable history.
 Installed purchase digest recipes resolve helpers from `WANTS_SKILL_DIR`, the
 absolute directory containing the loaded skill, including symlink installations.
+
+- `src/orders.mjs` — after-purchase tracking (schema v5): durable
+  `orders` records (separate from purchase-confirmation
+  `order_references`) with plain-text items, typed links, a
+  latest-check summary on the order row (no check-history table),
+  strict `openclaw-shopping-order-check` recording with identifier
+  binding, per-order ~6h polling with stop rules, deduplicated
+  change notifications through the two-phase delivery handoff, and
+  request-only return-deadline reminders with an atomic pre-send
+  claim. `purchase confirm` materialises the order row in its
+  transaction. Its provider and existing order reference stay attached to the
+  confirmed order when later edits or tracking matches update its details.
+  A scheduled delivery check can report both delivery and a changed return
+  deadline after polling stops. Correcting the status invalidates stale
+  terminal alerts before delivery or retry. Retailer/tracking dedupe is judged on the effective
+  post-update row at the shared order-update point, so an update that
+  reopens a history order is refused when an open order already holds
+  the recycled key. Imported delivered rows with an unknown delivery time
+  keep their original `updated_at` as the start of the 30-day window until
+  the order leaves that state. Polling and repeated status updates therefore
+  preserve the history boundary. `src/order-records.mjs` holds shared enums and the
+  derived history rule; `src/order-transfer.mjs` holds the export
+  storage form, typed document validation, import, and the pre-v5
+  backfill shared with the v5 migration. The CLI stays network-free;
+  the agent performs each live check per `references/orders.md`.

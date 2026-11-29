@@ -23,9 +23,12 @@ test("help lists every command once and topics work", () => {
   for (const expected of ["item add", "item list", "export", "import", "delete-all", "info", "help", "--version"]) {
     assert.ok(names.includes(expected), `help missing ${expected}`);
   }
-  // still-reserved tables have no commands
+  // todero remains reserved with no commands; orders are first-class (v5).
   for (const n of names) {
-    assert.ok(!/todero|order/.test(n), `help must not expose reserved command ${n}`);
+    assert.ok(!/todero/.test(n), `help must not expose reserved command ${n}`);
+  }
+  for (const expected of ["order add", "order list", "order show", "order record-check", "order reminder-add"]) {
+    assert.ok(names.includes(expected), `help missing ${expected}`);
   }
   for (const expected of ["candidate add", "candidate list", "candidate show", "candidate edit", "candidate archive", "candidate unarchive", "decision add", "decision list", "candidate compare", "item resume"]) {
     assert.ok(names.includes(expected), `help missing ${expected}`);
