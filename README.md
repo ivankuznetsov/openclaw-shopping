@@ -18,7 +18,7 @@ Tap **Add to cart** to prepare a merchant cart and see its total. In this
 30 November 2026 example, Shop confirmed one Zenbook at £1,114. The shopper
 could open the cart to review delivery and payment. **Add to wishlist** and
 **Add to shopping list** save the exact product locally. Tap **View wishlist**
-after saving or ask “Show my wishlist.” To share it, tap **Prepare to share**,
+after saving or ask “Show my wishlist.” To share it, tap **Share**,
 review the item names, then use Telegram’s **Forward** to choose a recipient.
 The copy stays as it was when you shared it.
 

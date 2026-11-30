@@ -86,6 +86,6 @@ cart IDs, private continuation URLs, and chat exports out of shared receipts.
 
 To check wishlist navigation, save an item from its card and tap **View
 wishlist** on the confirmation. Compare the displayed titles with
-`wants list titles Wishlist`. Tap **Prepare to share** and check that the
+`wants list titles Wishlist`. Tap **Share** and check that the
 new message contains only the active item names and a heading. Stop there
 when verifying; the shopper chooses the recipient in the Telegram client.

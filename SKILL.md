@@ -69,7 +69,7 @@ private route flags, then `NO_REPLY`. **Share** is read-only: omit route flags
 and return the snapshot text exactly once as the ordinary response in this
 private chat. The shopper reviews that message and chooses where to forward it.
 In other private chats render the returned messages once.
-A question about sharing calls for explaining **Prepare to share**; it does
+A question about sharing calls for explaining **Share**; it does
 not select a recipient. A list view or share request reads local titles and
 does not need product research.
 

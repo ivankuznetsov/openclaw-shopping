@@ -38,6 +38,6 @@ export function listMessages(name, titles, share) {
     page += entry;
   }
   pages.push({message:page});
-  if (!share) pages.at(-1).presentation = control(name, "share", "Prepare to share");
+  if (!share) pages.at(-1).presentation = control(name, "share", "Share");
   return pages;
 }

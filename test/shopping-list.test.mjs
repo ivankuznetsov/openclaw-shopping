@@ -40,13 +40,14 @@ test("view and share read one active list, and forwarding only includes its item
   assert.equal(runCli(["item","archive","Old pen"],{db}).status,0);
   const [view] = messages("view","wishlist");
   assert.equal(view.message,"Your wishlist\n• Pocket notebook");
+  assert.equal(button(view).label, "Share");
   assert.deepEqual(readTap(button(view).action.value),{action:"share",list:"Wishlist"});
   const preview = [{message:"My wishlist\n• Pocket notebook"}];
   assert.deepEqual(messages("share","wishlist"),preview);
   assert.deepEqual(messages("share","wishlist","--telegram-private","1234","--account","default"),preview);
 });
 
-test("long lists stay within the client limit and prepare-to-share only appears once", () => {
+test("long lists stay within the client limit and the Share button only appears once", () => {
   const titles = Array(20).fill("A".repeat(500));
   const view = listMessages("Shopping list", titles, false);
   assert.ok(view.length > 1);

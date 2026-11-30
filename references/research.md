@@ -173,8 +173,8 @@ ask for the link. Never choose an offer by its position in the conversation.
 - **View wishlist / View shopping list.** For the decoded `view` action, use
   `shopping-list.mjs view wishlist` or `view shopping` with the same private
   route flags. This also answers “What's on my wishlist?”. Only active titles
-  from that list appear. The viewer offers **Prepare to share**.
-- **Prepare to share.** For the decoded `share` action run `shopping-list.mjs
+  from that list appear. The viewer offers **Share**.
+- **Share.** For the decoded `share` action run `shopping-list.mjs
   share wishlist` or `share shopping` in the same private chat. The separate
   message is a snapshot the shopper can preview and forward using their chat
   client. Omit route flags. The helper returns `delivery: "reply-in-current-chat"`
