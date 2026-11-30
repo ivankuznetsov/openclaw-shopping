@@ -41,6 +41,8 @@
     "references/research.md",
     "references/smoke.md",
     "scripts/recommendation-card.mjs",
+    "scripts/private-telegram.mjs",
+    "scripts/shopping-list.mjs",
     "scripts/telegram-export-evidence.mjs",
     "scripts/telegram-product-card-evidence.mjs",
     "scripts/verify-local-gateway.mjs",

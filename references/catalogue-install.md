@@ -32,7 +32,7 @@ chat’s existing `channels.telegram.direct.<chat-id>.systemPrompt` to direct
 shopping replies to the Shopping skill. Keep any instructions already there.
 For example, “For shopping recommendations and price questions, send the
 openclaw-shopping recommendation card in this private chat. Use Shop for the
-catalogue and cart. After the card is sent, return NO_REPLY.” Once Telegram
+catalogue and cart. For save, view and prepare-to-share actions, use the Shopping list helper in this private chat. After native delivery, return NO_REPLY.” Once Telegram
 applies the configuration, ask an ordinary shopping question and inspect the
 first reply. The acceptance check exercises a real button tap.
 

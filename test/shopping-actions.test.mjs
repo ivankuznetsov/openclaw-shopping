@@ -48,8 +48,12 @@ test("web offers retain their exact link and only offer supported actions", () =
 test("tapping a list action twice saves one active item per named list", () => {
   const db = path.join(makeTempDir(), "shopping.sqlite");
   const save=(list,link)=>runCli(["card","save","A6 dotted pad","--link",link,"--list",list],{db}).json;
-  assert.equal(save("wishlist",url).data.created,true);
-  assert.equal(save("wishlist",url.replace("utm_source=shopify","_gsid=abc")).data.created,false);
+  const first = save("wishlist",url).data;
+  assert.equal(first.created,true);
+  assert.equal(first.reply.message,"Added to your wishlist.");
+  const repeated = save("wishlist",url.replace("utm_source=shopify","_gsid=abc")).data;
+  assert.equal(repeated.created,false);
+  assert.equal(repeated.reply.message,"Already on your wishlist.");
   assert.equal(save("shopping",url).data.created,true);
   assert.equal(save("shopping",url.replace("variant=100","variant=101")).data.created,true);
 });

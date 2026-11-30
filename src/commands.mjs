@@ -1,3 +1,4 @@
+import { saveConfirmation } from "./shopping-list.mjs";
 import { productUrl, savedProductIdentity } from "./shopping-card.mjs";
 import { isUlid } from './ids.mjs';
 import { APPROVAL_TTL_MS, PURCHASE_TRANSITIONS, validPurchaseTransition, PURCHASE_COLUMNS, PURCHASE_STATES, allowFields, insertPurchaseRow, parsePurchaseJson, purchaseCurrency, purchaseDigest, purchaseMinor, purchaseOptions, purchaseQuantity, purchaseRef, purchaseShop, purchaseText, purchaseTimestamp, purchaseUuid, purchaseUrl, purchaseTermsDigest, validApprovalFor, validatePurchaseRow } from './purchase-records.mjs';
@@ -185,6 +186,12 @@ export function listList(ctx) {
   return { data: { lists: rows.map((r) => listView(ctx.db, r)) } };
 }
 
+export function listTitles(ctx, { positionals }) {
+  const list = resolveListRef(ctx.db, positionals[0]);
+  const rows = ctx.db.prepare("SELECT title, id, priority, created_at FROM items WHERE list_id=? AND status='active'").all(list.id);
+  return { data: { titles: rows.sort(compareItems).map(row => row.title) } };
+}
+
 export function listRename(ctx, { positionals, flags }) {
   const list = resolveListRef(ctx.db, positionals[0]);
   const name = validateName(flags.name, "list name");
@@ -270,9 +277,11 @@ export function cardSave(ctx, { positionals, flags }) {
       try { return savedProductIdentity(item.link) === identity; }
       catch { return false; } // Older items may contain a plain-text reference.
     });
-    if (found) return {data:{created:false,item:buildItemView(ctx.db, found)}};
-    const result = insertItem(ctx, {positionals,flags:{list:listId,kind:"specific",link}});
-    return {...result,data:{...result.data,created:true}};
+    const result = found
+      ? {data:{item:buildItemView(ctx.db, found)}}
+      : insertItem(ctx, {positionals,flags:{list:listId,kind:"specific",link}});
+    const created = !found;
+    return {...result,data:{...result.data,created,reply:saveConfirmation(listName, created)}};
   });
 }
 

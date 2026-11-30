@@ -28,6 +28,7 @@ const REQ_FLAGS = { must: M, prefer: M, avoid: M };
 
 export const COMMANDS = [
   { name: "list create", summary: "Create a named list", positionals: ["name"], flags: {} },
+  { name: "list titles", summary: "Read active item titles from one list", positionals: ["list-ref"], flags: {} },
   { name: "list list", summary: "List all lists with item counts", positionals: [], flags: {} },
   { name: "list rename", summary: "Rename a list", positionals: ["list-ref"], flags: { name: V }, requiredFlags: ["name"] },
   { name: "list delete", summary: "Delete a list (non-empty needs --move-items-to or --archive-items)", positionals: ["list-ref"], flags: { "move-items-to": V, "archive-items": B } },
@@ -161,6 +162,7 @@ export const COMMANDS = [
 const HANDLERS = {
   "list create": commands.listCreate,
   "list list": commands.listList,
+  "list titles": commands.listTitles,
   "list rename": commands.listRename,
   "list delete": commands.listDelete,
   "item add": commands.itemAdd,

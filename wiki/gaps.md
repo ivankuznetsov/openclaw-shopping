@@ -25,3 +25,5 @@ The product-card smoke checks Slack and Discord rendering locally. End-user deli
 Merchant support for creating a Shop cart varies. An available catalogue offer and a returned checkout link do not establish that the seller supports the cart API.
 
 Web-only list callbacks identify the exact URL by its hash. If the original card is unavailable in a later session, the agent asks for the link. Shop buttons resolve the full variant ID through the provider.
+
+A forwarded wishlist is a static copy. Changes to the local list do not update or recall a message that the shopper forwarded.

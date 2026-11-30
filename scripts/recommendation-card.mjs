@@ -5,6 +5,7 @@ import { readFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 import { productUrl, renderCard } from "../src/shopping-card.mjs";
+import { privateTelegramTarget, sendPrivateTelegram } from "./private-telegram.mjs";
 
 function catalogLookup(url, country, currency) {
   const run = spawnSync("shop", ["catalog","lookup",url,"--country",country,"--currency",currency], {
@@ -50,26 +51,12 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     const { values } = parseArgs({options:{
       shared:{type:"boolean"}, "telegram-private":{type:"string"}, account:{type:"string"},
     }});
-    const target = values["telegram-private"];
-    if (target !== undefined || values.account !== undefined) {
-      if (values.shared || !/^[1-9]\d*$/.test(target ?? "") || !values.account?.trim()) {
-        throw new Error("Telegram delivery requires the current private chat and account.");
-      }
-    }
+    const target = privateTelegramTarget(values);
     const card = buildRecommendation(JSON.parse(readFileSync(0,"utf8")), {shared:values.shared});
     if (!target) {
       console.log(JSON.stringify(card));
     } else {
-      // Pass each argument directly; product names and links are merchant data.
-      const args = ["message","send","--channel","telegram","--account",values.account,
-        "--target",target,"--message",card.message,"--presentation",JSON.stringify(card.presentation),"--json"];
-      if (card.media) args.push("--media",card.media);
-      const send = spawnSync("openclaw",args,{encoding:"utf8",timeout:60_000,maxBuffer:1024*1024});
-      if (send.error || send.status !== 0) throw new Error("Delivery is unconfirmed. Check the chat before sending again.");
-      const receipt = JSON.parse(send.stdout);
-      if (receipt.ok === false || receipt.dryRun === true) throw new Error("No confirmed send; check the chat.");
-      const messageId = receipt.messageId ?? receipt.payload?.messageId ?? receipt.payload?.result?.messageId;
-      console.log(JSON.stringify({delivery:messageId ? "sent" : "check-chat",messageId}));
+      console.log(JSON.stringify(sendPrivateTelegram(card, target, values.account)));
     }
   } catch (error) {
     console.error(error.message);

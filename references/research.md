@@ -166,7 +166,20 @@ ask for the link. Never choose an offer by its position in the conversation.
 
 - **Add to wishlist / Add to shopping list.** Run `wants card save <exact
   title> --link <returned product URL> --list wishlist` or `--list shopping`.
-  Confirm the returned item and list. A repeated tap reuses the active item.
+  Pipe that command’s JSON into `node "{baseDir}/scripts/shopping-list.mjs" saved
+  --telegram-private <current-chat-id> --account <current-account>`. The
+  receipt is the complete reply. After the send, return `NO_REPLY`. For other
+  private chats omit the route flags and render the returned receipt.
+- **View wishlist / View shopping list.** For the decoded `view` action, use
+  `shopping-list.mjs view wishlist` or `view shopping` with the same private
+  route flags. This also answers “What's on my wishlist?”. Only active titles
+  from that list appear. The viewer offers **Prepare to share**.
+- **Prepare to share.** For the decoded `share` action run `shopping-list.mjs
+  share wishlist` or `share shopping` in the same private chat. The separate
+  message is a snapshot the shopper can preview and forward using their chat
+  client. Omit route flags. The helper returns `delivery: "reply-in-current-chat"`
+  and sends nothing. Return the snapshot text once as your ordinary reply to
+  the current shopper. The text contains item titles with pasted web links omitted.
 - **Add to cart.** This tap requests quantity one of the selected Shop variant.
   Recheck availability, option, price and seller against the card. If the price
   or variant changed, ask before acting. Follow the installed Shop skill and

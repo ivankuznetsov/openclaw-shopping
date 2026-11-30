@@ -56,11 +56,29 @@ send the result as a native message with its presentation intact. On a private T
 inline prose links omits the controls. When a private shopper taps a button,
 the inbound text begins with `callback_data: shopping` or `shopping`. Decode
 the value with the helper's `tap` command and follow the list or cart procedure
-in that same reference. A tap is a request for that one action.
+in that same reference. After a list tap, pipe the successful `wants card save`
+result directly into `node "{baseDir}/scripts/shopping-list.mjs" saved` with the
+current private Telegram route flags. This sends the short confirmation and
+**View wishlist** or **View shopping list** button. Finish with `NO_REPLY`.
+
+For “Show my wishlist”, “Where is my wishlist?” or `shopping view wish`, run
+`node "{baseDir}/scripts/shopping-list.mjs" view wishlist`. For “Prepare my
+wishlist to share” or `shopping share wish`, run it with `share wishlist`.
+Use `shopping` for the shopping list. For a Telegram **view** use the same
+private route flags, then `NO_REPLY`. **Share** is read-only: omit route flags
+and return the snapshot text exactly once as the ordinary response in this
+private chat. The shopper reviews that message and chooses where to forward it.
+In other private chats render the returned messages once.
+A question about sharing calls for explaining **Prepare to share**; it does
+not select a recipient. A list view or share request reads local titles and
+does not need product research.
 
 ## Capture workflow
 
 Save first, with whatever is already known. A title alone is enough.
+When the shopper explicitly asks for their wishlist or shopping list, save to
+`--list "Wishlist"` or `--list "Shopping list"` so the item appears in that
+view. Create the named list first if it does not exist.
 Ask only for what the next action genuinely needs; never make the user
 fill in a form before saving.
 
@@ -82,9 +100,9 @@ store works entirely on its own. (The Shop skill may need its own
 sign-in for research; if it is unavailable, research continues with web
 tools — see the research workflow.)
 
-## After saving
+## After saving a conversational request
 
-Confirm back briefly: the list, the title, and any budget. Then offer
+For text capture, confirm back briefly: the list, the title, and any budget. Then offer
 at most one next step (for example, adding a budget or a must-have).
 Do not dump raw JSON at the user.
 

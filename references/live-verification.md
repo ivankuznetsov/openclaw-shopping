@@ -83,3 +83,9 @@ action and check `wants item list --list "Wishlist"` or `--list "Shopping list"`
 On another card tap **Add to cart**, compare the merchant cart line and
 quantity with the selected variant, and stop at the checkout link. Keep
 cart IDs, private continuation URLs, and chat exports out of shared receipts.
+
+To check wishlist navigation, save an item from its card and tap **View
+wishlist** on the confirmation. Compare the displayed titles with
+`wants list titles Wishlist`. Tap **Prepare to share** and check that the
+new message contains only the active item names and a heading. Stop there
+when verifying; the shopper chooses the recipient in the Telegram client.
