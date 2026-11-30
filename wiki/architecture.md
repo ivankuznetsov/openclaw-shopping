@@ -180,3 +180,10 @@ absolute directory containing the loaded skill, including symlink installations.
 The optional `scripts/recommendation-card.mjs` adapter looks up retailer URLs with Shop, requiring an exact variant or a confirmed selection. Product recommendations use `bin/shopping-card.mjs` to render Shop variants or source-checked web offers into portable OpenClaw buttons. Wishlist and shopping-list taps save exact links atomically with `wants card save`. The external Shop CLI owns cart state. Each cart button carries a request key for replay of that tap.
 
 List-button saves produce a one-line receipt with a View button. `scripts/shopping-list.mjs` uses `wants list titles` for private list views and forwardable, titles-only snapshots. Both go to the requesting shopper. Telegram handles forwarding.
+
+An explicit Todero action runs `scripts/todero-list.mjs` against the Todero
+MCP endpoint. It sends only the active, link-scrubbed titles in the selected
+list. Wishlist saves return a public snapshot URL. Shopping saves create a
+typed private list. Owner links for managing saved lists are private. The
+connector can provision a free dedicated account or use an operator-supplied
+OAuth bearer. Local views and native forwarding do not invoke this connector.

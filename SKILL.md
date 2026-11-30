@@ -56,7 +56,7 @@ send the result as a native message with its presentation intact. On a private T
 inline prose links omits the controls. When a private shopper taps a button,
 the inbound text begins with `callback_data: shopping` or `shopping`. Decode
 the value with the helper's `tap` command and follow the list or cart procedure
-in that same reference. After a list tap, pipe the successful `wants card save`
+in that same reference. After an **Add to wishlist** or **Add to shopping list** tap, pipe the successful `wants card save`
 result directly into `node "{baseDir}/scripts/shopping-list.mjs" saved` with the
 current private Telegram route flags. This sends the short confirmation and
 **View wishlist** or **View shopping list** button. Finish with `NO_REPLY`.
@@ -72,6 +72,25 @@ In other private chats render the returned messages once.
 A question about sharing calls for explaining **Share**; it does
 not select a recipient. A list view or share request reads local titles and
 does not need product research.
+
+**Todero is optional.** A nonempty list view offers one additional button. In
+the store owner's private chat, **Share to Todero** (`shopping todero wish`) or
+“Make a Todero link for my wishlist” runs
+`node "{baseDir}/scripts/todero-list.mjs" wishlist`. **Save to Todero**
+(`shopping todero list`) or “Save my shopping list to Todero” runs the same
+script with `shopping`. The first makes a wishlist page anyone with its link
+can view. The second saves a private shopping list. On the first explicit
+Todero action the connector can create a free account. Both send only the
+selected list's active item names. Return the helper’s success message and
+its intended link once to the owner in this chat. If it fails, report the
+failure and keep the local list available.
+
+For “Open my wishlist in Todero so I can manage it”, run the helper with
+`open wishlist` (or `open shopping` for the shopping list). A private owner
+link can sign the shopper into their account. Show it only in their direct
+conversation. Use the public wishlist link for forwarding. Ordinary saves,
+views, and **Share** continue to work locally. Keep Todero actions out of
+groups and other users’ DMs; a generic “share my list” uses the local preview.
 
 ## Capture workflow
 

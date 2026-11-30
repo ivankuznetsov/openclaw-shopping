@@ -27,3 +27,7 @@ Merchant support for creating a Shop cart varies. An available catalogue offer a
 Web-only list callbacks identify the exact URL by its hash. If the original card is unavailable in a later session, the agent asks for the link. Shop buttons resolve the full variant ID through the provider.
 
 A forwarded wishlist is a static copy. Changes to the local list do not update or recall a message that the shopper forwarded.
+
+The Todero integration creates snapshots. Continuous list synchronization is
+outside this flow. Availability on the public Todero domain depends on a
+deployment of its MCP endpoint.

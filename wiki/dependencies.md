@@ -12,6 +12,13 @@
 - Explicitly no dependency on Todero, Hive, Shopify Shop, or any
   network service for the wants runtime. Local recording is fully offline; `test/offline.test.mjs`
   scans `src/` and `bin/` for network/third-party imports.
+- The optional Todero connector is a separate script. On an explicit Todero
+  action it calls the stateless HTTPS MCP endpoint with Node's built-in fetch.
+  Set `OPENCLAW_SHOPPING_TODERO_MCP_URL` to use a self-hosted endpoint, or
+  `OPENCLAW_SHOPPING_TODERO_ACCESS_TOKEN` to use an existing Todero OAuth
+  account with the required scopes. Keep that token in the environment of
+  the owning agent. A single store belongs to one shopper. Multi-user gateways
+  need separate agents, stores, and credentials for independent shoppers.
 - Unit tests use `node:test` and `node:assert/strict`. The clean-profile
   install test needs npm, OpenClaw, jq and a POSIX shell. The live gateway
   and Telegram checks run separately from the offline suite.

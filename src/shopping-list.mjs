@@ -8,9 +8,17 @@ export function listName(key) {
   return listNames[key];
 }
 
-function control(name, action, label) {
+function listButton(name, action, label) {
   const key = name === "Wishlist" ? "wish" : "list";
-  return {blocks:[{type:"buttons", buttons:[{label, action:{type:"callback", value:`shopping ${action} ${key}`}}]}]};
+  return {label, action:{type:"callback", value:`shopping ${action} ${key}`}};
+}
+
+function controls(...buttons) {
+  return {blocks:[{type:"buttons", buttons}]};
+}
+
+export function shareTitle(title) {
+  return title.replace(/\s+/gu, " ").trim().replace(pastedLink, "[link omitted]");
 }
 
 export function saveConfirmation(list, created) {
@@ -18,7 +26,7 @@ export function saveConfirmation(list, created) {
   if (!name || typeof created !== "boolean") invalid("a successful card save is required");
   const label = name.toLowerCase();
   const message = created ? `Added to your ${label}.` : `Already on your ${label}.`;
-  return {message, presentation:control(name, "view", `View ${label}`)};
+  return {message, presentation:controls(listButton(name, "view", `View ${label}`))};
 }
 
 export function listMessages(name, titles, share) {
@@ -28,8 +36,7 @@ export function listMessages(name, titles, share) {
   let page = heading;
   for (const title of titles) {
     // Titles can be pasted links, including private checkout or signed URLs.
-    let line = title.replace(/\s+/gu, " ").trim();
-    if (share) line = line.replace(pastedLink, "[link omitted]");
+    const line = share ? shareTitle(title) : title.replace(/\s+/gu, " ").trim();
     const entry = "\n• " + line;
     if (page.length + entry.length > 3900) {
       pages.push({message:page});
@@ -38,6 +45,9 @@ export function listMessages(name, titles, share) {
     page += entry;
   }
   pages.push({message:page});
-  if (!share) pages.at(-1).presentation = control(name, "share", "Share");
+  if (!share) {
+    const toderoLabel = name === "Wishlist" ? "Share to Todero" : "Save to Todero";
+    pages.at(-1).presentation = controls(listButton(name, "share", "Share"), listButton(name, "todero", toderoLabel));
+  }
   return pages;
 }

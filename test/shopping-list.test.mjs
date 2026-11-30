@@ -9,7 +9,8 @@ import { runCli } from "./helpers.mjs";
 import { readTap } from "../src/shopping-card.mjs";
 import { listMessages, saveConfirmation } from "../src/shopping-list.mjs";
 
-const button = message => message.presentation.blocks[0].buttons[0];
+const buttons = message => message.presentation.blocks.flatMap(block => block.buttons);
+const button = message => buttons(message)[0];
 test("save confirmations only acknowledge the selected list and let the shopper open it", () => {
   for (const list of ["Wishlist","Shopping list"]) {
     for (const created of [true,false]) {
@@ -40,7 +41,8 @@ test("view and share read one active list, and forwarding only includes its item
   assert.equal(runCli(["item","archive","Old pen"],{db}).status,0);
   const [view] = messages("view","wishlist");
   assert.equal(view.message,"Your wishlist\n• Pocket notebook");
-  assert.equal(button(view).label, "Share");
+  assert.deepEqual(buttons(view).map(button => button.label), ["Share", "Share to Todero"]);
+  assert.deepEqual(readTap(buttons(view)[1].action.value), {action:"todero", list:"Wishlist"});
   assert.deepEqual(readTap(button(view).action.value),{action:"share",list:"Wishlist"});
   const preview = [{message:"My wishlist\n• Pocket notebook"}];
   assert.deepEqual(messages("share","wishlist"),preview);
@@ -53,6 +55,8 @@ test("long lists stay within the client limit and the Share button only appears 
   assert.ok(view.length > 1);
   assert.ok(view.every(page=>page.message.length <= 4096));
   assert.equal(view.filter(page=>page.presentation).length,1);
+  assert.deepEqual(buttons(view.at(-1)).map(button => button.label), ["Share", "Save to Todero"]);
+  assert.deepEqual(readTap(buttons(view.at(-1))[1].action.value), {action:"todero", list:"Shopping list"});
   assert.deepEqual(readTap(button(view.at(-1)).action.value),{action:"share",list:"Shopping list"});
   for (const link of ["https://example.com/c/secret", "www.example.com/c/secret", "example.com/c/secret"]) {
     assert.deepEqual(listMessages("Wishlist", ["Gift\n " + link],true),[{message:"My wishlist\n• Gift [link omitted]"}]);

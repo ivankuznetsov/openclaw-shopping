@@ -42,6 +42,8 @@ test -f "$skill_dir/examples/product-card.json"
 test -f "$skill_dir/examples/live-telegram.json"
 isolated node "$skill_dir/scripts/verify-product-cards.mjs" --help > /dev/null 2>&1
 test -f "$skill_dir/scripts/verify-local-gateway.mjs"
+isolated node "$skill_dir/scripts/todero-list.mjs" shopping > empty-todero.json
+jq -e '.ok == false and .message == "Your shopping list is empty."' empty-todero.json > /dev/null
 test -f "$skill_dir/scripts/telegram-export-evidence.mjs"
 # This also resolves the export evidence module in the installed package.
 isolated node "$skill_dir/scripts/verify-local-telegram.mjs" plan --run 0123456789ab > plan.json

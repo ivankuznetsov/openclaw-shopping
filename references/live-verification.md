@@ -89,3 +89,16 @@ wishlist** on the confirmation. Compare the displayed titles with
 `wants list titles Wishlist`. Tap **Share** and check that the
 new message contains only the active item names and a heading. Stop there
 when verifying; the shopper chooses the recipient in the Telegram client.
+
+From a source checkout, run `node scripts/verify-local-todero.mjs http://127.0.0.1:PORT/mcp`
+against a disposable local Todero server with its migrations applied. The check
+creates an isolated shopping database and account, decodes the same list
+buttons that OpenClaw sends to chat, reads the public wishlist signed out, and
+opens the private shopping list as its owner. It also checks repeat taps and
+the existing local **Share** action. Keep owner links out of shared receipts.
+
+On 30 November 2026, the connector and OpenClaw’s bundled MCP client each
+created an account against a local Todero server. In Chromium a signed-out
+recipient opened the wishlist, reserved a gift, and released it. The owner
+opened the private shopping list, then stopped sharing the wishlist. A fresh
+signed-out browser could no longer read it.

@@ -180,6 +180,13 @@ ask for the link. Never choose an offer by its position in the conversation.
   client. Omit route flags. The helper returns `delivery: "reply-in-current-chat"`
   and sends nothing. Return the snapshot text once as your ordinary reply to
   the current shopper. The text contains item titles with pasted web links omitted.
+- **Share to Todero / Save to Todero.** The decoded `todero` action uses
+  `node "{baseDir}/scripts/todero-list.mjs" wishlist` or `shopping` in the
+  owner's private conversation. Show its result once. The wishlist URL is
+  shareable. The shopping list and its owner link are private. To open an
+  existing copy for management use `open wishlist` or `open shopping`.
+  A question about these options, a list view, or the plain **Share** action
+  keeps everything local.
 - **Add to cart.** This tap requests quantity one of the selected Shop variant.
   Recheck availability, option, price and seller against the card. If the price
   or variant changed, ask before acting. Follow the installed Shop skill and

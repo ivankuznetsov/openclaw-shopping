@@ -29,7 +29,7 @@ function callback(label, value) {
 }
 
 export function readTap(value) {
-  const browse = /^shopping (view|share) (wish|list)$/.exec(value);
+  const browse = /^shopping (view|share|todero) (wish|list)$/.exec(value);
   if (browse) return {action: browse[1], list: lists[browse[2]]};
   const match = /^shopping (wish|list|cart) (s[1-9]\d{0,19}|w[0-9a-f]{24})(?: ([A-Za-z0-9_-]{22}))?$/.exec(value);
   if (!match) invalid("unrecognized shopping button");

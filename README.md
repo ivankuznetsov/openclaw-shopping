@@ -22,6 +22,14 @@ after saving or ask “Show my wishlist.” To share it, tap **Share**,
 review the item names, then use Telegram’s **Forward** to choose a recipient.
 The copy stays as it was when you shared it.
 
+Want a link you can send to a friend? **Share to Todero** on the wishlist
+creates a free web page with the item names. Anyone with the link can see
+that snapshot. On a shopping list, **Save to Todero** keeps the copy private
+and gives you a link to open it yourself. The plugin connects only when you
+choose Todero. To manage a shared wishlist, ask “Open my wishlist in Todero.” Keep the private
+account link in your own chat. If several people use one gateway, give each
+shopper a separate agent and shopping database.
+
 ## “Which would you get?”
 
 The shopper had spotted two Rhodia A6 pads at Cult Pens. They asked to see both with pictures. OpenClaw recommended the black wirebound pad because it had the dotted pages they wanted. It also pointed out that neither cover was navy.
