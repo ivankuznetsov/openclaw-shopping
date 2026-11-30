@@ -65,3 +65,21 @@ node scripts/verify-product-cards.mjs "$OPENCLAW_SOURCE" \
 ```
 
 OpenClaw also ships an SDK contract-test harness and a managed Telegram Test Server lane. The latter uses a leased QA group and a separate TDLib client. The private-chat loop above exercises the gateway and bot you actually use. [Plugin SDK testing](https://docs.openclaw.ai/plugins/sdk-testing) · [Telegram QA lane](https://docs.openclaw.ai/concepts/qa-e2e-automation/channel-qa-reference#telegram-qa)
+
+
+## Tapping the shopping controls
+
+On 30 November 2026, a tap on **Add to cart** in the private Telegram bot
+created a Shop cart at ZOZOZON for one ASUS Zenbook S 14 UX5406SA-QJ672W.
+A separate `shop cart get` read returned the same variant, quantity one and
+a GBP 1,114 subtotal. The bot sent an **Open cart** link. A later “Can you show me the grey Zenbook again?” produced a single native photo message with all four shopping actions and a product-details link. Tapping **Buy at ZOZOZON** opened the merchant checkout in Chromium. No order was placed.
+The real **Add to wishlist** and **Add to shopping list** taps also saved the
+orange and black Rhodia A6 notebooks in the corresponding local lists.
+
+To repeat, start with an ordinary question about an available Shop variant
+in the private bot. Confirm the initial photo has **Buy at the retailer**,
+**Add to cart**, **Add to wishlist** and **Add to shopping list**. Tap a list
+action and check `wants item list --list "Wishlist"` or `--list "Shopping list"`.
+On another card tap **Add to cart**, compare the merchant cart line and
+quantity with the selected variant, and stop at the checkout link. Keep
+cart IDs, private continuation URLs, and chat exports out of shared receipts.

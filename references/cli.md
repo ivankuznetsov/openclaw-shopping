@@ -104,6 +104,7 @@ references resolve as described under "Reference resolution".
 | `list list` | All lists (default first), each with `item_count` and `active_item_count`. |
 | `list rename <list-ref> --name <name>` | Rename a list. The default list may be renamed and stays default. |
 | `list delete <list-ref> [--move-items-to <list-ref> \| --archive-items]` | Delete a list; see "List deletion" below. |
+| `card save <title> --link <https-url> --list wishlist\|shopping` | Save an exact active card product once in the named list, creating the list when needed. |
 | `item add <title> [flags]` | Add an item; title alone is enough. |
 | `item list [filters]` | List items; default is active only, ordered priority high to low, then `created_at`, then `id`. |
 | `item show <item-ref>` | Show one item. |

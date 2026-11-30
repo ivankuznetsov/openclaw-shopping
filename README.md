@@ -10,6 +10,15 @@ Keep a wishlist in chat. When you're ready to choose, see the products, what the
 
 That exchange happened in Telegram. Shopping saved the notebook and its budget locally. On the same gateway, a separate test also recovered the saved budget and preferences from a fresh conversation.
 
+## From a recommendation to your cart
+
+![Telegram product card for an ASUS Zenbook with Buy, Add to cart, wishlist and shopping-list buttons](assets/telegram-shopping-actions.png)
+
+Tap **Add to cart** to prepare a merchant cart and see its total. In this
+30 November 2026 example, Shop confirmed one Zenbook at £1,114. The shopper
+could open the cart to review delivery and payment. **Add to wishlist** and
+**Add to shopping list** save the exact product locally.
+
 ## “Which would you get?”
 
 The shopper had spotted two Rhodia A6 pads at Cult Pens. They asked to see both with pictures. OpenClaw recommended the black wirebound pad because it had the dotted pages they wanted. It also pointed out that neither cover was navy.

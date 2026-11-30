@@ -33,6 +33,7 @@ export const COMMANDS = [
   { name: "list delete", summary: "Delete a list (non-empty needs --move-items-to or --archive-items)", positionals: ["list-ref"], flags: { "move-items-to": V, "archive-items": B } },
   { name: "item add", summary: "Add an item (title only is enough)", positionals: ["title"], flags: { ...ITEM_VALUE_FLAGS, shortlisted: B, ...REQ_FLAGS } },
   { name: "item list", summary: "List items (default: active only)", positionals: [], flags: { list: V, status: V, shortlisted: B, priority: V, kind: V } },
+  { name: "card save", summary: "Save an exact product once per list", positionals: ["title"], flags: { list: V, link: V }, requiredFlags: ["list", "link"] },
   { name: "item show", summary: "Show one item", positionals: ["item-ref"], flags: {} },
   { name: "item find", summary: "Find items by text", positionals: ["text"], flags: { status: V, list: V } },
   {
@@ -163,6 +164,7 @@ const HANDLERS = {
   "list rename": commands.listRename,
   "list delete": commands.listDelete,
   "item add": commands.itemAdd,
+  "card save": commands.cardSave,
   "item list": commands.itemList,
   "item show": commands.itemShow,
   "item find": commands.itemFind,

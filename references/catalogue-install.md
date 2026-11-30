@@ -22,6 +22,20 @@ openclaw skills info openclaw-shopping --agent main --json
 
 The inspection should show `plugin.format` equal to `bundle`, `plugin.bundleFormat` equal to `codex`, and `skills` as its sole bundle capability. Check that the target agent reports `eligible: true` and `modelVisible: true`. Open a fresh chat and try “Save a pair of noise-cancelling headphones under £150.” To exercise the installed gateway and your private Telegram chat, follow the [live verification guide](live-verification.md).
 
+When Shopping and Shop are installed together, Shopping renders chat cards and
+Shop supplies the catalogue and carts. Check `shop --version` using the
+running gateway’s executable path. An interactive shell can have access to a
+different Node installation.
+
+If the agent keeps sending plain product photos, use the private Telegram
+chat’s existing `channels.telegram.direct.<chat-id>.systemPrompt` to direct
+shopping replies to the Shopping skill. Keep any instructions already there.
+For example, “For shopping recommendations and price questions, send the
+openclaw-shopping recommendation card in this private chat. Use Shop for the
+catalogue and cart. After the card is sent, return NO_REPLY.” Once Telegram
+applies the configuration, ask an ordinary shopping question and inspect the
+first reply. The acceptance check exercises a real button tap.
+
 ## Check a clean installation
 
 Run the package check from a source checkout with Node, npm, OpenClaw and jq on your path.

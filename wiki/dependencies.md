@@ -27,3 +27,5 @@
   schema. Responses are illustrative: installed input schemas and guidance do
   not certify returned merchant shapes, delivery coverage or real purchases.
   `references/private-terms-digest.mjs` uses only Node stdlib and private files.
+
+For chat cart controls, the optional external Shop CLI must be executable in the gateway service environment. The interactive shell and the service can select different Node installations.

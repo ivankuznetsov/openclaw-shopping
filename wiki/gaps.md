@@ -21,3 +21,7 @@
 | Privacy detection | Free-text screening cannot recognize every possible secret/address | Typed allowlists and minimal fields are the primary boundary. Private complete checkout/order URLs may contain opaque access tokens and intentionally survive export; redirected stdout export permissions belong to the caller. |
 
 The product-card smoke checks Slack and Discord rendering locally. End-user delivery has been observed in Telegram Desktop.
+
+Merchant support for creating a Shop cart varies. An available catalogue offer and a returned checkout link do not establish that the seller supports the cart API.
+
+Web-only list callbacks identify the exact URL by its hash. If the original card is unavailable in a later session, the agent asks for the link. Shop buttons resolve the full variant ID through the provider.

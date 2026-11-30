@@ -1,6 +1,6 @@
 ---
 name: openclaw-shopping
-description: Save and manage shopping wants locally, research candidate offers with the Shop skill and web tools, compare them, remember accept/reject decisions across sessions, run explicit user-requested price watches with alerts, and track confirmed orders after purchase: delivery status and estimates, opt-in delivery polling, and request-only return-deadline reminders (lists, items, budgets, candidates, decisions, shortlists, price watches, purchases made elsewhere, orders, export and deletion). Use when the user wants to remember something to buy later, review outstanding wants, research or compare offers for a saved item, watch a price, record a purchase, ask where an order is or what its order number is, or set a return-deadline reminder. Use explicit purchase assistance through the external Shop CLI when requested; wants only records procedure.
+description: Use for shopping recommendations, product photos with Buy, Add to cart and list buttons, shopping wish/list/cart button taps, wishlist or shopping-list saves, offer comparisons, price watches, checkout assistance and order or return tracking. Use Shop for live catalogue and cart operations.
 metadata: {"openclaw":{"requires":{"bins":["node"]}}}
 ---
 
@@ -39,6 +39,24 @@ recorded for tracking automatically; see "After purchase" below.
 
 Saving an item never starts research and never starts a price watch.
 Research and watches run only when the user explicitly asks for them.
+
+## Product recommendations and shopping buttons
+
+For a new shopping question, show actionable product cards in the **first reply**.
+Read “Product cards in conversation” in `{baseDir}/references/research.md` now.
+Start with the Shop catalogue in the shopper’s country and currency. Opening a
+recommendation does not save an item. For an unsaved search, skip the saved-item
+resume/record steps below. For a non-Shop offer, open the exact merchant product
+page and check the selected variant’s price and availability. Exclude sold-out
+listings when asked where to buy. Search snippets and category stock counts
+cannot verify an offer.
+
+Generate each card with `node "{baseDir}/scripts/recommendation-card.mjs"`, then
+send the result as a native message with its presentation intact. On a private Telegram thread use the helper’s `--telegram-private <current-chat-id> --account <current-account>` option for one native send. After successful delivery return `NO_REPLY`. A photo with
+inline prose links omits the controls. When a private shopper taps a button,
+the inbound text begins with `callback_data: shopping` or `shopping`. Decode
+the value with the helper's `tap` command and follow the list or cart procedure
+in that same reference. A tap is a request for that one action.
 
 ## Capture workflow
 
@@ -111,7 +129,7 @@ The full workflow is in `references/research.md`; the essentials:
    card for each of the best two or three eligible offers. Use OpenClaw’s
    shared `message` send action in the current conversation: a real retailer
    product photo as `media`, a caption with the exact model, variant, price,
-   postage and why it fits, and a retailer URL button in `presentation`.
+   postage and why it fits, and the generated buy, cart and list controls in `presentation`.
    Use the same fields and clickable link in channels with text-only
    delivery. Follow the example in `references/research.md`, section 7.
    Keep internal item IDs, test labels and CLI terminology out of the chat.
