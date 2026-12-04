@@ -22,13 +22,18 @@ after saving or ask “Show my wishlist.” To share it, tap **Share**,
 review the item names, then use Telegram’s **Forward** to choose a recipient.
 The copy stays as it was when you shared it.
 
-Want a link you can send to a friend? **Share to Todero** on the wishlist
-creates a free web page with the item names. Anyone with the link can see
-that snapshot. On a shopping list, **Save to Todero** keeps the copy private
-and gives you a link to open it yourself. The plugin connects only when you
-choose Todero. To manage a shared wishlist, ask “Open my wishlist in Todero.” Keep the private
-account link in your own chat. If several people use one gateway, give each
-shopper a separate agent and shopping database.
+Want a synced list or a link you can send to a friend? **Share to Todero** on
+the wishlist syncs your wishlist with Todero (using an existing Todero wishlist
+if you already have one, or creating a free shared page) with wishlist-safe
+details like titles, product links, variants, and notes while keeping budgets,
+research, watches, and orders local. On a shopping list, **Save to Todero**
+syncs a private shopping list and gives you a link to open it yourself. You can
+also pull an existing wishlist or shopping list from Todero, edit its items in
+place from chat, or disconnect sync without deleting either copy. The plugin
+connects only when you choose Todero. To manage a shared wishlist, ask “Open my
+wishlist in Todero.” Keep the private account link in your own chat. If several
+people use one gateway, give each shopper a separate agent and shopping
+database.
 
 ## “Which would you get?”
 

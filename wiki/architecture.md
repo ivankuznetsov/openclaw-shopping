@@ -182,8 +182,16 @@ The optional `scripts/recommendation-card.mjs` adapter looks up retailer URLs wi
 List-button saves produce a one-line receipt with a View button. `scripts/shopping-list.mjs` uses `wants list titles` for private list views and forwardable, titles-only snapshots. Both go to the requesting shopper. Telegram handles forwarding.
 
 An explicit Todero action runs `scripts/todero-list.mjs` against the Todero
-MCP endpoint. It sends only the active, link-scrubbed titles in the selected
-list. Wishlist saves return a public snapshot URL. Shopping saves create a
-typed private list. Owner links for managing saved lists are private. The
-connector can provision a free dedicated account or use an operator-supplied
-OAuth bearer. Local views and native forwarding do not invoke this connector.
+MCP endpoint. When the server advertises sync tools (`list_lists`, `get_list`,
+`create_list`, `share_list`, `upsert_list_item`, `delete_list_item`), the
+connector discovers existing wishlists or shopping lists, pulls them into local
+`wants`, runs deterministic three-way merges via `src/todero-sync.mjs`, and
+supports in-place `add`/`edit`/`remove`/`unlink` operations keyed by stable
+local-to-Todero mappings stored per `(db, endpoint, account, kind)` in
+`src/todero-state.mjs` (`0o600` state files under `XDG_STATE_HOME`). Only
+wishlist-safe fields (`title`, public HTTPS `link`, `variant` on wishlists,
+and `notes`, screened against payment/secret patterns) leave the local store;
+budgets, research candidates, rejected decisions, watches, checkout links, and
+orders stay local. On older snapshot-only MCP servers, `wishlist` and
+`shopping` fall back to `save_list`. Owner links for managing lists stay
+private; local views and native forwarding never invoke this connector.
