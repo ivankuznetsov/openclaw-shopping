@@ -11,7 +11,7 @@
   "scripts": {
     "test": "node --test"
   },
-  "description": "Save a wishlist in chat, compare products with photos and prices, and remember when to return what you bought.",
+  "description": "Local-first shopping assistant: save wishlists and shopping lists in chat, compare offers with photos and prices, watch prices, track orders and return deadlines, and optionally sync with Todero.",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/ivankuznetsov/openclaw-shopping.git"
@@ -21,7 +21,9 @@
     "openclaw.plugin.json",
     "SKILL.md",
     "assets/icon.png",
+    "assets/telegram-product-card.png",
     "assets/telegram-shopping-actions.png",
+    "assets/telegram-wishlist-todero.png",
     "examples/live-gateway.json",
     "examples/live-telegram.json",
     "examples/product-card.json",

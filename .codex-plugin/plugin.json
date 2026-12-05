@@ -1,6 +1,6 @@
 {
   "name": "openclaw-shopping",
-  "description": "Save a wishlist in chat, compare products with photos and prices, and remember when to return what you bought.",
+  "description": "Local-first shopping assistant: save wishlists and shopping lists in chat, compare offers with photos and prices, watch prices, track orders and return deadlines, and optionally sync with Todero.",
   "version": "0.1.0",
   "skills": "./",
   "interface": {

@@ -1,6 +1,6 @@
-# OpenClaw Shopping
+# Shopping for OpenClaw
 
-Keep a wishlist in chat. When you're ready to choose, see the products, what they cost and which one fits what you asked for.
+A local-first shopping companion inside the chat you already use. Save wishlists and shopping lists, compare real offers with product photos and checked prices, remember why you rejected alternatives, watch prices on request, track orders and return deadlines, and optionally sync your lists with Todero.
 
 > **You** · I'm after a little navy notebook with dotted pages, about £12. Can you save that for later?
 >
@@ -8,73 +8,95 @@ Keep a wishlist in chat. When you're ready to choose, see the products, what the
 >
 > **OpenClaw** · You said about £12.
 
-That exchange happened in Telegram. Shopping saved the notebook and its budget locally. On the same gateway, a separate test also recovered the saved budget and preferences from a fresh conversation.
+Every want, budget, note, comparison, and decision lives in a local SQLite database on your machine—no shopping account required.
+
+## What you can do
+
+- **Capture wants naturally** — Drop a product link, model name, or rough idea with an optional budget, must-haves, and preferences. Pick up the same research weeks later without repeating yourself.
+- **Compare offers honestly** — See product photos, exact variants, checked timestamps, and source links side by side. Unknown postage stays explicitly unknown rather than assumed free, and rejected models stay out of future recommendations.
+- **Act directly from product cards** — Open the exact variant at the retailer, prepare a merchant cart through the optional Shopify Shop CLI, or tap once to save to your Wishlist or Shopping list.
+- **Watch prices on request** — Monitor an exact model or variant against a target price (with optional delivery included) and receive deduplicated alerts when an offer matches.
+- **Track orders and return deadlines** — Record confirmed Shop purchases or manual orders from anywhere, check delivery progress, and set explicit reminders before your return window closes.
+- **Share and sync lists optionally** — Forward a clean titles-only wishlist copy in chat, or connect **Todero** for shared web wishlists with gift reservations, private shopping lists, existing-list import, and two-way in-place editing.
 
 ## From a recommendation to your cart
 
 ![Telegram product card for an ASUS Zenbook with Buy, Add to cart, wishlist and shopping-list buttons](assets/telegram-shopping-actions.png)
 
-Tap **Add to cart** to prepare a merchant cart and see its total. In this
-30 November 2026 example, Shop confirmed one Zenbook at £1,114. The shopper
-could open the cart to review delivery and payment. **Add to wishlist** and
-**Add to shopping list** save the exact product locally. Tap **View wishlist**
-after saving or ask “Show my wishlist.” To share it, tap **Share**,
-review the item names, then use Telegram’s **Forward** to choose a recipient.
-The copy stays as it was when you shared it.
+When Shop covers a product, Shopping renders a native chat card with the selected variant, live price, photo, and action buttons:
 
-Want a synced list or a link you can send to a friend? **Share to Todero** on
-the wishlist syncs your wishlist with Todero (using an existing Todero wishlist
-if you already have one, or creating a free shared page) with wishlist-safe
-details like titles, product links, variants, and notes while keeping budgets,
-research, watches, and orders local. On a shopping list, **Save to Todero**
-syncs a private shopping list and gives you a link to open it yourself. You can
-also pull an existing wishlist or shopping list from Todero, edit its items in
-place from chat, or disconnect sync without deleting either copy. The plugin
-connects only when you choose Todero. To manage a shared wishlist, ask “Open my
-wishlist in Todero.” Keep the private account link in your own chat. If several
-people use one gateway, give each shopper a separate agent and shopping
-database.
+- **Buy at retailer** and **Product details** open the exact merchant listing.
+- **Add to cart** prepares a real merchant cart through the separate Shop CLI and shows the subtotal before you decide anything. In this live Telegram run, Shop confirmed one ASUS Zenbook S 14 at £1,114 with an **Open cart** link.
+- **Add to wishlist** and **Add to shopping list** save the exact product link locally with a one-line confirmation and a **View** button.
 
-## “Which would you get?”
+## Honest comparisons with photos and checked prices
 
-The shopper had spotted two Rhodia A6 pads at Cult Pens. They asked to see both with pictures. OpenClaw recommended the black wirebound pad because it had the dotted pages they wanted. It also pointed out that neither cover was navy.
+![Telegram product recommendation card for a Rhodia A6 wirebound notebook with price, checked date, and retailer button](assets/telegram-product-card.png)
 
-| What showed up in chat | What mattered |
+Ask “Which would you get?” and OpenClaw compares live listings against your saved requirements and budget, labelling every price with its check date and source:
+
+| Offer shown in chat | Fit against saved requirements |
 | --- | --- |
-| **Rhodia A6 wirebound · £3.60** | Black cover, dotted pages. The closer match for someone who wants to sketch or plan on a dot grid. |
-| **Rhodia No. 13 head-stapled · £1.89** | Orange cover and a slimmer top edge. The retailer offered lined or squared paper. |
+| **Rhodia A6 wirebound · £3.60** | Black cover, dotted pages. Closest match for dot-grid sketching and planning; UK postage noted as unknown. |
+| **Rhodia No. 13 head-stapled · £1.89** | Orange cover, slimmer top edge. Lined or squared paper rather than dotted. |
 
-The Telegram reply included both product photos and retailer links. The individual wirebound card also offered a **View at Cult Pens** button for the exact dotted variant. These are UK item prices checked on 29 November 2026. Postage and delivered totals were unknown. [View the wirebound notebook at Cult Pens](https://cultpens.com/products/rhodia-classic-wirebound-notepad-a6-105-x-148?variant=43185211867379) · [View the stapled notebook at Cult Pens](https://cultpens.com/products/rhodia-head-stapled-notepad-no-13-a6-105-x-148-orange?variant=43185207738611)
+Verified against Cult Pens live UK listings: [Wirebound A6](https://cultpens.com/products/rhodia-classic-wirebound-notepad-a6-105-x-148?variant=43185211867379) · [Head-stapled No. 13](https://cultpens.com/products/rhodia-head-stapled-notepad-no-13-a6-105-x-148-orange?variant=43185207738611).
+
+## Wishlists, forwarding, and optional Todero sync
+
+![Telegram wishlist view showing saved items with Share and Share to Todero buttons](assets/telegram-wishlist-todero.png)
+
+Tap **View wishlist** or ask “Show my wishlist” to see your saved items in private chat:
+
+- **Share** prepares a clean, titles-only message in your own chat so you can review it and forward it yourself—no external account needed.
+- **Share to Todero** (on a wishlist) or **Save to Todero** (on a shopping list) connects only when you choose Todero. It discovers and syncs with an existing Todero wishlist or shopping list if you already have one, or creates one (a shared web wishlist with gift reservations, or a private shopping list).
+- **Pull and edit existing lists** — Browse existing wishlists and shopping lists in your Todero account, pull them into your local store, edit or remove items in place from chat, and merge changes two-way without creating duplicate items.
+- **Disconnect cleanly** — Unlinking stops sync locally without deleting your local items or deleting/unsharing the published Todero list.
+
+## Privacy and safety by design
+
+- **Local-first storage:** Your lists, research candidates, rejected options, budgets, watches, and orders stay in a local SQLite database (`wants`) on your machine with export and confirmed delete-all controls.
+- **Selective sync only:** When you opt in to Todero, only wishlist-safe fields (title, safe public HTTPS product link, variant on wishlists, and notes) sync. Budgets, candidate research, rejected decisions, price watches, checkout links, and personal order details stay strictly local.
+- **Explicit consent for buying:** Save, shortlist, prepare checkout, approve, and confirm are separate steps. Shopping never places unattended purchases or stores payment credentials.
+- **Multi-shopper separation:** One store belongs to one shopper. On shared gateways, give each shopper a separate agent, store, and credentials.
 
 ## Try it in your chat
 
-- **Something to come back to** — “I'm after a little navy notebook with dotted pages, about £12. Can you save that for later?”
-- **Help deciding** — “Can you show me those two with pictures? Which would you get?”
-- **After buying elsewhere** — “I bought the dotted one in the end. The shop gives me 14 days for returns. Can you remind me the day before?”
+- **Save for later** — “I'm after a little navy notebook with dotted pages, about £12. Can you save that for later?”
+- **Compare with pictures** — “Can you show me those two Rhodia A6 pads with pictures? Which would you get?”
+- **Watch a price** — “Watch this exact model and tell me when it drops below £120 delivered.”
+- **Track returns** — “I bought the dotted one in the end. The shop gives me 14 days for returns. Can you remind me the day before?”
+- **Sync with Todero** — “Pull my existing wishlist from Todero and update the espresso tamper note to 58.5mm walnut.”
 
-In the live Telegram run, the shopper asked for a reminder in five minutes. One reminder appeared, and the shopper replied directly to it 83 seconds later.
+## Install
 
-Saving and comparing work without a shopping account. Your lists and receipts live in SQLite on your machine. Research uses your agent's web tools or the optional Shop skill. Your chat provider receives the replies. You choose when to start a price watch or set a reminder. Supported checkouts need the separate Shopify Shop CLI and your explicit approval.
-
-## Try the local package
-
-Install a reviewed bundle into your test profile and confirm the skill is available to your agent:
+Install from ClawHub with OpenClaw:
 
 ```sh
-openclaw plugins install ./openclaw-shopping-0.1.0.tgz --force --accept-capabilities
+openclaw plugins install openclaw-shopping
 openclaw skills info openclaw-shopping --agent main --json
 ```
 
-The package includes the guides `references/catalogue-install.md` and `references/live-verification.md`, recorded results at `examples/live-gateway.json` and `examples/live-telegram.json`, and a portable product card at `examples/product-card.json`. Open these paths in the installed package or checkout. Use the install command shown by ClawHub once a public release is available.
-
-## Reproduce the examples
-
-From a checkout, use a local agent that shares the gateway workspace:
+Or install a reviewed local archive:
 
 ```sh
-node scripts/verify-local-gateway.mjs --agent main --workspace "$AGENT_WORKSPACE" --examples
-node scripts/verify-local-telegram.mjs plan --bot-username MyShoppingBot
-node scripts/verify-product-cards.mjs "$OPENCLAW_SOURCE"
+openclaw plugins install ./openclaw-shopping-0.1.0.tgz --force --accept-capabilities
 ```
 
-The gateway runner checks live retail prices and a fictional order in an isolated store. The Telegram runner checks the receiving chat separately. The card check exercises OpenClaw's channel renderers offline. In the checkout, `node --test` runs the local regression suite. The bundled `wants` CLI uses Node 22.5 or newer and supports export and deletion. Exports may include private order and checkout links.
+### Requirements and optional integrations
+
+- **Required:** Node.js `>=22.5` (zero third-party runtime dependencies; uses Node's built-in SQLite).
+- **Optional — Shopify Shop CLI (`shop`):** Enables live Shopify catalogue search, cart creation, and checkout preparation. Without it, research continues with web tools.
+- **Optional — Todero MCP:** Enables two-way wishlist and shopping-list sync, shared gift wishlists, and existing-list editing. Works with a free agent account or an existing Todero OAuth token (`OPENCLAW_SHOPPING_TODERO_ACCESS_TOKEN`).
+
+## Verification and evidence
+
+This bundle ships with reproducible verification guides ([catalogue install](references/catalogue-install.md), [live verification](references/live-verification.md)), recorded evidence ([live gateway](examples/live-gateway.json), [live Telegram](examples/live-telegram.json), [portable card](examples/product-card.json)), and runnable checks:
+
+```sh
+node --test
+sh test/catalogue-bundle.sh
+node scripts/verify-local-gateway.mjs --agent main --workspace "$AGENT_WORKSPACE" --examples
+node scripts/verify-product-cards.mjs "$OPENCLAW_SOURCE"
+node scripts/verify-local-todero.mjs http://127.0.0.1:PORT/mcp
+```

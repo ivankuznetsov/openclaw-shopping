@@ -3,7 +3,7 @@
   "examples": {
     "manualOrder": {
       "linked": true,
-      "deadline": "2026-12-13",
+      "deadline": "2026-12-19",
       "polling": false,
       "reminderCount": 0
     },
@@ -12,15 +12,15 @@
         "url": "https://cultpens.com/products/rhodia-classic-wirebound-notepad-a6-105-x-148",
         "variant": "Dot Grid / Black",
         "currency": "GBP",
-        "price": "3.60",
-        "checkedAt": "2026-11-29T11:31:33.000Z"
+        "price": "4.00",
+        "checkedAt": "2026-12-05T00:06:04.000Z"
       },
       {
         "url": "https://cultpens.com/products/rhodia-head-stapled-notepad-no-13-a6-105-x-148-black",
         "variant": "lined / Single",
         "currency": "GBP",
-        "price": "1.89",
-        "checkedAt": "2026-11-29T11:31:33.000Z"
+        "price": "2.10",
+        "checkedAt": "2026-12-05T00:06:04.000Z"
       }
     ]
   },
