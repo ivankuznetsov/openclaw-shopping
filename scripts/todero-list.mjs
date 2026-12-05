@@ -13,6 +13,15 @@ class ShopperError extends Error {
   }
 }
 
+class ItemNotFoundError extends ShopperError {}
+
+class RpcError extends Error {
+  constructor(code, message) {
+    super(message || "Invalid MCP reply");
+    this.rpcCode = code;
+  }
+}
+
 class RemoteToolError extends Error {
   constructor(code, message) {
     super(message || "Tool failed");
@@ -21,7 +30,8 @@ class RemoteToolError extends Error {
 }
 
 const WANTS_CLI = fileURLToPath(new URL("../bin/wants.mjs", import.meta.url));
-const USAGE = "Usage: todero-list.mjs wishlist|shopping | lists [wishlist|shopping] | pull|sync wishlist|shopping [--list-id <id>] [--share] | add|edit|remove wishlist|shopping ... | open wishlist|shopping|<list-id> | unlink wishlist|shopping";
+const USAGE =
+  'Usage: todero-list.mjs wishlist|shopping | lists [wishlist|shopping] | pull|sync wishlist|shopping [--list-id <id>] [--share] | add wishlist|shopping "<title>" [--link <url>] [--variant <text>] [--notes <text>] [--list-id <id>] | edit wishlist|shopping <item-ref> [--title <text>] [--link <url>|--clear-link] [--variant <text>|--clear-variant] [--notes <text>|--clear-notes] [--done|--todo] [--list-id <id>] | remove wishlist|shopping <item-ref> [--delete] [--list-id <id>] | open wishlist|shopping|<list-id> | unlink wishlist|shopping';
 
 function isKind(value) {
   return value === "wishlist" || value === "shopping";
@@ -66,15 +76,16 @@ function runWants(args, { allowNotFound = false } = {}) {
 function selectedTitles(kind) {
   const items = readLocalItems(kind).filter(i => i.status === "active");
   const titles = items.map(item => {
-    const { fields } = localToSyncFields(item, kind);
+    const { fields, omittedTitle } = localToSyncFields(item, kind);
+    if (omittedTitle) throw new ShopperError("Item titles cannot include payment card numbers or secret tokens.");
     const title = fields.title ?? shareTitle(item.title);
     if (fields.link && !title.includes(fields.link)) {
       const withLink = `${title} ${fields.link}`;
-      if ([...withLink].length <= 500) return withLink;
+      if (withLink.length <= 500) return withLink;
     }
     return title;
   });
-  if (titles.length > 100 || titles.some(title => [...title].length > 500 || !title.trim())) {
+  if (titles.length > 100 || titles.some(title => title.length > 500 || !title.trim())) {
     throw new ShopperError("Todero accepts up to 100 items with titles of 1 to 500 characters.");
   }
   return titles;
@@ -97,10 +108,11 @@ function ensureLocalList(kind) {
 
 function addLocalItem(kind, fields) {
   ensureLocalList(kind);
-  const args = ["item", "add", fields.title, "--list", listName(kind)];
+  const args = ["item", "add", "--list", listName(kind)];
   if (fields.link) args.push("--kind", "specific", `--link=${fields.link}`);
   if (kind === "wishlist" && fields.variant) args.push(`--variant=${fields.variant}`);
   if (fields.notes) args.push(`--notes=${fields.notes}`);
+  args.push("--", fields.title);
   return runWants(args).item;
 }
 
@@ -125,6 +137,41 @@ function editLocalItem(localId, patch, kind) {
   }
   if (!hasEdit) return runWants(["item", "show", localId]).item;
   return runWants(args).item;
+}
+
+async function withLock(state, kind, fn) {
+  try {
+    return await state.withSyncLock(kind, fn);
+  } catch (error) {
+    if (error?.code === "sync_busy") {
+      throw new ShopperError("Another Todero sync is already in progress. Try again in a moment.");
+    }
+    throw error;
+  }
+}
+
+function readSyncOrThrow(state, kind, accountId) {
+  try {
+    return state.readSync(kind, accountId);
+  } catch {
+    throw new ShopperError(`Could not read your local Todero sync state for your ${listName(kind).toLowerCase()}. Run \`todero-list.mjs unlink ${kind}\` to reset it.`);
+  }
+}
+
+function persistedWasShared(remote, prevSync) {
+  const prevSameListWasShared = prevSync?.list_id === remote.list_id && Boolean(prevSync?.was_shared);
+  return Boolean(remote.shared) || prevSameListWasShared;
+}
+
+function safePulledItem(item) {
+  return {
+    id: item.id,
+    title: item.title,
+    status: item.status,
+    link: item.link ?? null,
+    variant: item.variant ?? null,
+    notes: item.notes ?? null,
+  };
 }
 
 async function mcpClient(endpoint, bearer) {
@@ -154,7 +201,9 @@ async function mcpClient(endpoint, bearer) {
     if (!response.ok) throw new Error("Todero request failed");
     if (notification) return;
     const rpc = await response.json();
-    if (rpc.jsonrpc !== "2.0" || rpc.id !== request.id || rpc.error || !rpc.result) throw new Error("Invalid MCP reply");
+    if (rpc.jsonrpc !== "2.0" || rpc.id !== request.id) throw new Error("Invalid MCP reply");
+    if (rpc.error) throw new RpcError(rpc.error.code, "Invalid MCP reply");
+    if (!rpc.result) throw new Error("Invalid MCP reply");
     return rpc.result;
   }
 
@@ -175,8 +224,12 @@ async function mcpClient(endpoint, bearer) {
     if (Array.isArray(listed?.tools)) {
       tools = new Set(listed.tools.map(t => t?.name).filter(n => typeof n === "string"));
     }
-  } catch {
-    tools = new Set();
+  } catch (error) {
+    if (error instanceof RpcError && error.rpcCode === -32601) {
+      tools = new Set();
+    } else {
+      throw error;
+    }
   }
 
   const syncCapable = tools.has("list_lists") && tools.has("get_list") && tools.has("create_list") && tools.has("upsert_list_item") && tools.has("delete_list_item");
@@ -213,14 +266,27 @@ function resultLink(record, kind, endpoint, state, owner) {
   return url.href;
 }
 
-function validateRemoteListMeta(list, expectedKind = null) {
+function validateRemoteListMeta(list, expectedKind = null, expectedListId = null) {
   if (!list || !Number.isSafeInteger(list.list_id) || list.list_id <= 0 || !isKind(list.list_type)) {
     throw new Error("Invalid list receipt");
+  }
+  if (expectedListId !== null && expectedListId !== undefined && list.list_id !== expectedListId) {
+    throw new Error("Unexpected list ID in receipt");
   }
   if (expectedKind && list.list_type !== expectedKind) {
     throw new ShopperError(`That Todero list is a ${list.list_type} list, not a ${expectedKind} list.`);
   }
   return list;
+}
+
+function requireRemoteListsArray(listed) {
+  if (!Array.isArray(listed?.lists)) throw new Error("Invalid list_lists receipt");
+  return listed.lists;
+}
+
+function requireRemoteItemsArray(remote) {
+  if (!Array.isArray(remote?.items)) throw new Error("Invalid list items receipt");
+  return remote.items;
 }
 
 function validateRemoteItem(item) {
@@ -253,6 +319,14 @@ function safeRemoteListSummary(list, endpoint, state, linkedId) {
   return entry;
 }
 
+function acceptResolvedRemote(remote, kind, created) {
+  if (kind === "shopping" && remote.shared) {
+    throw new ShopperError("That shopping list is no longer private. Check it in Todero.");
+  }
+  if (!created) requireRemoteItemsArray(remote);
+  return { status: "found", remote, created };
+}
+
 async function resolveRemoteList({ client, state, endpoint, kind, requestedListId, prevSync, allowCreate, shareOnCreate }) {
   if (requestedListId) {
     let remote;
@@ -264,8 +338,8 @@ async function resolveRemoteList({ client, state, endpoint, kind, requestedListI
       }
       throw error;
     }
-    validateRemoteListMeta(remote, kind);
-    return { status: "found", remote, created: false };
+    validateRemoteListMeta(remote, kind, requestedListId);
+    return acceptResolvedRemote(remote, kind, false);
   }
 
   if (prevSync?.list_id) {
@@ -276,25 +350,25 @@ async function resolveRemoteList({ client, state, endpoint, kind, requestedListI
       if (!(error instanceof RemoteToolError && error.code === "not_found")) throw error;
     }
     if (remote) {
-      validateRemoteListMeta(remote, kind);
-      return { status: "found", remote, created: false };
+      validateRemoteListMeta(remote, kind, prevSync.list_id);
+      return acceptResolvedRemote(remote, kind, false);
     }
   }
 
   const listed = await client.call("list_lists", { kind });
-  const candidates = Array.isArray(listed?.lists) ? listed.lists.map(l => validateRemoteListMeta(l, kind)) : [];
+  const candidates = requireRemoteListsArray(listed).map(l => validateRemoteListMeta(l, kind));
   if (candidates.length === 1) {
     const remote = await client.call("get_list", { list_id: candidates[0].list_id, include_archived: true });
-    validateRemoteListMeta(remote, kind);
-    return { status: "found", remote, created: false };
+    validateRemoteListMeta(remote, kind, candidates[0].list_id);
+    return acceptResolvedRemote(remote, kind, false);
   }
   if (candidates.length > 1) {
     const canonical = listName(kind).toLowerCase();
     const canonicalMatches = candidates.filter(l => String(l.name ?? "").trim().toLowerCase() === canonical);
     if (canonicalMatches.length === 1) {
       const remote = await client.call("get_list", { list_id: canonicalMatches[0].list_id, include_archived: true });
-      validateRemoteListMeta(remote, kind);
-      return { status: "found", remote, created: false };
+      validateRemoteListMeta(remote, kind, canonicalMatches[0].list_id);
+      return acceptResolvedRemote(remote, kind, false);
     }
     return {
       status: "multiple",
@@ -315,18 +389,18 @@ async function resolveRemoteList({ client, state, endpoint, kind, requestedListI
   } catch (error) {
     if (error instanceof RemoteToolError && error.code === "conflict") {
       const retry = await client.call("list_lists", { kind });
-      const retryCandidates = Array.isArray(retry?.lists) ? retry.lists.map(l => validateRemoteListMeta(l, kind)) : [];
+      const retryCandidates = requireRemoteListsArray(retry).map(l => validateRemoteListMeta(l, kind));
       if (retryCandidates.length === 1) {
         const remote = await client.call("get_list", { list_id: retryCandidates[0].list_id, include_archived: true });
-        validateRemoteListMeta(remote, kind);
-        return { status: "found", remote, created: false };
+        validateRemoteListMeta(remote, kind, retryCandidates[0].list_id);
+        return acceptResolvedRemote(remote, kind, false);
       }
       const canonical = listName(kind).toLowerCase();
       const retryCanonical = retryCandidates.filter(l => String(l.name ?? "").trim().toLowerCase() === canonical);
       if (retryCanonical.length === 1) {
         const remote = await client.call("get_list", { list_id: retryCanonical[0].list_id, include_archived: true });
-        validateRemoteListMeta(remote, kind);
-        return { status: "found", remote, created: false };
+        validateRemoteListMeta(remote, kind, retryCanonical[0].list_id);
+        return acceptResolvedRemote(remote, kind, false);
       }
       // Name collided with a different list type (e.g. a To-Do list named "Wishlist"): let Todero pick a suffix.
       created = await client.call("create_list", {
@@ -338,14 +412,18 @@ async function resolveRemoteList({ client, state, endpoint, kind, requestedListI
     }
   }
   validateRemoteListMeta(created, kind);
-  return { status: "found", remote: { ...created, items: Array.isArray(created.items) ? created.items : [] }, created: true };
+  if (created.items !== undefined && !Array.isArray(created.items)) {
+    throw new Error("Invalid list items receipt");
+  }
+  return acceptResolvedRemote({ ...created, items: created.items ?? [] }, kind, true);
 }
 
 async function runSyncEngine({ client, state, accountId, kind, remote, prevSync, mode }) {
   const localItems = readLocalItems(kind);
-  const remoteItems = Array.isArray(remote.items) ? remote.items.map(validateRemoteItem) : [];
+  const remoteItems = requireRemoteItemsArray(remote).map(validateRemoteItem);
   const effectivePrevSync = prevSync?.list_id === remote.list_id ? prevSync : null;
   const plan = planSync({ kind, localItems, remoteItems, syncState: effectivePrevSync, mode });
+  const runtimeWarnings = [...plan.warnings];
 
   const nextItems = {};
   for (const entry of plan.unchanged) {
@@ -367,8 +445,16 @@ async function runSyncEngine({ client, state, accountId, kind, remote, prevSync,
       item = runWants(["item", "archive", upd.local_id]).item;
       archivedLocal += 1;
     } else if (upd.bucketAction === "reopen") {
-      item = runWants(["item", "reopen", upd.local_id]).item;
-      reopenedLocal += 1;
+      try {
+        item = runWants(["item", "reopen", upd.local_id]).item;
+        reopenedLocal += 1;
+      } catch {
+        runtimeWarnings.push({
+          code: "local_reopen_skipped",
+          local_id: upd.local_id,
+          todero_id: upd.todero_id ?? null,
+        });
+      }
     }
     if (!upd.dropMapping && upd.todero_id) {
       nextItems[upd.local_id] = {
@@ -382,7 +468,13 @@ async function runSyncEngine({ client, state, accountId, kind, remote, prevSync,
 
   let pulled = 0;
   for (const create of plan.localCreates) {
-    const added = addLocalItem(kind, create.fields);
+    let added;
+    try {
+      added = addLocalItem(kind, create.fields);
+    } catch {
+      runtimeWarnings.push({ code: "remote_item_not_imported", todero_id: create.todero_id });
+      continue;
+    }
     pulled += 1;
     let remoteUpdatedAt = create.remote_updated_at ?? null;
     if (mode === "sync") {
@@ -429,7 +521,7 @@ async function runSyncEngine({ client, state, accountId, kind, remote, prevSync,
   state.writeSync(kind, accountId, {
     list_id: remote.list_id,
     list_name: remote.name,
-    was_shared: Boolean(remote.shared),
+    was_shared: persistedWasShared(remote, effectivePrevSync),
     share_url: remote.share_url ?? null,
     synced_at: new Date().toISOString(),
     items: nextItems,
@@ -447,7 +539,7 @@ async function runSyncEngine({ client, state, accountId, kind, remote, prevSync,
       unchanged: plan.unchanged.length,
     },
     conflicts: plan.conflicts,
-    warnings: plan.warnings,
+    warnings: runtimeWarnings,
     items: nextItems,
   };
 }
@@ -480,7 +572,7 @@ async function legacySave(client, endpoint, state, accountId, kind) {
   return receipt;
 }
 
-function formatSyncSummary(kind, listNameStr, summary, linkLine) {
+function formatSyncSummary(kind, listNameStr, summary, linkLine, { conflicts = [], warnings = [] } = {}) {
   const parts = [];
   if (summary.pulled) parts.push(`pulled ${summary.pulled}`);
   if (summary.pushed) parts.push(`pushed ${summary.pushed}`);
@@ -489,6 +581,8 @@ function formatSyncSummary(kind, listNameStr, summary, linkLine) {
   if (summary.archived_local) parts.push(`archived ${summary.archived_local} locally`);
   if (summary.reopened_local) parts.push(`reopened ${summary.reopened_local} locally`);
   if (summary.archived_remote) parts.push(`archived ${summary.archived_remote} in Todero`);
+  if (conflicts.length) parts.push(`${conflicts.length} conflict${conflicts.length === 1 ? "" : "s"}`);
+  if (warnings.length) parts.push(`${warnings.length} warning${warnings.length === 1 ? "" : "s"}`);
   const detail = parts.length ? ` (${parts.join(", ")})` : " (already up to date)";
   const header = `Synced ${listNameStr} with Todero${detail}.`;
   return linkLine ? `${header}\n${linkLine}` : header;
@@ -531,98 +625,127 @@ async function handleSyncOrSave({ kind, mode, requestedListId, explicitShare, bu
     return legacySave(client, endpoint, state, accountId, kind);
   }
 
-  let prevSync = null;
-  try { prevSync = state.readSync(kind, accountId); } catch {}
+  return withLock(state, kind, async () => {
+    const prevSync = readSyncOrThrow(state, kind, accountId);
+    const activeLocalNow = readLocalItems(kind).filter(i => i.status === "active");
 
-  const resolved = await resolveRemoteList({
-    client,
-    state,
-    endpoint,
-    kind,
-    requestedListId,
-    prevSync,
-    allowCreate: mode !== "pull" && activeLocal.length > 0,
-    shareOnCreate: kind === "wishlist" && (buttonFlow || explicitShare),
-  });
+    const resolved = await resolveRemoteList({
+      client,
+      state,
+      endpoint,
+      kind,
+      requestedListId,
+      prevSync,
+      allowCreate: mode !== "pull" && activeLocalNow.length > 0,
+      shareOnCreate: kind === "wishlist" && (buttonFlow || explicitShare),
+    });
 
-  if (resolved.status === "multiple") {
-    const names = resolved.lists.map(l => `${l.name} (#${l.list_id})`).join(", ");
-    return {
-      ok: false,
-      code: "multiple_lists",
-      lists: resolved.lists,
-      message: `Found multiple ${listName(kind).toLowerCase()}s in Todero: ${names}. Pass --list-id <id> to choose one.`,
-    };
-  }
-  if (resolved.status === "none") {
-    if (mode === "pull") {
-      return { ok: false, code: "no_remote_list", message: `No existing ${listName(kind).toLowerCase()} was found in Todero.` };
+    if (resolved.status === "multiple") {
+      const names = resolved.lists.map(l => `${l.name} (#${l.list_id})`).join(", ");
+      return {
+        ok: false,
+        code: "multiple_lists",
+        lists: resolved.lists,
+        message: `Found multiple ${listName(kind).toLowerCase()}s in Todero: ${names}. Pass --list-id <id> to choose one.`,
+      };
     }
-    return { ok: false, message: "Your " + listName(kind).toLowerCase() + " is empty." };
-  }
-
-  let remote = resolved.remote;
-  if (buttonFlow && kind === "shopping" && remote.shared) {
-    throw new ShopperError("That shopping list is no longer private. Check it in Todero.");
-  }
-
-  // Respect owner's decision to unshare a previously shared wishlist.
-  const wasSameListShared = prevSync?.list_id === remote.list_id && Boolean(prevSync?.was_shared);
-  if (kind === "wishlist" && !remote.shared) {
-    if (explicitShare || (buttonFlow && !wasSameListShared)) {
-      if (client.tools.has("share_list")) {
-        const shared = await client.call("share_list", { list_id: remote.list_id });
-        validateRemoteListMeta(shared, "wishlist");
-        remote = { ...remote, shared: shared.shared, share_url: shared.share_url };
+    if (resolved.status === "none") {
+      if (mode === "pull") {
+        return { ok: false, code: "no_remote_list", message: `No existing ${listName(kind).toLowerCase()} was found in Todero.` };
       }
-    } else if (buttonFlow && wasSameListShared) {
-      throw new ShopperError("That wishlist is no longer shared as saved. Check it in Todero, or run sync --share for a new link.");
+      return { ok: false, message: "Your " + listName(kind).toLowerCase() + " is empty." };
     }
-  }
 
-  const syncOutcome = await runSyncEngine({ client, state, accountId, kind, remote, prevSync, mode });
+    let remote = resolved.remote;
+    const wasSameListShared = prevSync?.list_id === remote.list_id && Boolean(prevSync?.was_shared);
+    const requirePublicShare = explicitShare || (buttonFlow && kind === "wishlist");
 
-  const receipt = {
-    ok: true,
-    list_id: remote.list_id,
-    list_name: remote.name,
-    list_type: remote.list_type,
-    shared: Boolean(remote.shared),
-    summary: syncOutcome.summary,
-    conflicts: syncOutcome.conflicts,
-    warnings: syncOutcome.warnings,
-  };
-
-  if (mode === "pull") {
-    if (remote.shared && remote.share_url) {
-      receipt.share_url = resultLink(remote, remote.list_type, endpoint, state, false);
+    if (kind === "wishlist" && !remote.shared) {
+      if (explicitShare || (buttonFlow && resolved.created)) {
+        if (!client.tools.has("share_list")) {
+          throw new ShopperError("This Todero server cannot publish wishlists right now. Check it in Todero.");
+        }
+        const shared = await client.call("share_list", { list_id: remote.list_id });
+        validateRemoteListMeta(shared, "wishlist", remote.list_id);
+        remote = { ...remote, shared: Boolean(shared.shared), share_url: shared.share_url ?? null };
+      } else if (buttonFlow && wasSameListShared) {
+        // Respect owner's decision to unshare a previously shared wishlist.
+        throw new ShopperError("That wishlist is no longer shared as saved. Check it in Todero, or run sync --share for a new link.");
+      } else if (buttonFlow) {
+        // Pre-existing private Todero wishlist that OpenClaw did not create: require explicit confirmation first.
+        const remoteItems = requireRemoteItemsArray(remote);
+        const remoteActiveCount = remoteItems.filter(i => !i.archived && i.status !== "done").length;
+        return {
+          ok: false,
+          code: "confirm_share",
+          list_id: remote.list_id,
+          list_name: remote.name,
+          item_count: remoteActiveCount,
+          message: `Found your private Todero wishlist "${remote.name}" (${remoteActiveCount} items). Ask to confirm before making it public, then run sync wishlist --list-id ${remote.list_id} --share.`,
+        };
+      }
     }
-    receipt.items = readLocalItems(kind).filter(i => i.status === "active");
-    receipt.message = `Pulled ${remote.name} from Todero (${syncOutcome.summary.pulled} added, ${syncOutcome.summary.updated_local} updated).`;
-    return receipt;
-  }
 
-  if (remote.shared) {
-    const shareUrl = resultLink(remote, remote.list_type, endpoint, state, false);
-    receipt.share_url = shareUrl;
-    receipt.message = buttonFlow
-      ? "Here’s your wishlist link.\n" + shareUrl
-      : formatSyncSummary(kind, remote.name, syncOutcome.summary, shareUrl);
-  } else {
-    let ownerUrl;
-    if (remote.owner_url) {
-      ownerUrl = resultLink(remote, remote.list_type, endpoint, state, true);
+    // Fail closed on any public wishlist share request: NEVER fall back to a private owner_url.
+    let validatedShareUrl = null;
+    if (requirePublicShare) {
+      if (!remote.shared || !remote.share_url) {
+        throw new ShopperError("Could not publish a public Todero wishlist link. Check the list in Todero.");
+      }
+      try {
+        validatedShareUrl = resultLink(remote, remote.list_type, endpoint, state, false);
+      } catch {
+        throw new ShopperError("Could not publish a public Todero wishlist link. Check the list in Todero.");
+      }
+    }
+
+    const syncOutcome = await runSyncEngine({ client, state, accountId, kind, remote, prevSync, mode });
+
+    const receipt = {
+      ok: true,
+      list_id: remote.list_id,
+      list_name: remote.name,
+      list_type: remote.list_type,
+      shared: Boolean(remote.shared),
+      summary: syncOutcome.summary,
+      conflicts: syncOutcome.conflicts,
+      warnings: syncOutcome.warnings,
+    };
+
+    if (mode === "pull") {
+      if (remote.shared && remote.share_url) {
+        receipt.share_url = resultLink(remote, remote.list_type, endpoint, state, false);
+      }
+      receipt.items = readLocalItems(kind).filter(i => i.status === "active").map(safePulledItem);
+      receipt.message = `Pulled ${remote.name} from Todero (${syncOutcome.summary.pulled} added, ${syncOutcome.summary.updated_local} updated).`;
+      return receipt;
+    }
+
+    if (remote.shared) {
+      const shareUrl = validatedShareUrl ?? resultLink(remote, remote.list_type, endpoint, state, false);
+      receipt.share_url = shareUrl;
+      receipt.message = buttonFlow
+        ? "Here’s your wishlist link.\n" + shareUrl
+        : formatSyncSummary(kind, remote.name, syncOutcome.summary, shareUrl, syncOutcome);
     } else {
-      const opened = await client.call("open_list", { list_id: remote.list_id });
-      validateRemoteListMeta(opened, kind);
-      ownerUrl = resultLink(opened, remote.list_type, endpoint, state, true);
+      if (requirePublicShare) {
+        throw new ShopperError("Could not publish a public Todero wishlist link. Check the list in Todero.");
+      }
+      let ownerUrl;
+      if (remote.owner_url) {
+        ownerUrl = resultLink(remote, remote.list_type, endpoint, state, true);
+      } else {
+        const opened = await client.call("open_list", { list_id: remote.list_id });
+        validateRemoteListMeta(opened, kind, remote.list_id);
+        ownerUrl = resultLink(opened, remote.list_type, endpoint, state, true);
+      }
+      receipt.owner_url = ownerUrl;
+      receipt.message = buttonFlow && kind === "shopping"
+        ? "Saved your shopping list to Todero. Your private link\n" + ownerUrl
+        : formatSyncSummary(kind, remote.name, syncOutcome.summary, ownerUrl, syncOutcome);
     }
-    receipt.owner_url = ownerUrl;
-    receipt.message = buttonFlow && kind === "shopping"
-      ? "Saved your shopping list to Todero. Your private link\n" + ownerUrl
-      : formatSyncSummary(kind, remote.name, syncOutcome.summary, ownerUrl);
-  }
-  return receipt;
+    return receipt;
+  });
 }
 
 async function handleLists(kindFilter) {
@@ -638,7 +761,7 @@ async function handleLists(kindFilter) {
   const accountId = await resolveAccount(client, state, false);
   const args = kindFilter ? { kind: kindFilter } : {};
   const listed = await client.call("list_lists", args);
-  const rawLists = Array.isArray(listed?.lists) ? listed.lists.map(l => validateRemoteListMeta(l, kindFilter || null)) : [];
+  const rawLists = requireRemoteListsArray(listed).map(l => validateRemoteListMeta(l, kindFilter || null));
   let wishLinked = null;
   let shopLinked = null;
   try { wishLinked = state.readSync("wishlist", accountId)?.list_id ?? null; } catch {}
@@ -654,7 +777,7 @@ async function handleLists(kindFilter) {
   };
 }
 
-function resolveLocalItemInList(kind, ref, syncState) {
+function resolveLocalItemInList(kind, ref, syncState, { allowPartial = true } = {}) {
   const items = readLocalItems(kind);
   const byId = items.find(i => i.id === ref);
   if (byId) return byId;
@@ -667,28 +790,38 @@ function resolveLocalItemInList(kind, ref, syncState) {
         if (matched) return matched;
       }
     }
+    // Numeric references must not fall through to substring title matching.
+    throw new ItemNotFoundError(`Item #${ref} was not found in your ${listName(kind).toLowerCase()}.`);
   }
 
   const lower = ref.trim().toLowerCase();
   const active = items.filter(i => i.status === "active");
-  const pool = active.length ? active : items;
-  const exact = pool.filter(i => i.title.trim().toLowerCase() === lower);
-  if (exact.length === 1) return exact[0];
-  if (exact.length > 1) throw new ShopperError(`More than one item matches "${ref}". Use the item ID.`);
+  const inactive = items.filter(i => i.status !== "active");
 
-  const partial = pool.filter(i => i.title.toLowerCase().includes(lower));
-  if (partial.length === 1) return partial[0];
-  if (partial.length > 1) throw new ShopperError(`More than one item matches "${ref}". Use the exact title or ID.`);
+  // 1. Exact title match across active items first.
+  const exactActive = active.filter(i => i.title.trim().toLowerCase() === lower);
+  if (exactActive.length === 1) return exactActive[0];
+  if (exactActive.length > 1) throw new ShopperError(`More than one item matches "${ref}". Use the item ID.`);
 
-  // Fall back to archived items if no active match existed.
-  if (pool !== items) {
-    const exactAll = items.filter(i => i.title.trim().toLowerCase() === lower);
-    if (exactAll.length === 1) return exactAll[0];
+  // 2. Exact title match across archived/inactive items before substring matches.
+  const exactInactive = inactive.filter(i => i.title.trim().toLowerCase() === lower);
+  if (exactInactive.length === 1) return exactInactive[0];
+  if (exactInactive.length > 1) throw new ShopperError(`More than one item matches "${ref}". Use the item ID.`);
+
+  // 3. Substring matches (active only), gated by allowPartial.
+  const partialActive = active.filter(i => i.title.toLowerCase().includes(lower));
+  if (allowPartial) {
+    if (partialActive.length === 1) return partialActive[0];
+    if (partialActive.length > 1) throw new ShopperError(`More than one item matches "${ref}". Use the exact title or ID.`);
+  } else if (partialActive.length > 0) {
+    const suggestions = partialActive.slice(0, 3).map(i => `"${i.title}"`).join(", ");
+    throw new ItemNotFoundError(`Item "${ref}" was not found in your ${listName(kind).toLowerCase()}. Did you mean ${suggestions}? Use the exact title or item ID.`);
   }
-  throw new ShopperError(`Item "${ref}" was not found in your ${listName(kind).toLowerCase()}.`);
+
+  throw new ItemNotFoundError(`Item "${ref}" was not found in your ${listName(kind).toLowerCase()}.`);
 }
 
-async function ensureBoundListForMutation({ kind, requestedListId, allowCreate }) {
+async function connectForMutation({ allowCreate }) {
   const endpoint = mcpEndpoint();
   const connected = hasLocalToderoAccount(endpoint);
   if (!allowCreate && !connected) throw new ShopperError("No Todero account is connected yet.");
@@ -698,8 +831,11 @@ async function ensureBoundListForMutation({ kind, requestedListId, allowCreate }
     throw new ShopperError("This Todero server only supports snapshots. Upgrade Todero for list sync and editing.");
   }
   const accountId = await resolveAccount(client, state, allowCreate);
-  let prevSync = null;
-  try { prevSync = state.readSync(kind, accountId); } catch {}
+  return { endpoint, state, client, accountId };
+}
+
+async function ensureBoundListForMutation({ endpoint, state, client, accountId, kind, requestedListId, allowCreate }) {
+  const prevSync = readSyncOrThrow(state, kind, accountId);
   const resolved = await resolveRemoteList({
     client,
     state,
@@ -708,7 +844,7 @@ async function ensureBoundListForMutation({ kind, requestedListId, allowCreate }
     requestedListId,
     prevSync,
     allowCreate,
-    shareOnCreate: kind === "wishlist",
+    shareOnCreate: false,
   });
   if (resolved.status === "multiple") {
     const names = resolved.lists.map(l => `${l.name} (#${l.list_id})`).join(", ");
@@ -720,11 +856,14 @@ async function ensureBoundListForMutation({ kind, requestedListId, allowCreate }
   if (resolved.status === "none") {
     throw new ShopperError(`No existing ${listName(kind).toLowerCase()} was found in Todero.`);
   }
-  return { endpoint, state, client, accountId, prevSync, remote: resolved.remote };
+  return { prevSync, remote: resolved.remote };
 }
 
 async function handleAdd(kind, titleArg, flags) {
   const titleInfo = localToSyncFields({ title: titleArg, link: null, status: "active" }, kind);
+  if (titleInfo.omittedTitle) {
+    throw new ShopperError("Title cannot include payment card numbers or secret tokens.");
+  }
   const title = titleInfo.fields.title;
   if (!title) throw new ShopperError("A valid item title (1 to 500 characters) is required.");
   if (kind !== "wishlist" && flags.variant !== undefined) {
@@ -737,67 +876,77 @@ async function handleAdd(kind, titleArg, flags) {
     linkValue = checked.value;
   }
   let variantValue = null;
-  if (flags.variant !== undefined) variantValue = syncableVariant(flags.variant, kind).value;
+  if (flags.variant !== undefined) {
+    const checked = syncableVariant(flags.variant, kind);
+    if (checked.omitted) throw new ShopperError("Variant cannot include private URLs, payment card numbers, or secret tokens.");
+    variantValue = checked.value;
+  }
   let notesValue = null;
   if (flags.notes !== undefined) {
     const checked = syncableNotes(flags.notes);
-    if (checked.omitted) throw new ShopperError("Notes cannot include payment card numbers or secret tokens.");
+    if (checked.omitted) throw new ShopperError("Notes cannot include private URLs, payment card numbers, or secret tokens.");
     notesValue = checked.value;
   }
 
   const requestedListId = flags["list-id"] ? parsePositiveInt(flags["list-id"], "list ID") : null;
-  const { state, client, accountId, prevSync, remote } = await ensureBoundListForMutation({
-    kind,
-    requestedListId,
-    allowCreate: true,
+  const conn = await connectForMutation({ allowCreate: true });
+  const { state, client, accountId } = conn;
+
+  return withLock(state, kind, async () => {
+    const { prevSync, remote } = await ensureBoundListForMutation({
+      ...conn,
+      kind,
+      requestedListId,
+      allowCreate: true,
+    });
+
+    // Scope syncMeta strictly to the resolved remote list so switching to a
+    // new/empty list never copies item mappings from the previous list.
+    let syncMeta = prevSync?.list_id === remote.list_id ? prevSync : null;
+    if (!syncMeta && Array.isArray(remote.items) && remote.items.length > 0) {
+      await runSyncEngine({ client, state, accountId, kind, remote, prevSync, mode: "pull" });
+      syncMeta = readSyncOrThrow(state, kind, accountId);
+    }
+
+    const localItem = addLocalItem(kind, { title, link: linkValue, variant: variantValue, notes: notesValue });
+    const payload = {
+      list_id: remote.list_id,
+      external_id: localItem.id,
+      title,
+      link: linkValue,
+      notes: notesValue,
+      status: "todo",
+      archived: false,
+    };
+    if (kind === "wishlist") payload.variant = variantValue;
+    const res = await client.call("upsert_list_item", payload);
+    const remoteItem = validateRemoteItem(res?.item);
+
+    const itemsMap = { ...(syncMeta?.items ?? {}) };
+    itemsMap[localItem.id] = {
+      todero_id: remoteItem.item_id,
+      remote_updated_at: remoteItem.updated_at ?? null,
+      local_updated_at: localItem.updated_at,
+      baseline: { title, link: linkValue, variant: variantValue, notes: notesValue, bucket: "active" },
+    };
+    state.writeSync(kind, accountId, {
+      list_id: remote.list_id,
+      list_name: remote.name,
+      was_shared: persistedWasShared(remote, syncMeta),
+      share_url: remote.share_url ?? null,
+      synced_at: new Date().toISOString(),
+      items: itemsMap,
+    });
+
+    return {
+      ok: true,
+      list_id: remote.list_id,
+      list_type: remote.list_type,
+      item: localItem,
+      remote_item: remoteItem,
+      message: `Added "${localItem.title}" to ${remote.name} locally and in Todero.`,
+    };
   });
-
-  // If this list wasn't synced locally yet and already has remote items, pull them
-  // first so our local list stays coherent with Todero.
-  let syncMeta = prevSync;
-  if ((!prevSync || prevSync.list_id !== remote.list_id) && Array.isArray(remote.items) && remote.items.length > 0) {
-    await runSyncEngine({ client, state, accountId, kind, remote, prevSync, mode: "pull" });
-    syncMeta = state.readSync(kind, accountId);
-  }
-
-  const localItem = addLocalItem(kind, { title, link: linkValue, variant: variantValue, notes: notesValue });
-  const payload = {
-    list_id: remote.list_id,
-    external_id: localItem.id,
-    title,
-    link: linkValue,
-    notes: notesValue,
-    status: "todo",
-    archived: false,
-  };
-  if (kind === "wishlist") payload.variant = variantValue;
-  const res = await client.call("upsert_list_item", payload);
-  const remoteItem = validateRemoteItem(res?.item);
-
-  const itemsMap = { ...(syncMeta?.items ?? {}) };
-  itemsMap[localItem.id] = {
-    todero_id: remoteItem.item_id,
-    remote_updated_at: remoteItem.updated_at ?? null,
-    local_updated_at: localItem.updated_at,
-    baseline: { title, link: linkValue, variant: variantValue, notes: notesValue, bucket: "active" },
-  };
-  state.writeSync(kind, accountId, {
-    list_id: remote.list_id,
-    list_name: remote.name,
-    was_shared: Boolean(remote.shared),
-    share_url: remote.share_url ?? null,
-    synced_at: new Date().toISOString(),
-    items: itemsMap,
-  });
-
-  return {
-    ok: true,
-    list_id: remote.list_id,
-    list_type: remote.list_type,
-    item: localItem,
-    remote_item: remoteItem,
-    message: `Added "${localItem.title}" to ${remote.name} locally and in Todero.`,
-  };
 }
 
 async function handleEdit(kind, itemRef, flags) {
@@ -817,7 +966,7 @@ async function handleEdit(kind, itemRef, flags) {
   const patch = {};
   if (flags.title !== undefined) {
     const title = syncableTitle(flags.title);
-    if (!title) throw new ShopperError("A valid item title (1 to 500 characters) is required.");
+    if (!title) throw new ShopperError("A valid item title (1 to 500 characters) without payment card numbers or secret tokens is required.");
     patch.title = title;
   }
   if (flags.link !== undefined) {
@@ -828,171 +977,218 @@ async function handleEdit(kind, itemRef, flags) {
     patch.link = null;
   }
   if (flags.variant !== undefined) {
-    patch.variant = syncableVariant(flags.variant, kind).value;
+    const checked = syncableVariant(flags.variant, kind);
+    if (checked.omitted) throw new ShopperError("Variant cannot include private URLs, payment card numbers, or secret tokens.");
+    patch.variant = checked.value;
   } else if (flags["clear-variant"]) {
     patch.variant = null;
   }
   if (flags.notes !== undefined) {
     const checked = syncableNotes(flags.notes);
-    if (checked.omitted) throw new ShopperError("Notes cannot include payment card numbers or secret tokens.");
+    if (checked.omitted) throw new ShopperError("Notes cannot include private URLs, payment card numbers, or secret tokens.");
     patch.notes = checked.value;
   } else if (flags["clear-notes"]) {
     patch.notes = null;
   }
 
   const requestedListId = flags["list-id"] ? parsePositiveInt(flags["list-id"], "list ID") : null;
-  const { state, client, accountId, prevSync, remote } = await ensureBoundListForMutation({
-    kind,
-    requestedListId,
-    allowCreate: false,
+  const conn = await connectForMutation({ allowCreate: false });
+  const { state, client, accountId } = conn;
+
+  return withLock(state, kind, async () => {
+    const { prevSync, remote } = await ensureBoundListForMutation({
+      ...conn,
+      kind,
+      requestedListId,
+      allowCreate: false,
+    });
+
+    // Pull first if this remote list has items not yet mirrored locally so the user
+    // can directly edit any pre-existing Todero item by title or numeric item ID.
+    let syncMeta = prevSync?.list_id === remote.list_id ? prevSync : null;
+    if (!syncMeta || Object.keys(syncMeta.items ?? {}).length === 0) {
+      await runSyncEngine({ client, state, accountId, kind, remote, prevSync, mode: "pull" });
+      syncMeta = readSyncOrThrow(state, kind, accountId);
+    }
+
+    let localItem;
+    try {
+      localItem = resolveLocalItemInList(kind, itemRef, syncMeta);
+    } catch (error) {
+      if (!(error instanceof ItemNotFoundError)) throw error;
+      // Refresh from Todero once in case the item was newly added in Todero UI.
+      await runSyncEngine({ client, state, accountId, kind, remote, prevSync: syncMeta, mode: "pull" });
+      syncMeta = readSyncOrThrow(state, kind, accountId);
+      localItem = resolveLocalItemInList(kind, itemRef, syncMeta);
+    }
+
+    if (flags.todo && (localItem.status === "purchased" || localItem.purchase != null)) {
+      throw new ShopperError("This item has recorded purchase history locally and cannot be reopened with --todo without erasing purchase history.");
+    }
+
+    let updatedLocal = editLocalItem(localItem.id, patch, kind);
+    if (flags.done && updatedLocal.status === "active") {
+      updatedLocal = runWants(["item", "archive", localItem.id]).item;
+    } else if (flags.todo && updatedLocal.status === "archived") {
+      updatedLocal = runWants(["item", "reopen", localItem.id]).item;
+    }
+
+    const existingLink = syncMeta?.items?.[localItem.id];
+    let remotePayload;
+    if (existingLink?.todero_id) {
+      // Strictly send only explicitly requested edits so untouched Todero fields
+      // and done/archived states are never clobbered.
+      remotePayload = {
+        list_id: remote.list_id,
+        item_id: existingLink.todero_id,
+        external_id: localItem.id,
+      };
+      if (Object.hasOwn(patch, "title")) remotePayload.title = patch.title;
+      if (Object.hasOwn(patch, "link")) remotePayload.link = patch.link;
+      if (kind === "wishlist" && Object.hasOwn(patch, "variant")) remotePayload.variant = patch.variant;
+      if (Object.hasOwn(patch, "notes")) remotePayload.notes = patch.notes;
+      if (flags.done) {
+        remotePayload.status = "done";
+        remotePayload.archived = false;
+      } else if (flags.todo) {
+        remotePayload.status = "todo";
+        remotePayload.archived = false;
+      }
+    } else {
+      const lInfo = localToSyncFields(updatedLocal, kind);
+      const lFields = lInfo.fields;
+      if (!lFields.title) {
+        throw new ShopperError("A valid item title (1 to 500 characters) without payment card numbers or secret tokens is required.");
+      }
+      const effectiveBucket = flags.done ? "done" : (flags.todo ? "active" : lFields.bucket);
+      remotePayload = {
+        list_id: remote.list_id,
+        external_id: localItem.id,
+        title: lFields.title,
+        link: lFields.link,
+        notes: lFields.notes,
+        status: effectiveBucket === "done" ? "done" : "todo",
+        archived: effectiveBucket === "archived",
+      };
+      if (kind === "wishlist") remotePayload.variant = lFields.variant;
+    }
+
+    const res = await client.call("upsert_list_item", remotePayload);
+    const remoteItem = validateRemoteItem(res?.item);
+    const itemsMap = { ...(syncMeta?.items ?? {}) };
+    itemsMap[localItem.id] = {
+      todero_id: remoteItem.item_id,
+      remote_updated_at: remoteItem.updated_at ?? null,
+      local_updated_at: updatedLocal.updated_at,
+      baseline: remoteToSyncFields(remoteItem, kind),
+    };
+    state.writeSync(kind, accountId, {
+      list_id: remote.list_id,
+      list_name: remote.name,
+      was_shared: persistedWasShared(remote, syncMeta),
+      share_url: remote.share_url ?? null,
+      synced_at: new Date().toISOString(),
+      items: itemsMap,
+    });
+
+    return {
+      ok: true,
+      list_id: remote.list_id,
+      list_type: remote.list_type,
+      item: updatedLocal,
+      remote_item: remoteItem,
+      message: `Updated "${updatedLocal.title}" locally and in Todero.`,
+    };
   });
-
-  // Pull first if this remote list has items not yet mirrored locally so the user
-  // can directly edit any pre-existing Todero item by title or numeric item ID.
-  let syncMeta = prevSync;
-  if (!prevSync || prevSync.list_id !== remote.list_id || Object.keys(prevSync.items ?? {}).length === 0) {
-    await runSyncEngine({ client, state, accountId, kind, remote, prevSync, mode: "pull" });
-    syncMeta = state.readSync(kind, accountId);
-  }
-
-  let localItem;
-  try {
-    localItem = resolveLocalItemInList(kind, itemRef, syncMeta);
-  } catch {
-    // Refresh from Todero once in case the item was newly added in Todero UI.
-    await runSyncEngine({ client, state, accountId, kind, remote, prevSync: syncMeta, mode: "pull" });
-    syncMeta = state.readSync(kind, accountId);
-    localItem = resolveLocalItemInList(kind, itemRef, syncMeta);
-  }
-
-  let updatedLocal = editLocalItem(localItem.id, patch, kind);
-  if (flags.done && updatedLocal.status === "active") {
-    updatedLocal = runWants(["item", "archive", localItem.id]).item;
-  } else if (flags.todo && updatedLocal.status === "archived") {
-    updatedLocal = runWants(["item", "reopen", localItem.id]).item;
-  }
-
-  const existingLink = syncMeta?.items?.[localItem.id];
-  const lFields = localToSyncFields(updatedLocal, kind).fields;
-  const effectiveBucket = flags.done ? "done" : (flags.todo ? "active" : (existingLink?.baseline?.bucket === "done" && updatedLocal.status === "archived" ? "done" : lFields.bucket));
-
-  const remotePayload = {
-    list_id: remote.list_id,
-    external_id: localItem.id,
-    title: lFields.title,
-    link: lFields.link,
-    notes: lFields.notes,
-    status: effectiveBucket === "done" ? "done" : "todo",
-    archived: effectiveBucket === "archived",
-  };
-  if (existingLink?.todero_id) remotePayload.item_id = existingLink.todero_id;
-  if (kind === "wishlist") remotePayload.variant = lFields.variant;
-
-  const res = await client.call("upsert_list_item", remotePayload);
-  const remoteItem = validateRemoteItem(res?.item);
-  const itemsMap = { ...(syncMeta?.items ?? {}) };
-  itemsMap[localItem.id] = {
-    todero_id: remoteItem.item_id,
-    remote_updated_at: remoteItem.updated_at ?? null,
-    local_updated_at: updatedLocal.updated_at,
-    baseline: remoteToSyncFields(remoteItem, kind),
-  };
-  state.writeSync(kind, accountId, {
-    list_id: remote.list_id,
-    list_name: remote.name,
-    was_shared: Boolean(remote.shared),
-    share_url: remote.share_url ?? null,
-    synced_at: new Date().toISOString(),
-    items: itemsMap,
-  });
-
-  return {
-    ok: true,
-    list_id: remote.list_id,
-    list_type: remote.list_type,
-    item: updatedLocal,
-    remote_item: remoteItem,
-    message: `Updated "${updatedLocal.title}" locally and in Todero.`,
-  };
 }
 
 async function handleRemove(kind, itemRef, flags) {
   const permanent = Boolean(flags.delete);
   const requestedListId = flags["list-id"] ? parsePositiveInt(flags["list-id"], "list ID") : null;
-  const { state, client, accountId, prevSync, remote } = await ensureBoundListForMutation({
-    kind,
-    requestedListId,
-    allowCreate: false,
-  });
+  const conn = await connectForMutation({ allowCreate: false });
+  const { state, client, accountId } = conn;
 
-  let syncMeta = prevSync;
-  if (!prevSync || prevSync.list_id !== remote.list_id || Object.keys(prevSync.items ?? {}).length === 0) {
-    await runSyncEngine({ client, state, accountId, kind, remote, prevSync, mode: "pull" });
-    syncMeta = state.readSync(kind, accountId);
-  }
+  return withLock(state, kind, async () => {
+    const { prevSync, remote } = await ensureBoundListForMutation({
+      ...conn,
+      kind,
+      requestedListId,
+      allowCreate: false,
+    });
 
-  let localItem;
-  try {
-    localItem = resolveLocalItemInList(kind, itemRef, syncMeta);
-  } catch {
-    await runSyncEngine({ client, state, accountId, kind, remote, prevSync: syncMeta, mode: "pull" });
-    syncMeta = state.readSync(kind, accountId);
-    localItem = resolveLocalItemInList(kind, itemRef, syncMeta);
-  }
-
-  const existingLink = syncMeta?.items?.[localItem.id];
-  if (permanent) {
-    runWants(["item", "remove", localItem.id]);
-  } else {
-    runWants(["item", "archive", localItem.id]);
-  }
-
-  let remoteOutcome = null;
-  if (existingLink?.todero_id) {
-    try {
-      remoteOutcome = await client.call("delete_list_item", {
-        list_id: remote.list_id,
-        item_id: existingLink.todero_id,
-        archive: !permanent,
-      });
-    } catch (error) {
-      if (!(error instanceof RemoteToolError && error.code === "not_found")) throw error;
+    let syncMeta = prevSync?.list_id === remote.list_id ? prevSync : null;
+    if (!syncMeta || Object.keys(syncMeta.items ?? {}).length === 0) {
+      await runSyncEngine({ client, state, accountId, kind, remote, prevSync, mode: "pull" });
+      syncMeta = readSyncOrThrow(state, kind, accountId);
     }
-  }
 
-  const itemsMap = { ...(syncMeta?.items ?? {}) };
-  if (permanent) {
-    delete itemsMap[localItem.id];
-  } else if (existingLink?.todero_id) {
-    const refreshed = runWants(["item", "show", localItem.id]).item;
-    itemsMap[localItem.id] = {
-      todero_id: existingLink.todero_id,
-      remote_updated_at: new Date().toISOString(),
-      local_updated_at: refreshed.updated_at,
-      baseline: { ...(existingLink.baseline ?? localToSyncFields(localItem, kind).fields), bucket: "archived" },
+    let localItem;
+    try {
+      localItem = resolveLocalItemInList(kind, itemRef, syncMeta, { allowPartial: false });
+    } catch (error) {
+      if (!(error instanceof ItemNotFoundError)) throw error;
+      await runSyncEngine({ client, state, accountId, kind, remote, prevSync: syncMeta, mode: "pull" });
+      syncMeta = readSyncOrThrow(state, kind, accountId);
+      localItem = resolveLocalItemInList(kind, itemRef, syncMeta, { allowPartial: false });
+    }
+
+    const existingLink = syncMeta?.items?.[localItem.id];
+    let remoteOutcome = null;
+    // Remove/archive in Todero FIRST so a failed remote call never leaves
+    // local history deleted and un-retryable.
+    if (existingLink?.todero_id) {
+      try {
+        remoteOutcome = await client.call("delete_list_item", {
+          list_id: remote.list_id,
+          item_id: existingLink.todero_id,
+          archive: !permanent,
+        });
+      } catch (error) {
+        if (!(error instanceof RemoteToolError && error.code === "not_found")) throw error;
+      }
+    }
+
+    if (permanent) {
+      runWants(["item", "remove", localItem.id]);
+    } else {
+      runWants(["item", "archive", localItem.id]);
+    }
+
+    const itemsMap = { ...(syncMeta?.items ?? {}) };
+    if (permanent) {
+      delete itemsMap[localItem.id];
+    } else if (existingLink?.todero_id) {
+      const refreshed = runWants(["item", "show", localItem.id]).item;
+      itemsMap[localItem.id] = {
+        todero_id: existingLink.todero_id,
+        remote_updated_at: new Date().toISOString(),
+        local_updated_at: refreshed.updated_at,
+        baseline: { ...(existingLink.baseline ?? localToSyncFields(localItem, kind).fields), bucket: "archived" },
+      };
+    }
+    state.writeSync(kind, accountId, {
+      list_id: remote.list_id,
+      list_name: remote.name,
+      was_shared: persistedWasShared(remote, syncMeta),
+      share_url: remote.share_url ?? null,
+      synced_at: new Date().toISOString(),
+      items: itemsMap,
+    });
+
+    const linkedInTodero = Boolean(existingLink?.todero_id);
+    const verb = permanent ? "Deleted" : "Archived";
+    const scope = linkedInTodero ? "locally and in Todero" : "locally (not linked in Todero)";
+    return {
+      ok: true,
+      list_id: remote.list_id,
+      list_type: remote.list_type,
+      local_id: localItem.id,
+      todero_item_id: existingLink?.todero_id ?? remoteOutcome?.item_id ?? null,
+      archived: !permanent,
+      deleted: permanent,
+      message: `${verb} "${localItem.title}" ${scope}.`,
     };
-  }
-  state.writeSync(kind, accountId, {
-    list_id: remote.list_id,
-    list_name: remote.name,
-    was_shared: Boolean(remote.shared),
-    share_url: remote.share_url ?? null,
-    synced_at: new Date().toISOString(),
-    items: itemsMap,
   });
-
-  return {
-    ok: true,
-    list_id: remote.list_id,
-    list_type: remote.list_type,
-    local_id: localItem.id,
-    todero_item_id: existingLink?.todero_id ?? remoteOutcome?.item_id ?? null,
-    archived: !permanent,
-    deleted: permanent,
-    message: permanent
-      ? `Deleted "${localItem.title}" locally and in Todero.`
-      : `Archived "${localItem.title}" locally and in Todero.`,
-  };
 }
 
 async function handleOpen(ref) {
@@ -1018,8 +1214,7 @@ async function handleOpen(ref) {
   if (!Number.isSafeInteger(listId) || listId <= 0) throw new ShopperError("A valid saved Todero list is required.");
 
   const record = await client.call("open_list", { list_id: listId });
-  validateRemoteListMeta(record, isKind(ref) ? ref : null);
-  if (record.list_id !== listId) throw new Error("Wrong list ID");
+  validateRemoteListMeta(record, isKind(ref) ? ref : null, listId);
   const link = resultLink(record, record.list_type, endpoint, state, true);
   return {
     ok: true,

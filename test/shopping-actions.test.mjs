@@ -33,7 +33,10 @@ test("a Shop card binds the actions to the exact available variant and one cart 
   assert.ok(card.message.includes("£3.25") && !card.message.includes("https:"));
   assert.equal(buttons(card).at(-1).action.url, url);
   assert.equal(card.media, offer.media[0].url);
-  assert.deepEqual(buttons(renderCard({offer}, {shared:true})).map(b=>b.action.type), ["url","url"]);
+  const sharedButtons = buttons(renderCard({offer}, {shared:true}));
+  assert.deepEqual(sharedButtons.map(b=>b.action.type), ["url"]);
+  assert.equal(sharedButtons[0].action.url, url);
+  assert.notEqual(sharedButtons[0].action.url, offer.checkout_url);
   assert.deepEqual(buttons(renderCard({offer:{...offer, availability:{available:false}}})).map(b=>b.label), ["View at Pen Shop","Add to wishlist","Add to shopping list"]);
 });
 test("web offers retain their exact link and only offer supported actions", () => {

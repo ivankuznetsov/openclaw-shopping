@@ -47,8 +47,14 @@ test("syncableNotes allows normal notes and omits payment PANs and API tokens", 
 });
 
 test("syncableVariant is enabled for wishlists and suppressed for shopping lists", () => {
-  assert.deepEqual(syncableVariant("Black dotted", "wishlist"), { value: "Black dotted", unsupported: false });
-  assert.deepEqual(syncableVariant("Black dotted", "shopping"), { value: null, unsupported: true });
+  assert.deepEqual(syncableVariant("Black dotted", "wishlist"), { value: "Black dotted", unsupported: false, omitted: false });
+  assert.deepEqual(syncableVariant("Black dotted", "shopping"), { value: null, unsupported: true, omitted: false });
+  assert.deepEqual(syncableVariant("Card 4111 1111 1111 1111", "wishlist"), { value: null, unsupported: false, omitted: true });
+  assert.deepEqual(syncableVariant("See https://shop.example.com/checkout/abc", "wishlist"), {
+    value: "See [link omitted]",
+    unsupported: false,
+    omitted: true,
+  });
 });
 
 test("planSync performs three-way per-field merges, conflict reporting, and done/archived stability", () => {
@@ -417,4 +423,368 @@ test("planSync never deletes or archives existing Todero items when deleted or a
   // Locally archived L2 reopens to match active remote R302 without archiving R302.
   const upd2 = plan.localUpdates.find(u => u.local_id === "L2");
   assert.equal(upd2.bucketAction, "reopen");
+});
+
+test("O-8: syncableLink blocks private/CGNAT/IPv6/single-label hosts, credentialed fragments, and strips tracking params", () => {
+  // Tracking/subscriber query params are stripped from the returned URL while keeping product params.
+  assert.deepEqual(
+    syncableLink("https://shop.example.com/item?utm_source=email&mc_eid=sub123&fbclid=xyz&variant=42&_hsenc=abc&mkt_tok=tok#details"),
+    { value: "https://shop.example.com/item?variant=42#details", omitted: false },
+  );
+  // Public IPs and normal public hosts pass.
+  assert.deepEqual(syncableLink("https://93.184.216.34/product"), { value: "https://93.184.216.34/product", omitted: false });
+  assert.deepEqual(syncableLink("https://100.63.255.255/product"), { value: "https://100.63.255.255/product", omitted: false });
+  assert.deepEqual(syncableLink("https://100.128.0.1/product"), { value: "https://100.128.0.1/product", omitted: false });
+
+  for (const blocked of [
+    "https://localhost./item",
+    "https://127.0.0.1./item",
+    "https://intranet/item",
+    "https://intranet./item",
+    "https://printer.lan/item",
+    "https://wiki.internal/item",
+    "https://nas.home.arpa/item",
+    "https://0.0.0.1/item",
+    "https://10.0.0.1/item",
+    "https://100.64.0.1/item",
+    "https://100.127.255.254/item",
+    "https://169.254.169.254/latest/meta-data",
+    "https://172.16.0.1/item",
+    "https://172.31.255.254/item",
+    "https://224.0.0.1/item",
+    "https://255.255.255.255/item",
+    "https://[::1]/item",
+    "https://[::]/item",
+    "https://[fc00::1]/item",
+    "https://[fd12:3456::1]/item",
+    "https://[fe80::1]/item",
+    "https://[febf::1]/item",
+    "https://[::ffff:127.0.0.1]/item",
+    "https://[::ffff:7f00:1]/item",
+    "https://[::ffff:192.168.1.1]/item",
+    "https://[::ffff:c0a8:101]/item",
+    "https://[0:0:0:0:0:ffff:10.0.0.1]/item",
+    "https://shop.example.com/item#access_token=abc123",
+    "https://shop.example.com/item#token=secret",
+    "https://shop.example.com/item#foo=1&sig=xyz",
+    "https://shop.example.com/item#auth=xyz",
+    "https://shop.example.com/item#secret=xyz",
+    "https://shop.example.com/item#key=xyz",
+    "https://shop.example.com/item#session=xyz",
+    "https://shop.example.com/item#password=xyz",
+    "https://shop.example.com/item#Bearer%20supersecrettoken123",
+    "https://shop.example.com/item#sk_live_abcdefghijklmno",
+  ]) {
+    assert.deepEqual(syncableLink(blocked), { value: null, omitted: true }, `expected omitted for ${blocked}`);
+  }
+});
+
+test("O-8 & O-10: title/notes/variant screening, UTF-16 length cap, local private-field preservation, remote raw-field preservation, and safe warnings", () => {
+  // Secrets/PANs rejected in titles.
+  assert.equal(syncableTitle("Use card 4111 1111 1111 1111"), null);
+  assert.equal(syncableTitle("Bearer supersecrettoken123456"), null);
+
+  // Notes screen private embedded URLs and strip tracking params from public URLs.
+  assert.deepEqual(
+    syncableNotes("Check https://shop.example.com/checkout/secret and https://shop.example.com/p?utm_source=x&variant=1"),
+    { value: "Check [link omitted] and https://shop.example.com/p?variant=1", omitted: true },
+  );
+
+  // Astral characters: 260 emoji = 520 UTF-16 code units -> exceeds 500 UTF-16 limit!
+  const astralTitle = "🎁".repeat(260);
+  assert.equal([...astralTitle].length, 260);
+  assert.equal(astralTitle.length, 520);
+  assert.equal(syncableTitle(astralTitle), null);
+
+  // Local private fields MUST NOT be overwritten when remote has non-null public values.
+  const privateLocal = {
+    id: "L_PRIV",
+    title: "Gift https://shop.example.com/checkout/my-secret-token",
+    link: "https://shop.example.com/checkout/my-secret-token",
+    variant: "Size M https://192.168.1.5/internal",
+    notes: "Receipt https://shop.example.com/orders/999",
+    status: "active",
+    updated_at: "2026-12-05T10:00:00.000Z",
+  };
+  const publicRemote = {
+    item_id: 701,
+    external_id: "L_PRIV",
+    title: "Gift [link omitted]",
+    link: "https://shop.example.com/products/public-gift",
+    variant: "Size M",
+    notes: "Public gift note",
+    status: "todo",
+    archived: false,
+    updated_at: "2026-12-05T10:01:00.000Z",
+  };
+  const privPlan = planSync({
+    kind: "wishlist",
+    localItems: [privateLocal],
+    remoteItems: [publicRemote],
+    syncState: {
+      version: 1,
+      list_id: 1,
+      items: {
+        L_PRIV: {
+          todero_id: 701,
+          baseline: { title: "Gift [link omitted]", link: "https://shop.example.com/products/public-gift", variant: "Size M", notes: "Public gift note", bucket: "active" },
+        },
+      },
+    },
+  });
+  // No localPatch destroying raw private link/variant/notes!
+  assert.equal(privPlan.localUpdates.length, 0);
+  // Warnings NEVER leak raw private URL from local.title!
+  assert.ok(privPlan.warnings.length >= 2);
+  for (const w of privPlan.warnings) {
+    assert.ok(!JSON.stringify(w).includes("my-secret-token"), `warning leaked private URL: ${JSON.stringify(w)}`);
+  }
+
+  // First-time adoption preserves screened non-empty remote fields without overwriting remote or wiping local.
+  const adoptPlan = planSync({
+    kind: "wishlist",
+    localItems: [
+      {
+        id: "L_ADOPT",
+        title: "Vintage Kettle",
+        link: "https://shop.example.com/kettle",
+        variant: "Silver",
+        notes: "Local clean note",
+        status: "active",
+        updated_at: "2026-12-05T10:00:00.000Z",
+      },
+    ],
+    remoteItems: [
+      {
+        item_id: 702,
+        external_id: null,
+        title: "Vintage Kettle",
+        link: "http://legacy-retailer.example/kettle", // non-https -> screened to null, but non-empty on Todero!
+        variant: null,
+        notes: "sk_live_abcdefghijklmno", // screened to null, but non-empty on Todero!
+        status: "todo",
+        archived: false,
+        updated_at: "2026-12-01T10:00:00.000Z",
+      },
+    ],
+    syncState: null,
+  });
+  const adoptUp = adoptPlan.remoteUpserts.find(u => u.local_id === "L_ADOPT");
+  assert.ok(adoptUp);
+  // Only missing variant should be filled; screened remote link & notes MUST NOT be overwritten!
+  assert.equal(adoptUp.payload.variant, "Silver");
+  assert.equal(Object.hasOwn(adoptUp.payload, "link"), false);
+  assert.equal(Object.hasOwn(adoptUp.payload, "notes"), false);
+  // Valid local link & notes MUST NOT be wiped either!
+  assert.equal(adoptPlan.localUpdates.length, 0);
+});
+
+test("O-6 & O-14: Pass 4b enforces URL and variant compatibility; steps 6 & 7 keep distinct wishlist variants and notes separate", () => {
+  // Pass 4b: same title, different URLs -> MUST NOT adopt into each other!
+  const diffUrlPlan = planSync({
+    kind: "wishlist",
+    localItems: [
+      { id: "L1", title: "Notebook", link: "https://shop.example.com/a", variant: null, notes: null, status: "active", updated_at: "2026-12-05T10:00:00Z" },
+    ],
+    remoteItems: [
+      { item_id: 11, external_id: null, title: "Notebook", link: "https://shop.example.com/b", variant: null, notes: null, status: "todo", archived: false, updated_at: "2026-12-01T10:00:00Z" },
+    ],
+    syncState: null,
+  });
+  assert.equal(diffUrlPlan.remoteUpserts.filter(u => u.reason === "create").length, 1);
+  assert.equal(diffUrlPlan.localCreates.length, 1);
+
+  // Pass 4b: same title, different wishlist variants -> MUST NOT adopt into each other!
+  const diffVarPlan = planSync({
+    kind: "wishlist",
+    localItems: [
+      { id: "L1", title: "T-shirt", link: null, variant: "Red", notes: null, status: "active", updated_at: "2026-12-05T10:00:00Z" },
+    ],
+    remoteItems: [
+      { item_id: 12, external_id: null, title: "T-shirt", link: null, variant: "Blue", notes: null, status: "todo", archived: false, updated_at: "2026-12-01T10:00:00Z" },
+    ],
+    syncState: null,
+  });
+  assert.equal(diffVarPlan.remoteUpserts.filter(u => u.reason === "create").length, 1);
+  assert.equal(diffVarPlan.localCreates.length, 1);
+
+  // Step 6 & Step 7: two wishlist items at the SAME product URL with Red vs Blue variants stay separate!
+  const pushVariants = planSync({
+    kind: "wishlist",
+    localItems: [
+      { id: "LR", title: "Shirt", link: "https://shop.example.com/shirt", variant: "Red", notes: null, status: "active", updated_at: "2026-12-05T10:00:00Z" },
+      { id: "LB", title: "Shirt", link: "https://shop.example.com/shirt", variant: "Blue", notes: null, status: "active", updated_at: "2026-12-05T10:00:00Z" },
+    ],
+    remoteItems: [],
+    syncState: null,
+  });
+  assert.equal(pushVariants.remoteUpserts.length, 2);
+
+  const pullVariants = planSync({
+    kind: "wishlist",
+    localItems: [],
+    remoteItems: [
+      { item_id: 21, external_id: null, title: "Shirt", link: "https://shop.example.com/shirt", variant: "Red", notes: null, status: "todo", archived: false, updated_at: "2026-12-01T10:00:00Z" },
+      { item_id: 22, external_id: null, title: "Shirt", link: "https://shop.example.com/shirt", variant: "Blue", notes: null, status: "todo", archived: false, updated_at: "2026-12-01T10:00:00Z" },
+    ],
+    syncState: null,
+  });
+  assert.equal(pullVariants.localCreates.length, 2);
+
+  // Step 6: same title with different notes stay separate on push (mirroring Step 7).
+  const pushNotes = planSync({
+    kind: "shopping",
+    localItems: [
+      { id: "M1", title: "Milk", link: null, variant: null, notes: "Whole", status: "active", updated_at: "2026-12-05T10:00:00Z" },
+      { id: "M2", title: "Milk", link: null, variant: null, notes: "Oat", status: "active", updated_at: "2026-12-05T10:00:00Z" },
+    ],
+    remoteItems: [],
+    syncState: null,
+  });
+  assert.equal(pushNotes.remoteUpserts.length, 2);
+});
+
+test("O-7: shopping excludes done remote items from adoption and push dedup, while wishlist keeps done adoption", () => {
+  // Shopping: last week's checked-off Milk (both mapped and unmapped) MUST NOT block re-adding fresh active Milk!
+  const shopPlan = planSync({
+    kind: "shopping",
+    localItems: [
+      { id: "L_OLD", title: "Milk", link: null, variant: null, notes: null, status: "archived", updated_at: "2026-12-01T10:00:00Z" },
+      { id: "L_NEW", title: "Milk", link: null, variant: null, notes: null, status: "active", updated_at: "2026-12-05T10:00:00Z" },
+      { id: "L_EGGS", title: "Eggs", link: null, variant: null, notes: null, status: "active", updated_at: "2026-12-05T10:00:00Z" },
+    ],
+    remoteItems: [
+      { item_id: 501, external_id: "L_OLD", title: "Milk", link: null, variant: null, notes: null, status: "done", archived: false, updated_at: "2026-12-01T10:00:00Z" },
+      { item_id: 502, external_id: null, title: "Eggs", link: null, variant: null, notes: null, status: "done", archived: false, updated_at: "2026-12-01T10:00:00Z" },
+    ],
+    syncState: {
+      version: 1,
+      list_id: 20,
+      items: {
+        L_OLD: { todero_id: 501, baseline: { title: "Milk", link: null, variant: null, notes: null, bucket: "done" } },
+      },
+    },
+  });
+  const createdIds = shopPlan.remoteUpserts.filter(u => u.reason === "create").map(u => u.local_id).sort();
+  assert.deepEqual(createdIds, ["L_EGGS", "L_NEW"]);
+
+  // Wishlist: done remote item IS still adopted for received gifts!
+  const wishPlan = planSync({
+    kind: "wishlist",
+    localItems: [
+      { id: "W_MUG", title: "Ceramic Mug", link: "https://shop.example.com/mug", variant: null, notes: null, status: "active", updated_at: "2026-12-05T10:00:00Z" },
+    ],
+    remoteItems: [
+      { item_id: 601, external_id: null, title: "Ceramic Mug", link: "https://shop.example.com/mug", variant: null, notes: null, status: "done", archived: false, updated_at: "2026-12-01T10:00:00Z" },
+    ],
+    syncState: null,
+  });
+  assert.equal(wishPlan.remoteUpserts.filter(u => u.reason === "create").length, 0);
+  assert.equal(wishPlan.localUpdates[0].bucketAction, "archive");
+});
+
+test("O-11: planSync never plans reopen for items with local purchase history", () => {
+  const baseline = { title: "Headphones", link: null, variant: null, notes: null, bucket: "done" };
+  const plan = planSync({
+    kind: "wishlist",
+    localItems: [
+      {
+        id: "LP1",
+        title: "Headphones",
+        link: null,
+        variant: null,
+        notes: null,
+        status: "archived",
+        purchase: { date: "2026-12-01", amount: "120.00", currency: "GBP", where: "Shop" },
+        updated_at: "2026-12-01T10:00:00Z",
+      },
+      {
+        id: "LP2",
+        title: "Keyboard",
+        link: null,
+        variant: null,
+        notes: null,
+        status: "purchased",
+        purchase: { date: "2026-12-01", amount: "90.00", currency: "GBP", where: "Shop" },
+        updated_at: "2026-12-01T10:00:00Z",
+      },
+    ],
+    remoteItems: [
+      { item_id: 801, external_id: "LP1", title: "Headphones", link: null, variant: null, notes: null, status: "todo", archived: false, updated_at: "2026-12-05T10:00:00Z" },
+      { item_id: 802, external_id: "LP2", title: "Keyboard", link: null, variant: null, notes: null, status: "todo", archived: false, updated_at: "2026-12-05T10:00:00Z" },
+    ],
+    syncState: {
+      version: 1,
+      list_id: 30,
+      items: {
+        LP1: { todero_id: 801, baseline },
+        LP2: { todero_id: 802, baseline: { ...baseline, title: "Keyboard" } },
+      },
+    },
+  });
+  assert.equal(plan.localUpdates.some(u => u.bucketAction === "reopen"), false);
+  const purchaseConflicts = plan.conflicts.filter(c => c.reason === "purchase_recorded_locally");
+  assert.equal(purchaseConflicts.length, 2);
+  assert.deepEqual(purchaseConflicts.map(c => c.local_id).sort(), ["LP1", "LP2"]);
+});
+
+test("O-19: step-3 remote deletion archives unchanged local items with dropMapping and reports conflict on locally modified items", () => {
+  const plan = planSync({
+    kind: "wishlist",
+    localItems: [
+      { id: "L_UNCHANGED", title: "Deleted on Todero", link: null, variant: null, notes: "Same", status: "active", updated_at: "2026-12-04T10:00:00Z" },
+      { id: "L_MODIFIED", title: "Deleted on Todero", link: null, variant: null, notes: "Edited locally!", status: "active", updated_at: "2026-12-05T10:00:00Z" },
+    ],
+    remoteItems: [],
+    syncState: {
+      version: 1,
+      list_id: 40,
+      items: {
+        L_UNCHANGED: { todero_id: 901, baseline: { title: "Deleted on Todero", link: null, variant: null, notes: "Same", bucket: "active" } },
+        L_MODIFIED: { todero_id: 902, baseline: { title: "Deleted on Todero", link: null, variant: null, notes: "Original", bucket: "active" } },
+      },
+    },
+  });
+  assert.equal(plan.localUpdates.length, 1);
+  assert.equal(plan.localUpdates[0].local_id, "L_UNCHANGED");
+  assert.equal(plan.localUpdates[0].bucketAction, "archive");
+  assert.equal(plan.localUpdates[0].dropMapping, true);
+  assert.equal(plan.conflicts.length, 1);
+  assert.deepEqual(plan.conflicts[0], {
+    local_id: "L_MODIFIED",
+    todero_id: 902,
+    field: "item",
+    winner: "local",
+    reason: "remote_deleted_local_modified",
+  });
+});
+
+test("O-20: no external_id ping-pong across multiple stores and updated_at wins for post-unlink external_id pairs", () => {
+  // Multi-store: hadBaseline=true and remote.external_id belongs to Store B -> zero bind upsert!
+  const baseline = { title: "Coffee", link: null, variant: null, notes: null, bucket: "active" };
+  const multiStore = planSync({
+    kind: "shopping",
+    localItems: [{ id: "STORE_A_1", title: "Coffee", link: null, variant: null, notes: null, status: "active", updated_at: "2026-12-05T10:00:00Z" }],
+    remoteItems: [{ item_id: 950, external_id: "STORE_B_9", title: "Coffee", link: null, variant: null, notes: null, status: "todo", archived: false, updated_at: "2026-12-05T10:00:00Z" }],
+    syncState: { version: 1, list_id: 50, items: { STORE_A_1: { todero_id: 950, baseline } } },
+  });
+  assert.equal(multiStore.remoteUpserts.length, 0);
+  assert.equal(multiStore.unchanged.length, 1);
+
+  // Post-unlink (syncState: null) matched via external_id === local.id: newer local edit wins over older remote value!
+  const postUnlink = planSync({
+    kind: "wishlist",
+    localItems: [
+      { id: "L_UNLINKED", title: "Newer Local Title", link: null, variant: "Newer Variant", notes: "Newer local note", status: "active", updated_at: "2026-12-05T12:00:00Z" },
+    ],
+    remoteItems: [
+      { item_id: 951, external_id: "L_UNLINKED", title: "Older Remote Title", link: null, variant: "Older Variant", notes: "Older remote note", status: "todo", archived: false, updated_at: "2026-12-05T08:00:00Z" },
+    ],
+    syncState: null,
+  });
+  assert.equal(postUnlink.localUpdates.length, 0);
+  assert.equal(postUnlink.remoteUpserts.length, 1);
+  assert.equal(postUnlink.remoteUpserts[0].payload.title, "Newer Local Title");
+  assert.equal(postUnlink.remoteUpserts[0].payload.variant, "Newer Variant");
+  assert.equal(postUnlink.remoteUpserts[0].payload.notes, "Newer local note");
 });

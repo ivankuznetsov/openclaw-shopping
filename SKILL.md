@@ -86,12 +86,17 @@ in place: existing Todero items are never replaced, archived, or deleted during
 `sync`, `wishlist`, or `shopping` (explicit remote removal only happens via
 `todero-list.mjs remove`), OpenClaw items not yet on the Todero list are added
 with their public HTTPS `link`, `variant` (on wishlists), and `notes`, and
-existing Todero items are pulled locally. On a snapshot-only server they fall
-back to creating a snapshot that still carries safe public HTTPS product links.
-On the first explicit Todero save or sync the connector can create a free
-account when no OAuth token is configured. Sync transfers only wishlist-safe
-fields (`title`, safe public HTTPS `link`, `variant` on wishlists, and `notes`)
-and excludes budgets, candidate research, rejected alternatives, price watches,
+existing Todero items are pulled locally. If **Share to Todero** discovers a
+pre-existing private Todero wishlist that OpenClaw did not create, it returns
+`confirm_share` without publishing it: ask the shopper to confirm before making
+that list public, then run
+`node "{baseDir}/scripts/todero-list.mjs" sync wishlist --list-id <id> --share`.
+On a snapshot-only server they fall back to creating a snapshot that still
+carries safe public HTTPS product links. On the first explicit Todero save or
+sync the connector can create a free account when no OAuth token is configured.
+Sync transfers only wishlist-safe fields (`title`, safe public HTTPS `link`
+with tracking parameters stripped, `variant` on wishlists, and `notes`) and
+excludes budgets, candidate research, rejected alternatives, price watches,
 checkout/order links, and order details. Return the helper’s success message and
 its intended link once to the owner in this chat. If it fails, report the
 failure and keep the local list available.
@@ -106,12 +111,23 @@ only):
   which one to link and pass `--list-id <id>`.
 - “Sync my wishlist with Todero”: run
   `node "{baseDir}/scripts/todero-list.mjs" sync wishlist [--list-id <id>] [--share]`
-  (or `shopping`; `--share` is only for wishlists).
-- “Add / edit / remove an item on my Todero wishlist or shopping list”: run
-  `node "{baseDir}/scripts/todero-list.mjs" add|edit|remove wishlist|shopping ...`
-  (supports `--title`, `--link`/`--clear-link`, `--variant`/`--clear-variant` on
-  wishlists, `--notes`/`--clear-notes`, `--done`/`--todo`, `--delete`, and
-  `--list-id <id>`). Editing updates both the local store and Todero in place.
+  (or `shopping`; `--share` is only for wishlists, and always ask the shopper
+  to confirm before passing `--share` on an existing private wishlist).
+- “Add an item to my Todero wishlist or shopping list”: run
+  `node "{baseDir}/scripts/todero-list.mjs" add wishlist|shopping "<title>" [--link <url>] [--variant <text>] [--notes <text>] [--list-id <id>]`
+  (`--variant` is only for wishlists; creating a new wishlist via `add` keeps
+  it private unless the shopper explicitly shares it later).
+- “Edit an item on my Todero wishlist or shopping list”: run
+  `node "{baseDir}/scripts/todero-list.mjs" edit wishlist|shopping <item-ref> [--title <text>] [--link <url>|--clear-link] [--variant <text>|--clear-variant] [--notes <text>|--clear-notes] [--done|--todo] [--list-id <id>]`.
+  Editing updates both the local store and Todero in place without overwriting
+  untouched fields.
+- “Remove / archive an item on my Todero wishlist or shopping list”: run
+  `node "{baseDir}/scripts/todero-list.mjs" remove wishlist|shopping <item-ref> [--delete] [--list-id <id>]`.
+  By default this archives the item; ask the shopper to confirm before passing
+  `--delete` for permanent deletion. On Todero-linked lists, use
+  `todero-list.mjs remove` (not `wants item remove`) whenever the shopper wants
+  an item removed from Todero too, because `sync` never archives or deletes
+  existing Todero items.
 - “Disconnect my wishlist from Todero”: run
   `node "{baseDir}/scripts/todero-list.mjs" unlink wishlist|shopping`. This
   stops sync locally without deleting local items or deleting/unsharing the

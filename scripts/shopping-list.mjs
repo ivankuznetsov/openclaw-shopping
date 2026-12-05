@@ -33,10 +33,50 @@ try {
   if (action === "share") {
     console.log(JSON.stringify({delivery:"reply-in-current-chat", messages}));
   } else if (target) {
-    for (const message of messages) {
-      const receipt = sendPrivateTelegram(message, target, values.account);
-      console.log(JSON.stringify(receipt));
-      if (receipt.delivery !== "sent") break;
+    const receipts = [];
+    let confirmed = 0;
+    let partial = false;
+    for (let idx = 0; idx < messages.length; idx += 1) {
+      let receipt;
+      try {
+        receipt = sendPrivateTelegram(messages[idx], target, values.account);
+      } catch (sendError) {
+        if (confirmed > 0 || messages.length > 1) {
+          console.log(JSON.stringify({
+            delivery: confirmed > 0 ? "partial" : "failed",
+            confirmed,
+            unsent: messages.length - confirmed,
+            receipts,
+            error: sendError.message,
+          }));
+          process.exitCode = 1;
+          partial = true;
+          break;
+        }
+        throw sendError;
+      }
+      receipts.push(receipt);
+      if (receipt.delivery !== "sent") {
+        console.log(JSON.stringify({
+          delivery: confirmed > 0 ? "partial" : receipt.delivery,
+          last_delivery: receipt.delivery,
+          messageId: receipt.messageId,
+          confirmed,
+          unsent: messages.length - confirmed - 1,
+          receipts,
+        }));
+        process.exitCode = 1;
+        partial = true;
+        break;
+      }
+      confirmed += 1;
+    }
+    if (!partial) {
+      if (receipts.length === 1) {
+        console.log(JSON.stringify(receipts[0]));
+      } else {
+        console.log(JSON.stringify({ delivery: "sent", confirmed, unsent: 0, receipts }));
+      }
     }
   } else console.log(JSON.stringify({messages}));
 } catch (error) {

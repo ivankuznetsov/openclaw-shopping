@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { runCli } from "./helpers.mjs";
@@ -61,4 +61,39 @@ test("long lists stay within the client limit and the Share button only appears 
   for (const link of ["https://example.com/c/secret", "www.example.com/c/secret", "example.com/c/secret"]) {
     assert.deepEqual(listMessages("Wishlist", ["Gift\n " + link],true),[{message:"My wishlist\n• Gift [link omitted]"}]);
   }
+});
+
+test("multipage Telegram delivery returns partial outcome and non-zero exit when a page is unconfirmed", t => {
+  const dir = mkdtempSync(join(tmpdir(), "shopping-multipage-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const db = join(dir, "list.sqlite");
+  assert.equal(runCli(["list", "create", "Shopping list"], { db }).status, 0);
+  for (let i = 0; i < 12; i += 1) {
+    assert.equal(runCli(["item", "add", `Item ${i} ` + "A".repeat(450), "--list", "Shopping list"], { db }).status, 0);
+  }
+  const countFile = join(dir, "count.txt");
+  writeFileSync(countFile, "0");
+  const fakeOpenclaw = join(dir, "openclaw");
+  writeFileSync(
+    fakeOpenclaw,
+    `#!${process.execPath}\n` +
+    `const fs = require("node:fs");\n` +
+    `const n = Number(fs.readFileSync(${JSON.stringify(countFile)}, "utf8")) + 1;\n` +
+    `fs.writeFileSync(${JSON.stringify(countFile)}, String(n));\n` +
+    `if (n === 1) console.log(JSON.stringify({ messageId: "m1", dryRun: false }));\n` +
+    `else console.log(JSON.stringify({ dryRun: false }));\n`,
+    { mode: 0o700 },
+  );
+  const cli = fileURLToPath(new URL("../scripts/shopping-list.mjs", import.meta.url));
+  const res = spawnSync(process.execPath, [cli, "view", "shopping", "--telegram-private", "1234", "--account", "default"], {
+    encoding: "utf8",
+    env: { ...process.env, PATH: dir, OPENCLAW_SHOPPING_DB: db },
+  });
+  assert.equal(res.status, 1, res.stdout + res.stderr);
+  const out = JSON.parse(res.stdout);
+  assert.equal(out.delivery, "partial");
+  assert.equal(out.confirmed, 1);
+  assert.equal(out.last_delivery, "check-chat");
+  assert.ok(out.unsent >= 0);
+  assert.equal(out.receipts.length, 2);
 });

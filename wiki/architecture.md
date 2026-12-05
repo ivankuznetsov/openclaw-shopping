@@ -186,21 +186,31 @@ MCP endpoint. When the server advertises sync tools (`list_lists`, `get_list`,
 `create_list`, `share_list`, `upsert_list_item`, `delete_list_item`), the
 connector discovers existing wishlists or shopping lists (reusing a sole list
 or a unique canonical `Wishlist`/`Shopping list` before asking for `--list-id`,
-and creating one only when zero lists of that type exist), pulls existing
-Todero items into local `wants`, runs deterministic additive deduplicated
-merges via `src/todero-sync.mjs` (matching by `todero_id`/`external_id`,
-canonical product URL stripping tracking params/host case/trailing slash, and
-punctuation/URL-normalized title across active and done remote items; preserving
-existing non-empty Todero fields on first-time adoption and filling only missing
-fields; never archiving or deleting existing Todero items during `sync`), and
-supports explicit in-place `add`/`edit`/`remove`/`unlink` operations keyed by
-stable local-to-Todero mappings stored per `(db, endpoint, account, kind)` in
-`src/todero-state.mjs` (`0o600` state files under `XDG_STATE_HOME`). Only
-wishlist-safe fields (`title`, public HTTPS `link` including public URLs
-extracted from titles, `variant` on wishlists, and `notes`, screened against
-payment/secret patterns) leave the local store; budgets, research candidates,
-rejected decisions, watches, checkout links, and orders stay local. On older
-snapshot-only MCP servers, `wishlist` and `shopping` fall back to `save_list`
-while preserving safe public HTTPS product links and omitting private URLs.
-Owner links for managing lists stay private; local views and native forwarding
-never invoke this connector.
+and creating one only when zero lists of that type exist; requiring explicit
+`confirm_share` confirmation before publishing a pre-existing private wishlist;
+failing closed on wishlist sharing and on any shared shopping list), pulls
+existing Todero items into local `wants`, runs deterministic additive
+deduplicated merges via `src/todero-sync.mjs` (matching by
+`todero_id`/`external_id`, canonical product URL stripping tracking params/host
+case/trailing slash, and punctuation/URL-normalized title with URL and wishlist
+variant compatibility; excluding `done` remote items on shopping lists while
+retaining `done` adoption on wishlists for received gifts; preserving existing
+non-empty Todero fields including screened raw fields on first-time adoption
+and filling only missing fields; resolving `external_id`-matched post-unlink
+edits by `updated_at`; never archiving or deleting existing Todero items during
+`sync`; never reopening locally purchased items), and supports explicit
+in-place `add`/`edit`/`remove`/`unlink` operations (with `edit` patching only
+supplied flags and `remove` mutating Todero before local store with exact-match
+resolution) keyed by stable local-to-Todero mappings stored per `(db, endpoint,
+account, kind)` in `src/todero-state.mjs` (`0o600` store-prefixed state files
+under `XDG_STATE_HOME` up to 4 MiB, serialized by a per-store/kind `.lock` file
+and cleaned up on `wants delete-all` without touching remote lists). Only
+wishlist-safe fields (`title`, public HTTPS `link` with private hosts,
+credentialed hashes, and tracking params screened/stripped, `variant` on
+wishlists, and `notes`, all screened for private URLs and payment/secret
+patterns) leave the local store; budgets, research candidates, rejected
+decisions, watches, checkout links, and orders stay local. On older
+snapshot-only MCP servers (or explicit JSON-RPC `-32601` on `tools/list`),
+`wishlist` and `shopping` fall back to `save_list` while preserving safe public
+HTTPS product links and omitting private URLs. Owner links for managing lists
+stay private; local views and native forwarding never invoke this connector.

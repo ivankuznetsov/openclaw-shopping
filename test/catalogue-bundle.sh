@@ -1,8 +1,12 @@
 #!/bin/sh
 # Run from a source checkout. An optional absolute command can select the Gateway's build.
 set -eu
+for tool in jq npm node; do
+  command -v "$tool" >/dev/null 2>&1 || { echo "Missing required tool: $tool" >&2; exit 2; }
+done
 if [ "$#" -eq 0 ]; then
-  set -- "$(command -v openclaw)"
+  oc=$(command -v openclaw) || { echo "openclaw not found on PATH; pass an explicit OpenClaw command." >&2; exit 2; }
+  set -- "$oc"
 fi
 project=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
 scratch=$(mktemp -d)

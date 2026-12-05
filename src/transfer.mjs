@@ -8,6 +8,7 @@ import { CliError } from "./errors.mjs";
 import { createIdGenerator, isUlid } from "./ids.mjs";
 import { acquireLifecycleLease } from "./lifecycle-lock.mjs";
 import { canonicalizeDbPath, resolveDbPath } from "./paths.mjs";
+import { cleanupToderoStateForStore } from "./todero-state.mjs";
 import { CANDIDATE_AVAILABILITIES, CANDIDATE_CONDITIONS, CURRENT_SCHEMA_VERSION, RESERVED_TABLES } from "./schema.mjs";
 
 export const FIRST_CLASS_TABLES = ["candidate_offers", "decisions", "order_references"];
@@ -831,6 +832,12 @@ export async function deleteAll(input, { hooks = {} } = {}) {
         if (e.code === "ENOENT") continue;
         throw new CliError("io_error", `cannot delete ${t}: ${e.message}`, { details: { removed } });
       }
+    }
+    try {
+      const toderoRemoved = cleanupToderoStateForStore(canonical, { env, home });
+      removed.push(...toderoRemoved);
+    } catch (e) {
+      throw new CliError("io_error", `cannot delete Todero state for ${canonical}: ${e.message}`, { details: { removed } });
     }
     return {
       db_path: canonical,

@@ -281,6 +281,7 @@ function extractGlobalDb(argv) {
   let db;
   let seenDb = false;
   let expectValue = false;
+  let afterDoubleDash = false;
   const takeDb = (value) => {
     if (seenDb) throw new CliError("invalid_input", "--db may only be given once");
     if (value === "") throw new CliError("invalid_input", "--db requires a non-empty value");
@@ -289,9 +290,18 @@ function extractGlobalDb(argv) {
   };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
+    if (afterDoubleDash) {
+      out.push(a);
+      continue;
+    }
     if (expectValue) {
       out.push(a);
       expectValue = false;
+      continue;
+    }
+    if (a === "--") {
+      afterDoubleDash = true;
+      out.push(a);
       continue;
     }
     if (a === "--db") {
@@ -313,8 +323,11 @@ function extractGlobalDb(argv) {
 function parseFlags(spec, args) {
   const flags = {};
   const positionals = [];
+  let afterDoubleDash = false;
   for (let i = 0; i < args.length; i++) {
     const a = args[i];
+    if (afterDoubleDash) { positionals.push(a); continue; }
+    if (a === "--") { afterDoubleDash = true; continue; }
     if (a === "-") { positionals.push(a); continue; }
     if (a.startsWith("--")) {
       const eq = a.indexOf("=");

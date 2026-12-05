@@ -83,7 +83,7 @@ export function renderCard(input, {shared = false} = {}) {
   const title = validateName(p.title, "product title");
   const seller = validateName(p.seller, "seller");
   const available = p.available === true;
-  const buy = available && (input.offer ? p.checkout : url);
+  const buy = available && (input.offer && !shared ? p.checkout : url);
   const reference = input.offer ? p.reference : webReference(url);
   const primary = [{label: (buy ? "Buy at " : "View at ") + seller, action: {type:"url", url:productUrl(buy || url)}}];
   if (!shared && input.offer && available && p.cartSupported) {
