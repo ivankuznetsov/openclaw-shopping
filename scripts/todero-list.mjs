@@ -64,10 +64,16 @@ function runWants(args, { allowNotFound = false } = {}) {
 }
 
 function selectedTitles(kind) {
-  const data = runWants(["list", "titles", listName(kind)], { allowNotFound: true });
-  if (!data) return [];
-  if (!Array.isArray(data.titles)) throw new ShopperError("Could not read your local list.");
-  const titles = data.titles.map(shareTitle);
+  const items = readLocalItems(kind).filter(i => i.status === "active");
+  const titles = items.map(item => {
+    const { fields } = localToSyncFields(item, kind);
+    const title = fields.title ?? shareTitle(item.title);
+    if (fields.link && !title.includes(fields.link)) {
+      const withLink = `${title} ${fields.link}`;
+      if ([...withLink].length <= 500) return withLink;
+    }
+    return title;
+  });
   if (titles.length > 100 || titles.some(title => [...title].length > 500 || !title.trim())) {
     throw new ShopperError("Todero accepts up to 100 items with titles of 1 to 500 characters.");
   }
@@ -263,17 +269,16 @@ async function resolveRemoteList({ client, state, endpoint, kind, requestedListI
   }
 
   if (prevSync?.list_id) {
-    let remote;
+    let remote = null;
     try {
       remote = await client.call("get_list", { list_id: prevSync.list_id, include_archived: true });
     } catch (error) {
-      if (error instanceof RemoteToolError && error.code === "not_found") {
-        throw new ShopperError("Your linked Todero list is no longer available. Run unlink or choose a list with --list-id.");
-      }
-      throw error;
+      if (!(error instanceof RemoteToolError && error.code === "not_found")) throw error;
     }
-    validateRemoteListMeta(remote, kind);
-    return { status: "found", remote, created: false };
+    if (remote) {
+      validateRemoteListMeta(remote, kind);
+      return { status: "found", remote, created: false };
+    }
   }
 
   const listed = await client.call("list_lists", { kind });
@@ -284,6 +289,13 @@ async function resolveRemoteList({ client, state, endpoint, kind, requestedListI
     return { status: "found", remote, created: false };
   }
   if (candidates.length > 1) {
+    const canonical = listName(kind).toLowerCase();
+    const canonicalMatches = candidates.filter(l => String(l.name ?? "").trim().toLowerCase() === canonical);
+    if (canonicalMatches.length === 1) {
+      const remote = await client.call("get_list", { list_id: canonicalMatches[0].list_id, include_archived: true });
+      validateRemoteListMeta(remote, kind);
+      return { status: "found", remote, created: false };
+    }
     return {
       status: "multiple",
       lists: candidates.map(l => safeRemoteListSummary(l, endpoint, state, null)),
@@ -309,6 +321,13 @@ async function resolveRemoteList({ client, state, endpoint, kind, requestedListI
         validateRemoteListMeta(remote, kind);
         return { status: "found", remote, created: false };
       }
+      const canonical = listName(kind).toLowerCase();
+      const retryCanonical = retryCandidates.filter(l => String(l.name ?? "").trim().toLowerCase() === canonical);
+      if (retryCanonical.length === 1) {
+        const remote = await client.call("get_list", { list_id: retryCanonical[0].list_id, include_archived: true });
+        validateRemoteListMeta(remote, kind);
+        return { status: "found", remote, created: false };
+      }
       // Name collided with a different list type (e.g. a To-Do list named "Wishlist"): let Todero pick a suffix.
       created = await client.call("create_list", {
         kind,
@@ -325,7 +344,8 @@ async function resolveRemoteList({ client, state, endpoint, kind, requestedListI
 async function runSyncEngine({ client, state, accountId, kind, remote, prevSync, mode }) {
   const localItems = readLocalItems(kind);
   const remoteItems = Array.isArray(remote.items) ? remote.items.map(validateRemoteItem) : [];
-  const plan = planSync({ kind, localItems, remoteItems, syncState: prevSync, mode });
+  const effectivePrevSync = prevSync?.list_id === remote.list_id ? prevSync : null;
+  const plan = planSync({ kind, localItems, remoteItems, syncState: effectivePrevSync, mode });
 
   const nextItems = {};
   for (const entry of plan.unchanged) {
@@ -402,19 +422,9 @@ async function runSyncEngine({ client, state, accountId, kind, remote, prevSync,
     };
   }
 
-  let archivedRemote = 0;
-  for (const del of plan.remoteDeletes) {
-    try {
-      await client.call("delete_list_item", {
-        list_id: remote.list_id,
-        item_id: del.item_id,
-        archive: del.archive,
-      });
-      archivedRemote += 1;
-    } catch (error) {
-      if (!(error instanceof RemoteToolError && error.code === "not_found")) throw error;
-    }
-  }
+  // Sync/pull is strictly additive on Todero: never archive or delete existing
+  // remote items during sync. Explicit remote removal uses `todero-list.mjs remove`.
+  const archivedRemote = 0;
 
   state.writeSync(kind, accountId, {
     list_id: remote.list_id,
@@ -557,14 +567,15 @@ async function handleSyncOrSave({ kind, mode, requestedListId, explicitShare, bu
   }
 
   // Respect owner's decision to unshare a previously shared wishlist.
+  const wasSameListShared = prevSync?.list_id === remote.list_id && Boolean(prevSync?.was_shared);
   if (kind === "wishlist" && !remote.shared) {
-    if (explicitShare || (buttonFlow && !prevSync?.was_shared)) {
+    if (explicitShare || (buttonFlow && !wasSameListShared)) {
       if (client.tools.has("share_list")) {
         const shared = await client.call("share_list", { list_id: remote.list_id });
         validateRemoteListMeta(shared, "wishlist");
         remote = { ...remote, shared: shared.shared, share_url: shared.share_url };
       }
-    } else if (buttonFlow && prevSync?.was_shared) {
+    } else if (buttonFlow && wasSameListShared) {
       throw new ShopperError("That wishlist is no longer shared as saved. Check it in Todero, or run sync --share for a new link.");
     }
   }
@@ -713,12 +724,13 @@ async function ensureBoundListForMutation({ kind, requestedListId, allowCreate }
 }
 
 async function handleAdd(kind, titleArg, flags) {
-  const title = syncableTitle(titleArg);
+  const titleInfo = localToSyncFields({ title: titleArg, link: null, status: "active" }, kind);
+  const title = titleInfo.fields.title;
   if (!title) throw new ShopperError("A valid item title (1 to 500 characters) is required.");
   if (kind !== "wishlist" && flags.variant !== undefined) {
     throw new ShopperError("Variant is only supported on wishlists.");
   }
-  let linkValue = null;
+  let linkValue = titleInfo.fields.link;
   if (flags.link !== undefined) {
     const checked = syncableLink(flags.link);
     if (checked.omitted) throw new ShopperError("Use a public HTTPS product URL without credentials or checkout tokens.");

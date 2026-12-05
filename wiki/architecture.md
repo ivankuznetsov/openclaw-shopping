@@ -184,14 +184,23 @@ List-button saves produce a one-line receipt with a View button. `scripts/shoppi
 An explicit Todero action runs `scripts/todero-list.mjs` against the Todero
 MCP endpoint. When the server advertises sync tools (`list_lists`, `get_list`,
 `create_list`, `share_list`, `upsert_list_item`, `delete_list_item`), the
-connector discovers existing wishlists or shopping lists, pulls them into local
-`wants`, runs deterministic three-way merges via `src/todero-sync.mjs`, and
-supports in-place `add`/`edit`/`remove`/`unlink` operations keyed by stable
-local-to-Todero mappings stored per `(db, endpoint, account, kind)` in
+connector discovers existing wishlists or shopping lists (reusing a sole list
+or a unique canonical `Wishlist`/`Shopping list` before asking for `--list-id`,
+and creating one only when zero lists of that type exist), pulls existing
+Todero items into local `wants`, runs deterministic additive deduplicated
+merges via `src/todero-sync.mjs` (matching by `todero_id`/`external_id`,
+canonical product URL stripping tracking params/host case/trailing slash, and
+punctuation/URL-normalized title across active and done remote items; preserving
+existing non-empty Todero fields on first-time adoption and filling only missing
+fields; never archiving or deleting existing Todero items during `sync`), and
+supports explicit in-place `add`/`edit`/`remove`/`unlink` operations keyed by
+stable local-to-Todero mappings stored per `(db, endpoint, account, kind)` in
 `src/todero-state.mjs` (`0o600` state files under `XDG_STATE_HOME`). Only
-wishlist-safe fields (`title`, public HTTPS `link`, `variant` on wishlists,
-and `notes`, screened against payment/secret patterns) leave the local store;
-budgets, research candidates, rejected decisions, watches, checkout links, and
-orders stay local. On older snapshot-only MCP servers, `wishlist` and
-`shopping` fall back to `save_list`. Owner links for managing lists stay
-private; local views and native forwarding never invoke this connector.
+wishlist-safe fields (`title`, public HTTPS `link` including public URLs
+extracted from titles, `variant` on wishlists, and `notes`, screened against
+payment/secret patterns) leave the local store; budgets, research candidates,
+rejected decisions, watches, checkout links, and orders stay local. On older
+snapshot-only MCP servers, `wishlist` and `shopping` fall back to `save_list`
+while preserving safe public HTTPS product links and omitting private URLs.
+Owner links for managing lists stay private; local views and native forwarding
+never invoke this connector.

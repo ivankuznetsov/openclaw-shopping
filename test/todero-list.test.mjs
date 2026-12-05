@@ -659,3 +659,225 @@ test("shopping lists stay private, omit variants, and support existing-list edit
   assert.equal(remoteShop.items[0].status, "done");
   assert.equal(remoteShop.items[0].archived, false);
 });
+
+test("additive deduplicated sync into an existing Todero wishlist preserves existing items, fills missing links, and never deletes on local removal", async t => {
+  const f = await syncFixture(t);
+  f.addOauthAccount("oauth-merge", 88);
+  const env = { OPENCLAW_SHOPPING_TODERO_ACCESS_TOKEN: "oauth-merge" };
+
+  // Pre-existing Todero wishlist with 3 items: one unique to Todero, one overlapping by
+  // normalized punctuation (missing link), one overlapping by canonical URL (different wording),
+  // and one already received/done.
+  const remote = f.seedRemoteList({
+    userId: 88,
+    name: "Wishlist",
+    list_type: "wishlist",
+    shared: true,
+    items: [
+      {
+        title: "Existing Todero Treasure",
+        link: "https://shop.example.com/treasure",
+        variant: "Gold",
+        notes: "Keep forever",
+        updated_at: "2026-12-01T08:00:00.000Z",
+      },
+      {
+        title: "Rhodia A6 - black",
+        link: null,
+        variant: null,
+        notes: "Original Todero note",
+        updated_at: "2026-12-01T08:00:00.000Z",
+      },
+      {
+        title: "Espresso Tamper https://shop.example.com/tamper",
+        link: "https://shop.example.com/tamper",
+        variant: "Walnut",
+        notes: null,
+        updated_at: "2026-12-01T08:00:00.000Z",
+      },
+      {
+        title: "Received Ceramic Mug",
+        link: "https://shop.example.com/mug",
+        status: "done",
+        updated_at: "2026-12-01T08:00:00.000Z",
+      },
+    ],
+  });
+
+  // Local OpenClaw wishlist has overlapping items + a brand-new item with link/variant/notes.
+  f.wants("list", "create", "Wishlist");
+  f.wants(
+    "item", "add", "Rhodia A6 — black",
+    "--list", "Wishlist",
+    "--link", "https://shop.example.com/products/rhodia-a6",
+    "--variant", "A6 dotted",
+    "--notes", "Should not overwrite Todero note",
+  );
+  f.wants(
+    "card", "save", "Fancy Tamper",
+    "--list", "wishlist",
+    "--link", "https://www.shop.example.com/tamper/?utm_source=telegram&utm_medium=chat",
+  );
+  f.wants(
+    "item", "add", "Ceramic Mug",
+    "--list", "Wishlist",
+    "--link", "https://shop.example.com/mug?utm_campaign=gift",
+  );
+  const newItem = f.wants(
+    "item", "add", "Fountain pen",
+    "--list", "Wishlist",
+    "--link", "https://shop.example.com/products/fountain-pen?variant=12",
+    "--variant", "Fine nib",
+    "--notes", "Blue-black ink",
+  ).item;
+
+  // Running `wishlist` (or `sync wishlist`) merges additively into the existing Todero list!
+  const merged = JSON.parse((await f.invoke(["wishlist"], env)).stdout);
+  assert.equal(merged.ok, true);
+  assert.equal(merged.list_id, remote.list_id);
+  assert.equal(f.listsById.size, 1);
+  assert.equal(merged.summary.pushed, 1);
+  assert.equal(merged.summary.pulled, 1);
+  assert.equal(merged.summary.archived_remote, 0);
+
+  // All 4 pre-existing Todero items remain intact + 1 new item added = 5 total.
+  assert.equal(remote.items.length, 5);
+  assert.equal(remote.items[0].title, "Existing Todero Treasure");
+  assert.equal(remote.items[0].notes, "Keep forever");
+  assert.equal(remote.items[0].archived, false);
+
+  // Rhodia A6 - black preserved Todero's title & notes while gaining OpenClaw's missing link & variant!
+  assert.equal(remote.items[1].title, "Rhodia A6 - black");
+  assert.equal(remote.items[1].notes, "Original Todero note");
+  assert.equal(remote.items[1].link, "https://shop.example.com/products/rhodia-a6");
+  assert.equal(remote.items[1].variant, "A6 dotted");
+
+  // Tamper matched by canonical URL -> Todero title & variant preserved untouched!
+  assert.equal(remote.items[2].title, "Espresso Tamper https://shop.example.com/tamper");
+  assert.equal(remote.items[2].variant, "Walnut");
+
+  // Done mug stayed done and was NOT duplicated!
+  assert.equal(remote.items[3].title, "Received Ceramic Mug");
+  assert.equal(remote.items[3].status, "done");
+  assert.equal(remote.items[3].archived, false);
+
+  // New item was added with its link, variant, and notes!
+  const remotePen = remote.items[4];
+  assert.equal(remotePen.external_id, newItem.id);
+  assert.equal(remotePen.title, "Fountain pen");
+  assert.equal(remotePen.link, "https://shop.example.com/products/fountain-pen?variant=12");
+  assert.equal(remotePen.variant, "Fine nib");
+  assert.equal(remotePen.notes, "Blue-black ink");
+
+  // Existing Todero item was pulled locally so OpenClaw knows about everything in Todero.
+  const localActive = f.wants("item", "list", "--list", "Wishlist").items;
+  assert.ok(localActive.some(i => i.title === "Existing Todero Treasure" && i.link === "https://shop.example.com/treasure"));
+  assert.equal(localActive.length, 4); // 4 active items (done mug was archived locally)
+
+  // Immediate repeat sync is a clean zero-write no-op.
+  const beforeRepeat = f.calls.length;
+  const repeat = JSON.parse((await f.invoke(["sync", "wishlist"], env)).stdout);
+  assert.equal(repeat.ok, true);
+  assert.equal(repeat.summary.pushed, 0);
+  assert.equal(repeat.summary.pulled, 0);
+  assert.equal(repeat.summary.updated_remote, 0);
+  assert.equal(repeat.summary.updated_local, 0);
+  assert.equal(f.calls.slice(beforeRepeat).some(c => c.rpc.params?.name === "upsert_list_item" || c.rpc.params?.name === "delete_list_item"), false);
+
+  // Local deletion (`wants item remove`) MUST NOT delete or archive the remote Todero item on sync!
+  f.wants("item", "remove", newItem.id);
+  const beforeLocalDelSync = f.calls.length;
+  const afterLocalDel = JSON.parse((await f.invoke(["sync", "wishlist"], env)).stdout);
+  assert.equal(afterLocalDel.ok, true);
+  assert.equal(afterLocalDel.summary.archived_remote, 0);
+  assert.equal(afterLocalDel.summary.pulled, 1);
+  assert.equal(f.calls.slice(beforeLocalDelSync).some(c => c.rpc.params?.name === "delete_list_item"), false);
+  assert.equal(remote.items.find(i => i.title === "Fountain pen").archived, false);
+
+  // Only explicit `todero-list.mjs remove` archives/deletes on Todero!
+  const explicitRemove = JSON.parse((await f.invoke(["remove", "wishlist", "Fountain pen"], env)).stdout);
+  assert.equal(explicitRemove.ok, true);
+  assert.equal(explicitRemove.archived, true);
+  assert.equal(remote.items.find(i => i.title === "Fountain pen").archived, true);
+});
+
+test("multiple Todero lists automatically merge into the canonical Wishlist or Shopping list when unambiguous", async t => {
+  const f = await syncFixture(t);
+  f.addOauthAccount("oauth-canonical", 91);
+  const env = { OPENCLAW_SHOPPING_TODERO_ACCESS_TOKEN: "oauth-canonical" };
+
+  f.seedRemoteList({
+    userId: 91,
+    name: "Birthday Wishlist",
+    list_type: "wishlist",
+    shared: false,
+    items: [{ title: "Birthday Cake" }],
+  });
+  const canonicalWish = f.seedRemoteList({
+    userId: 91,
+    name: "Wishlist",
+    list_type: "wishlist",
+    shared: true,
+    items: [{ title: "Pre-existing Wish", link: "https://shop.example.com/pre" }],
+  });
+
+  f.wants("list", "create", "Wishlist");
+  f.wants("item", "add", "OpenClaw Wish", "--list", "Wishlist", "--link", "https://shop.example.com/oc");
+
+  const synced = JSON.parse((await f.invoke(["wishlist"], env)).stdout);
+  assert.equal(synced.ok, true);
+  assert.equal(synced.list_id, canonicalWish.list_id);
+  assert.equal(f.listsById.size, 2); // No 3rd wishlist created!
+  assert.deepEqual(canonicalWish.items.map(i => i.title), ["Pre-existing Wish", "OpenClaw Wish"]);
+  assert.equal(canonicalWish.items[1].link, "https://shop.example.com/oc");
+});
+
+test("legacy snapshot server preserves public HTTPS product links while still omitting private checkout URLs", async t => {
+  const f = await legacyFixture(t);
+  f.seed("list", "create", "Wishlist");
+  f.seed("item", "add", "Rhodia A6", "--list", "Wishlist", "--link", "https://shop.example.com/products/rhodia-a6");
+  f.seed("item", "add", "Private item", "--list", "Wishlist", "--link", "https://shop.example.com/checkout/secret-token");
+  const r = JSON.parse((await f.invoke(["wishlist"])).stdout);
+  assert.equal(r.ok, true);
+  const saveCall = f.calls.find(c => c.rpc.params?.name === "save_list");
+  assert.deepEqual(saveCall.rpc.params.arguments.titles, [
+    "Rhodia A6 https://shop.example.com/products/rhodia-a6",
+    "Private item",
+  ]);
+});
+
+test("direct add promotes pasted public HTTPS links and switching --list-id merges additively without archiving local items", async t => {
+  const f = await syncFixture(t);
+  f.addOauthAccount("oauth-switch", 95);
+  const env = { OPENCLAW_SHOPPING_TODERO_ACCESS_TOKEN: "oauth-switch" };
+
+  const w1 = f.seedRemoteList({ userId: 95, name: "Home Wishlist", list_type: "wishlist", shared: true, items: [] });
+  const w2 = f.seedRemoteList({
+    userId: 95,
+    name: "Travel Wishlist",
+    list_type: "wishlist",
+    shared: true,
+    items: [{ title: "Packing cubes", link: "https://shop.example.com/cubes" }],
+  });
+
+  // Add item with URL pasted inside the title -> link reaches both local wants and Todero!
+  const added = JSON.parse((await f.invoke([
+    "add", "wishlist", "Rhodia A6 https://shop.example.com/products/rhodia-a6",
+    "--list-id", String(w1.list_id),
+  ], env)).stdout);
+  assert.equal(added.ok, true);
+  assert.equal(added.item.link, "https://shop.example.com/products/rhodia-a6");
+  assert.equal(added.remote_item.link, "https://shop.example.com/products/rhodia-a6");
+
+  // Switching --list-id to w2 merges additively without archiving local items or deleting w2's items.
+  const switched = JSON.parse((await f.invoke([
+    "sync", "wishlist", "--list-id", String(w2.list_id),
+  ], env)).stdout);
+  assert.equal(switched.ok, true);
+  assert.equal(switched.list_id, w2.list_id);
+  assert.equal(switched.summary.archived_local, 0);
+  assert.equal(switched.summary.archived_remote, 0);
+  assert.equal(w2.items.length, 2);
+  assert.ok(w2.items.some(i => i.title === "Packing cubes"));
+  assert.ok(w2.items.some(i => i.link === "https://shop.example.com/products/rhodia-a6"));
+});

@@ -79,16 +79,22 @@ the store owner's private chat, **Share to Todero** (`shopping todero wish`) or
 `node "{baseDir}/scripts/todero-list.mjs" wishlist`. **Save to Todero**
 (`shopping todero list`) or “Save my shopping list to Todero” runs the same
 script with `shopping`. On a sync-capable Todero server both connect to an
-existing wishlist or shopping list if one exists (or create one on first use)
-and sync changes two-way in place without duplicating items; on a snapshot-only
-server they fall back to creating a snapshot. On the first explicit Todero save
-or sync the connector can create a free account when no OAuth token is
-configured. Sync transfers only wishlist-safe fields (`title`, safe public HTTPS
-`link`, `variant` on wishlists, and `notes`) and excludes budgets, candidate
-research, rejected alternatives, price watches, checkout/order links, and order
-details. Return the helper’s success message and its intended link once to the
-owner in this chat. If it fails, report the failure and keep the local list
-available.
+existing wishlist or shopping list if one exists (preferring a unique canonical
+`Wishlist` or `Shopping list` when multiple lists of that type exist, or
+creating one only when none exist) and perform an additive, deduplicated merge
+in place: existing Todero items are never replaced, archived, or deleted during
+`sync`, `wishlist`, or `shopping` (explicit remote removal only happens via
+`todero-list.mjs remove`), OpenClaw items not yet on the Todero list are added
+with their public HTTPS `link`, `variant` (on wishlists), and `notes`, and
+existing Todero items are pulled locally. On a snapshot-only server they fall
+back to creating a snapshot that still carries safe public HTTPS product links.
+On the first explicit Todero save or sync the connector can create a free
+account when no OAuth token is configured. Sync transfers only wishlist-safe
+fields (`title`, safe public HTTPS `link`, `variant` on wishlists, and `notes`)
+and excludes budgets, candidate research, rejected alternatives, price watches,
+checkout/order links, and order details. Return the helper’s success message and
+its intended link once to the owner in this chat. If it fails, report the
+failure and keep the local list available.
 
 For existing Todero lists, syncing, and editing in place (private owner chat
 only):
