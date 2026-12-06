@@ -235,7 +235,7 @@ function safePulledItem(item) {
   };
 }
 
-async function mcpClient(endpoint, bearer, { discoverTools = true } = {}) {
+async function mcpClient(endpoint, bearer, { discoverTools = true, initialize = true } = {}) {
   let id = 0;
   let version = "2025-06-18";
   async function post(method, params, notification = false) {
@@ -270,16 +270,18 @@ async function mcpClient(endpoint, bearer, { discoverTools = true } = {}) {
     return rpc.result;
   }
 
-  const hello = await post("initialize", {
-    protocolVersion: version,
-    capabilities: {},
-    clientInfo: { name: "openclaw-shopping", version: "1" },
-  });
-  if (!["2025-03-26", "2025-06-18", "2025-11-25"].includes(hello.protocolVersion) || !hello.capabilities?.tools) {
-    throw new Error("No compatible tools");
+  if (initialize) {
+    const hello = await post("initialize", {
+      protocolVersion: version,
+      capabilities: {},
+      clientInfo: { name: "openclaw-shopping", version: "1" },
+    });
+    if (!["2025-03-26", "2025-06-18", "2025-11-25"].includes(hello.protocolVersion) || !hello.capabilities?.tools) {
+      throw new Error("No compatible tools");
+    }
+    version = hello.protocolVersion;
+    await post("notifications/initialized", null, true);
   }
-  version = hello.protocolVersion;
-  await post("notifications/initialized", null, true);
 
   let tools = new Set();
   if (discoverTools) {
@@ -600,7 +602,7 @@ async function pollUntilAuthorized(endpoint, pending, { maxWaitMs, singlePoll = 
 }
 
 async function checkAccountByEmail(endpoint, email, { allowUnsupported = false } = {}) {
-  const client = await mcpClient(endpoint, null, { discoverTools: false });
+  const client = await mcpClient(endpoint, null, { discoverTools: false, initialize: false });
   let res;
   try {
     res = await client.call("check_account", { email });

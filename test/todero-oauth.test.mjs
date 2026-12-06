@@ -283,6 +283,13 @@ async function oauthFixture(t) {
 
     let result;
     if (rpc.method === "initialize") {
+      if (!auth) {
+        res.writeHead(401, {
+          "content-type": "application/json",
+          "www-authenticate": `Bearer resource_metadata="${origin}/.well-known/oauth-protected-resource", scope="read write share"`,
+        }).end(JSON.stringify({ jsonrpc: "2.0", id: rpc.id, error: { code: -32001, message: "Authentication required." } }));
+        return;
+      }
       result = { protocolVersion: "2025-06-18", capabilities: { tools: {} }, serverInfo: { name: "Todero", version: "1" } };
     } else if (rpc.method === "tools/list") {
       result = { tools: SYNC_TOOLS };
