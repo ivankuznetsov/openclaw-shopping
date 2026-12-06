@@ -129,3 +129,19 @@
   adoption is preserved on `wishlist` for received gifts. Shared product cards
   (`renderCard(..., { shared: true })`) use the public product `url` rather
   than a merchant `checkout_url`.
+- 2026-12-06 — Todero OAuth credential reuse, email-check gate, and device
+  login (`src/todero-state.mjs`, `scripts/todero-list.mjs`): credentials resolve
+  in strict priority order (`OPENCLAW_SHOPPING_TODERO_ACCESS_TOKEN` -> owner-only
+  origin-matching `${XDG_CONFIG_HOME:-~/.config}/todero/credentials.json` ->
+  store-scoped `.oauth.json` -> local `.key`), with lock-serialized automatic
+  refresh (60s window) via an injected network callback so `src/` remains
+  strictly offline. Refresh failures (`invalid_grant`) fail closed with
+  `login_required` instead of silently minting an anonymous `.key` (falling
+  through from expired CLI credentials only to a valid plugin `.oauth.json` so
+  `todero-list.mjs login` unblocks recovery). Pre-auth `check_account` gates
+  first-time anonymous account creation whenever `--email` /
+  `OPENCLAW_SHOPPING_TODERO_EMAIL` is supplied (unless `--anonymous` is set),
+  returning structured `login_required` with a same-origin-validated device
+  authorization link and saving pending `.device.json` (`0o600`) for
+  `login --complete`; `create_account` returning `account_exists` deletes any
+  newly created `.key` before failing with `login_required`.
