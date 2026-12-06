@@ -182,7 +182,25 @@ The optional `scripts/recommendation-card.mjs` adapter looks up retailer URLs wi
 List-button saves produce a one-line receipt with a View button. `scripts/shopping-list.mjs` uses `wants list titles` for private list views and forwardable, titles-only snapshots. Both go to the requesting shopper. Telegram handles forwarding.
 
 An explicit Todero action runs `scripts/todero-list.mjs` against the Todero
-MCP endpoint. When the server advertises sync tools (`list_lists`, `get_list`,
+MCP endpoint. Credential resolution in `src/todero-state.mjs` follows strict
+priority: `OPENCLAW_SHOPPING_TODERO_ACCESS_TOKEN`, shared Todero CLI OAuth
+credentials at `${XDG_CONFIG_HOME:-~/.config}/todero/credentials.json` (when
+owner-only `0o600` and matching endpoint origin), plugin-stored OAuth
+credentials (`<prefix><context>.oauth.json`), and finally a store-scoped local
+anonymous `.key` file. Expiring OAuth tokens (within 60s) refresh automatically
+via an injected token-refresh callback serialized under a store-scoped lock and
+atomically rewrite the credential file (`0o600`), failing closed with
+`login_required` on `invalid_grant` rather than creating an anonymous key; all
+OAuth sources share `"oauth-account:" + accountId` as their sync receipt
+principal. `scripts/todero-list.mjs` also provides pre-auth `check-email <email>`
+(calling MCP `check_account` without an `Authorization` header), OAuth 2.0
+Device Authorization Grant `login [--scopes ...] [--no-wait] [--complete]`
+(discovering endpoints from `/.well-known/oauth-authorization-server` with
+same-origin checks and storing pending flows in `0o600` `.device.json`), and an
+email-check gate (`--email` / `OPENCLAW_SHOPPING_TODERO_EMAIL`, opt-out via
+`--anonymous`) that refuses anonymous `.key` creation for registered emails and
+cleans up any newly created `.key` if `create_account` returns `account_exists`.
+When the server advertises sync tools (`list_lists`, `get_list`,
 `create_list`, `share_list`, `upsert_list_item`, `delete_list_item`), the
 connector discovers existing wishlists or shopping lists (reusing a sole list
 or a unique canonical `Wishlist`/`Shopping list` before asking for `--list-id`,
