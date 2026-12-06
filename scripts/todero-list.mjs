@@ -782,7 +782,7 @@ function safeRemoteListSummary(list, endpoint, state, linkedId) {
     updated_at: typeof list.updated_at === "string" ? list.updated_at : null,
     linked: linkedId === list.list_id,
   };
-  if (entry.shared && list.share_url) {
+  if (entry.shared && list.share_url && list.list_type === "wishlist") {
     entry.share_url = resultLink(list, list.list_type, endpoint, state, false);
   }
   return entry;
@@ -1311,7 +1311,9 @@ async function handleLists(kindFilter, { email = null, anonymous = false } = {})
   const accountId = await resolveAccount(client, state, false);
   const args = kindFilter ? { kind: kindFilter } : {};
   const listed = await client.call("list_lists", args);
-  const rawLists = requireRemoteListsArray(listed).map(l => validateRemoteListMeta(l, kindFilter || null));
+  const rawLists = requireRemoteListsArray(listed)
+    .filter(l => kindFilter || (l && isKind(l.list_type)))
+    .map(l => validateRemoteListMeta(l, kindFilter || null));
   let wishLinked = null;
   let shopLinked = null;
   try { wishLinked = state.readSync("wishlist", accountId)?.list_id ?? null; } catch {}
