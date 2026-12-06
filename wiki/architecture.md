@@ -172,3 +172,45 @@ absolute directory containing the loaded skill, including symlink installations.
   storage form, typed document validation, import, and the pre-v5
   backfill shared with the v5 migration. The CLI stays network-free;
   the agent performs each live check per `references/orders.md`.
+
+### Live shopping verification
+
+`scripts/verify-local-gateway.mjs` uses distinct sessions on the local gateway to save and recall a tagged fixture. It checks the SQLite record independently. The optional `--examples` run also checks a fictional order and two UK retailer variants against their current storefront prices. `scripts/verify-local-telegram.mjs` generates prompts for a private bot chat and matches a natural shopping conversation to the linked order and reminder times in a private Telegram Desktop export. Product offers use the shared OpenClaw message presentation with a sourced photo, caption and retailer URL. The channel smoke checks the compiled Telegram, Slack and Discord adapters and the plain-text fallback. The two checks and their usage are documented in `references/live-verification.md`.
+
+The optional `scripts/recommendation-card.mjs` adapter looks up retailer URLs with Shop, requiring an exact variant or a confirmed selection. Product recommendations use `bin/shopping-card.mjs` to render Shop variants or source-checked web offers into portable OpenClaw buttons. Wishlist and shopping-list taps save exact links atomically with `wants card save`. The external Shop CLI owns cart state. Each cart button carries a request key for replay of that tap.
+
+List-button saves produce a one-line receipt with a View button. `scripts/shopping-list.mjs` uses `wants list titles` for private list views and forwardable, titles-only snapshots. Both go to the requesting shopper. Telegram handles forwarding.
+
+An explicit Todero action runs `scripts/todero-list.mjs` against the Todero
+MCP endpoint. When the server advertises sync tools (`list_lists`, `get_list`,
+`create_list`, `share_list`, `upsert_list_item`, `delete_list_item`), the
+connector discovers existing wishlists or shopping lists (reusing a sole list
+or a unique canonical `Wishlist`/`Shopping list` before asking for `--list-id`,
+and creating one only when zero lists of that type exist; requiring explicit
+`confirm_share` confirmation before publishing a pre-existing private wishlist;
+failing closed on wishlist sharing and on any shared shopping list), pulls
+existing Todero items into local `wants`, runs deterministic additive
+deduplicated merges via `src/todero-sync.mjs` (matching by
+`todero_id`/`external_id`, canonical product URL stripping tracking params/host
+case/trailing slash, and punctuation/URL-normalized title with URL and wishlist
+variant compatibility; excluding `done` remote items on shopping lists while
+retaining `done` adoption on wishlists for received gifts; preserving existing
+non-empty Todero fields including screened raw fields on first-time adoption
+and filling only missing fields; resolving `external_id`-matched post-unlink
+edits by `updated_at`; never archiving or deleting existing Todero items during
+`sync`; never reopening locally purchased items), and supports explicit
+in-place `add`/`edit`/`remove`/`unlink` operations (with `edit` patching only
+supplied flags and `remove` mutating Todero before local store with exact-match
+resolution) keyed by stable local-to-Todero mappings stored per `(db, endpoint,
+account, kind)` in `src/todero-state.mjs` (`0o600` store-prefixed state files
+under `XDG_STATE_HOME` up to 4 MiB, serialized by a per-store/kind `.lock` file
+and cleaned up on `wants delete-all` without touching remote lists). Only
+wishlist-safe fields (`title`, public HTTPS `link` with private hosts,
+credentialed hashes, and tracking params screened/stripped, `variant` on
+wishlists, and `notes`, all screened for private URLs and payment/secret
+patterns) leave the local store; budgets, research candidates, rejected
+decisions, watches, checkout links, and orders stay local. On older
+snapshot-only MCP servers (or explicit JSON-RPC `-32601` on `tools/list`),
+`wishlist` and `shopping` fall back to `save_list` while preserving safe public
+HTTPS product links and omitting private URLs. Owner links for managing lists
+stay private; local views and native forwarding never invoke this connector.

@@ -93,3 +93,39 @@
   deduplicated per transition; reminders are request-only local
   records delivered through an atomic claim (no exactly-once claim);
   order details are excluded from any Todero sync shape.
+- 2026-12-05 — Todero sync state lives as store-scoped `0o600` sidecar
+  files under `XDG_STATE_HOME/openclaw-shopping/todero` (`src/todero-state.mjs`,
+  4 MiB cap, fail-loudly on corrupt/unreadable sync state rather than silently
+  resetting baselines) while SQLite `todero_mappings` remains reserved. A
+  per-store/kind exclusive `.lock` file serializes concurrent pulls, syncs,
+  and mutations; `wants delete-all` cleans up only that store's local Todero
+  sidecars under its exclusive lifecycle lease without touching remote Todero
+  lists.
+- 2026-12-05 — Additive, deduplicated Todero sync (`src/todero-sync.mjs`,
+  `scripts/todero-list.mjs`): sync never deletes or archives existing Todero
+  items (explicit remote removal uses `todero-list.mjs remove`, which deletes
+  remotely first and requires exact matching). Outbound transfer enforces an
+  allowlist of `title`, public HTTPS `link` (private hosts, IPv6/CGNAT/single-
+  label hosts, credentialed `#hash` fragments, and tracking query parameters
+  screened/stripped), `variant` (wishlists only), and `notes` across all four
+  fields without destroying raw private local fields or screened non-empty
+  remote fields. `external_id`-matched items without a local baseline (e.g.
+  after `unlink`) resolve differing non-null fields by `updated_at`, and
+  `external_id` is only rebound when newly linking or empty on remote so
+  multiple stores do not ping-pong. Locally purchased items are never
+  auto-reopened (`purchase_recorded_locally`).
+- 2026-12-05 — Todero publishing & privacy controls: `add wishlist` creates
+  private wishlists by default; "Share to Todero" only auto-publishes a list
+  OpenClaw just created (or that is already shared) and returns
+  `confirm_share` for pre-existing private Todero wishlists so the shopper
+  explicitly confirms before making them public. Wishlist share requests fail
+  closed (never falling back to private `owner_url`), shared shopping lists
+  are rejected during common list resolution before any transfer, and
+  `was_shared` persists monotonically across sync/pull/add/edit/remove so
+  owner unshare decisions stay protected until renewed `--share`.
+- 2026-12-05 — Shopping vs wishlist `done` semantics: `done` remote items are
+  excluded from step-4 adoption and step-6 dedup on `shopping` lists so
+  re-adding recurring groceries pushes a fresh active item, while `done`
+  adoption is preserved on `wishlist` for received gifts. Shared product cards
+  (`renderCard(..., { shared: true })`) use the public product `url` rather
+  than a merchant `checkout_url`.

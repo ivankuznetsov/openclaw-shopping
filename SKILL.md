@@ -1,7 +1,7 @@
 ---
 name: openclaw-shopping
-description: Save and manage shopping wants locally, research candidate offers with the Shop skill and web tools, compare them, remember accept/reject decisions across sessions, run explicit user-requested price watches with alerts, and track confirmed orders after purchase: delivery status and estimates, opt-in delivery polling, and request-only return-deadline reminders (lists, items, budgets, candidates, decisions, shortlists, price watches, purchases made elsewhere, orders, export and deletion). Use when the user wants to remember something to buy later, review outstanding wants, research or compare offers for a saved item, watch a price, record a purchase, ask where an order is or what its order number is, or set a return-deadline reminder. Use explicit purchase assistance through the external Shop CLI when requested; wants only records procedure.
-metadata: {"openclaw":{"requires":{"bins":["wants"]},"install":[{"kind":"node","package":"openclaw-shopping","bins":["wants"]}]}}
+description: Use for shopping recommendations, product photos with Buy, Add to cart and list buttons, shopping wish/list/cart button taps, wishlist or shopping-list saves, offer comparisons, price watches, checkout assistance and order or return tracking. Use Shop for live catalogue and cart operations.
+metadata: {"openclaw":{"requires":{"bins":["node"]}}}
 ---
 
 # OpenClaw Shopping: wants, research and purchase assistance
@@ -18,10 +18,11 @@ skill and web tools, and `wants` only records what was found. Read
 `references/examples.md` for worked examples, and
 `references/purchase.md` for guarded Shop purchase assistance.
 
-If the `wants` binary is not installed globally, run it from a checkout
-of this repository as `node <skill-dir>/bin/wants.mjs ...` with the same
-arguments. Running it from a checkout requires Node >=22.5 (the same
-floor as `engines` in `package.json`).
+Run each `wants` example below and in the references with
+`node "{baseDir}/bin/wants.mjs"` followed by the same arguments.
+OpenClaw resolves `{baseDir}` to the installed skill directory. The
+bundled CLI requires Node 22.5 or newer. In a shell with the matching
+`wants` CLI installed, the examples also run as written.
 
 ## When to use this skill
 
@@ -39,9 +40,111 @@ recorded for tracking automatically; see "After purchase" below.
 Saving an item never starts research and never starts a price watch.
 Research and watches run only when the user explicitly asks for them.
 
+## Product recommendations and shopping buttons
+
+For a new shopping question, show actionable product cards in the **first reply**.
+Read “Product cards in conversation” in `{baseDir}/references/research.md` now.
+Start with the Shop catalogue in the shopper’s country and currency. Opening a
+recommendation does not save an item. For an unsaved search, skip the saved-item
+resume/record steps below. For a non-Shop offer, open the exact merchant product
+page and check the selected variant’s price and availability. Exclude sold-out
+listings when asked where to buy. Search snippets and category stock counts
+cannot verify an offer.
+
+Generate each card with `node "{baseDir}/scripts/recommendation-card.mjs"`, then
+send the result as a native message with its presentation intact. On a private Telegram thread use the helper’s `--telegram-private <current-chat-id> --account <current-account>` option for one native send. After successful delivery return `NO_REPLY`. A photo with
+inline prose links omits the controls. When a private shopper taps a button,
+the inbound text begins with `callback_data: shopping` or `shopping`. Decode
+the value with the helper's `tap` command and follow the list or cart procedure
+in that same reference. After an **Add to wishlist** or **Add to shopping list** tap, pipe the successful `wants card save`
+result directly into `node "{baseDir}/scripts/shopping-list.mjs" saved` with the
+current private Telegram route flags. This sends the short confirmation and
+**View wishlist** or **View shopping list** button. Finish with `NO_REPLY`.
+
+For “Show my wishlist”, “Where is my wishlist?” or `shopping view wish`, run
+`node "{baseDir}/scripts/shopping-list.mjs" view wishlist`. For “Prepare my
+wishlist to share” or `shopping share wish`, run it with `share wishlist`.
+Use `shopping` for the shopping list. For a Telegram **view** use the same
+private route flags, then `NO_REPLY`. **Share** is read-only: omit route flags
+and return the snapshot text exactly once as the ordinary response in this
+private chat. The shopper reviews that message and chooses where to forward it.
+In other private chats render the returned messages once.
+A question about sharing calls for explaining **Share**; it does
+not select a recipient. A list view or share request reads local titles and
+does not need product research.
+
+**Todero is optional.** A nonempty list view offers one additional button. In
+the store owner's private chat, **Share to Todero** (`shopping todero wish`) or
+“Make a Todero link for my wishlist” runs
+`node "{baseDir}/scripts/todero-list.mjs" wishlist`. **Save to Todero**
+(`shopping todero list`) or “Save my shopping list to Todero” runs the same
+script with `shopping`. On a sync-capable Todero server both connect to an
+existing wishlist or shopping list if one exists (preferring a unique canonical
+`Wishlist` or `Shopping list` when multiple lists of that type exist, or
+creating one only when none exist) and perform an additive, deduplicated merge
+in place: existing Todero items are never replaced, archived, or deleted during
+`sync`, `wishlist`, or `shopping` (explicit remote removal only happens via
+`todero-list.mjs remove`), OpenClaw items not yet on the Todero list are added
+with their public HTTPS `link`, `variant` (on wishlists), and `notes`, and
+existing Todero items are pulled locally. If **Share to Todero** discovers a
+pre-existing private Todero wishlist that OpenClaw did not create, it returns
+`confirm_share` without publishing it: ask the shopper to confirm before making
+that list public, then run
+`node "{baseDir}/scripts/todero-list.mjs" sync wishlist --list-id <id> --share`.
+On a snapshot-only server they fall back to creating a snapshot that still
+carries safe public HTTPS product links. On the first explicit Todero save or
+sync the connector can create a free account when no OAuth token is configured.
+Sync transfers only wishlist-safe fields (`title`, safe public HTTPS `link`
+with tracking parameters stripped, `variant` on wishlists, and `notes`) and
+excludes budgets, candidate research, rejected alternatives, price watches,
+checkout/order links, and order details. Return the helper’s success message and
+its intended link once to the owner in this chat. If it fails, report the
+failure and keep the local list available.
+
+For existing Todero lists, syncing, and editing in place (private owner chat
+only):
+- “List my Todero wishlists / shopping lists”: run
+  `node "{baseDir}/scripts/todero-list.mjs" lists [wishlist|shopping]`.
+- “Get / import my existing wishlist from Todero”: run
+  `node "{baseDir}/scripts/todero-list.mjs" pull wishlist [--list-id <id>]` (or
+  `shopping`). If multiple lists of that type exist in Todero, ask the user
+  which one to link and pass `--list-id <id>`.
+- “Sync my wishlist with Todero”: run
+  `node "{baseDir}/scripts/todero-list.mjs" sync wishlist [--list-id <id>] [--share]`
+  (or `shopping`; `--share` is only for wishlists, and always ask the shopper
+  to confirm before passing `--share` on an existing private wishlist).
+- “Add an item to my Todero wishlist or shopping list”: run
+  `node "{baseDir}/scripts/todero-list.mjs" add wishlist|shopping "<title>" [--link <url>] [--variant <text>] [--notes <text>] [--list-id <id>]`
+  (`--variant` is only for wishlists; creating a new wishlist via `add` keeps
+  it private unless the shopper explicitly shares it later).
+- “Edit an item on my Todero wishlist or shopping list”: run
+  `node "{baseDir}/scripts/todero-list.mjs" edit wishlist|shopping <item-ref> [--title <text>] [--link <url>|--clear-link] [--variant <text>|--clear-variant] [--notes <text>|--clear-notes] [--done|--todo] [--list-id <id>]`.
+  Editing updates both the local store and Todero in place without overwriting
+  untouched fields.
+- “Remove / archive an item on my Todero wishlist or shopping list”: run
+  `node "{baseDir}/scripts/todero-list.mjs" remove wishlist|shopping <item-ref> [--delete] [--list-id <id>]`.
+  By default this archives the item; ask the shopper to confirm before passing
+  `--delete` for permanent deletion. On Todero-linked lists, use
+  `todero-list.mjs remove` (not `wants item remove`) whenever the shopper wants
+  an item removed from Todero too, because `sync` never archives or deletes
+  existing Todero items.
+- “Disconnect my wishlist from Todero”: run
+  `node "{baseDir}/scripts/todero-list.mjs" unlink wishlist|shopping`. This
+  stops sync locally without deleting local items or deleting/unsharing the
+  Todero list.
+- “Open my wishlist in Todero so I can manage it”: run the helper with
+  `open wishlist` (or `open shopping` for the shopping list). A private owner
+  link can sign the shopper into their account. Show it only in their direct
+  conversation. Use the public wishlist link for forwarding. Ordinary saves,
+  views, and **Share** continue to work locally. Keep Todero actions out of
+  groups and other users’ DMs; a generic “share my list” uses the local preview.
+
 ## Capture workflow
 
 Save first, with whatever is already known. A title alone is enough.
+When the shopper explicitly asks for their wishlist or shopping list, save to
+`--list "Wishlist"` or `--list "Shopping list"` so the item appears in that
+view. Create the named list first if it does not exist.
 Ask only for what the next action genuinely needs; never make the user
 fill in a form before saving.
 
@@ -63,9 +166,9 @@ store works entirely on its own. (The Shop skill may need its own
 sign-in for research; if it is unavailable, research continues with web
 tools — see the research workflow.)
 
-## After saving
+## After saving a conversational request
 
-Confirm back briefly: the list, the title, and any budget. Then offer
+For text capture, confirm back briefly: the list, the title, and any budget. Then offer
 at most one next step (for example, adding a budget or a must-have).
 Do not dump raw JSON at the user.
 
@@ -106,6 +209,14 @@ The full workflow is in `references/research.md`; the essentials:
    best offer found among the sources checked, naming those sources;
    never claim an offer is the best or lowest beyond the sources
    checked.
+   When shoppers ask what to get or to see options, send a compact product
+   card for each of the best two or three eligible offers. Use OpenClaw’s
+   shared `message` send action in the current conversation: a real retailer
+   product photo as `media`, a caption with the exact model, variant, price,
+   postage and why it fits, and the generated buy, cart and list controls in `presentation`.
+   Use the same fields and clickable link in channels with text-only
+   delivery. Follow the example in `references/research.md`, section 7.
+   Keep internal item IDs, test labels and CLI terminology out of the chat.
 5. Re-verify any candidate marked `stale` (checked more than 7 days
    ago) at the source before recommending it, and re-record it.
 6. Record the user's accept/reject decisions immediately with

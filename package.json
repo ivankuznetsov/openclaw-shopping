@@ -10,5 +10,46 @@
   },
   "scripts": {
     "test": "node --test"
-  }
+  },
+  "description": "Local-first shopping assistant: save wishlists and shopping lists in chat, compare offers with photos and prices, watch prices, track orders and return deadlines, and optionally sync with Todero.",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/ivankuznetsov/openclaw-shopping.git"
+  },
+  "files": [
+    ".codex-plugin/plugin.json",
+    "openclaw.plugin.json",
+    "SKILL.md",
+    "assets/icon.png",
+    "assets/telegram-product-card.png",
+    "assets/telegram-shopping-actions.png",
+    "assets/telegram-wishlist-todero.png",
+    "examples/live-gateway.json",
+    "examples/live-telegram.json",
+    "examples/product-card.json",
+    "bin/wants.mjs",
+    "bin/shopping-card.mjs",
+    "src/*.mjs",
+    "src/currency-exponents.json",
+    "references/catalogue-install.md",
+    "references/check-format.md",
+    "references/cli.md",
+    "references/examples.md",
+    "references/live-verification.md",
+    "references/order-check-format.md",
+    "references/orders.md",
+    "references/private-terms-digest.mjs",
+    "references/purchase.md",
+    "references/research.md",
+    "references/smoke.md",
+    "scripts/recommendation-card.mjs",
+    "scripts/private-telegram.mjs",
+    "scripts/shopping-list.mjs",
+    "scripts/todero-list.mjs",
+    "scripts/telegram-export-evidence.mjs",
+    "scripts/telegram-product-card-evidence.mjs",
+    "scripts/verify-local-gateway.mjs",
+    "scripts/verify-local-telegram.mjs",
+    "scripts/verify-product-cards.mjs"
+  ]
 }
