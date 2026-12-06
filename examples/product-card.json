@@ -1,0 +1,21 @@
+{
+  "action": "send",
+  "message": "Rhodia A6 wirebound · £3.60\nI’d pick this one for the dotted pages. It comes in black, and UK postage is still unknown.\nCult Pens · Checked 29 November 2026",
+  "media": "https://cdn.shopify.com/s/files/1/0659/6388/4787/products/RH42205-BK-ZZZ_Rhodia-Classic-Wirebound-Notepad-A6-105-x-148-Black_P1.jpg?v=1663765385",
+  "presentation": {
+    "blocks": [
+      {
+        "type": "buttons",
+        "buttons": [
+          {
+            "label": "View at Cult Pens",
+            "action": {
+              "type": "url",
+              "url": "https://cultpens.com/products/rhodia-classic-wirebound-notepad-a6-105-x-148?variant=43185211867379"
+            }
+          }
+        ]
+      }
+    ]
+  }
+}

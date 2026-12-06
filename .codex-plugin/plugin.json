@@ -1,0 +1,14 @@
+{
+  "name": "openclaw-shopping",
+  "description": "Local-first shopping assistant: save wishlists and shopping lists in chat, compare offers with photos and prices, watch prices, track orders and return deadlines, and optionally sync with Todero.",
+  "version": "0.1.0",
+  "skills": "./",
+  "interface": {
+    "displayName": "Shopping",
+    "defaultPrompt": [
+      "I'm after a little navy notebook with dotted pages, about £12. Can you save that for later?",
+      "I need a pocket notebook under £12. Can you show me a couple with dotted pages?",
+      "I bought a pair of shoes today and have 14 days to return them. Can you remind me the day before?"
+    ]
+  }
+}

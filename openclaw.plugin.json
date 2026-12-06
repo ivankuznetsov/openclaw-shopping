@@ -1,0 +1,13 @@
+{
+  "id": "openclaw-shopping",
+  "name": "Shopping",
+  "description": "Local-first shopping assistant: save wishlists and shopping lists in chat, compare offers with photos and prices, watch prices, track orders and return deadlines, and optionally sync with Todero.",
+  "categories": [
+    "productivity"
+  ],
+  "configSchema": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {}
+  }
+}

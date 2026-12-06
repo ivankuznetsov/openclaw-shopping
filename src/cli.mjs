@@ -28,11 +28,13 @@ const REQ_FLAGS = { must: M, prefer: M, avoid: M };
 
 export const COMMANDS = [
   { name: "list create", mode: "store", handler: commands.listCreate, summary: "Create a named list", positionals: ["name"], flags: {} },
+  { name: "list titles", mode: "store", handler: commands.listTitles, summary: "Read active item titles from one list", positionals: ["list-ref"], flags: {} },
   { name: "list list", mode: "store", handler: commands.listList, summary: "List all lists with item counts", positionals: [], flags: {} },
   { name: "list rename", mode: "store", handler: commands.listRename, summary: "Rename a list", positionals: ["list-ref"], flags: { name: V }, requiredFlags: ["name"] },
   { name: "list delete", mode: "store", handler: commands.listDelete, summary: "Delete a list (non-empty needs --move-items-to or --archive-items)", positionals: ["list-ref"], flags: { "move-items-to": V, "archive-items": B } },
   { name: "item add", mode: "store", handler: commands.itemAdd, summary: "Add an item (title only is enough)", positionals: ["title"], flags: { ...ITEM_VALUE_FLAGS, shortlisted: B, ...REQ_FLAGS } },
   { name: "item list", mode: "store", handler: commands.itemList, summary: "List items (default: active only)", positionals: [], flags: { list: V, status: V, shortlisted: B, priority: V, kind: V } },
+  { name: "card save", mode: "store", handler: commands.cardSave, summary: "Save an exact product once per list", positionals: ["title"], flags: { list: V, link: V }, requiredFlags: ["list", "link"] },
   { name: "item show", mode: "store", handler: commands.itemShow, summary: "Show one item", positionals: ["item-ref"], flags: {} },
   { name: "item find", mode: "store", handler: commands.itemFind, summary: "Find items by text", positionals: ["text"], flags: { status: V, list: V } },
   {
@@ -201,6 +203,7 @@ function extractGlobalDb(argv) {
   let db;
   let seenDb = false;
   let expectValue = false;
+  let afterDoubleDash = false;
   const takeDb = (value) => {
     if (seenDb) throw new CliError("invalid_input", "--db may only be given once");
     if (value === "") throw new CliError("invalid_input", "--db requires a non-empty value");
@@ -209,9 +212,18 @@ function extractGlobalDb(argv) {
   };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
+    if (afterDoubleDash) {
+      out.push(a);
+      continue;
+    }
     if (expectValue) {
       out.push(a);
       expectValue = false;
+      continue;
+    }
+    if (a === "--") {
+      afterDoubleDash = true;
+      out.push(a);
       continue;
     }
     if (a === "--db") {
@@ -233,8 +245,11 @@ function extractGlobalDb(argv) {
 function parseFlags(spec, args) {
   const flags = {};
   const positionals = [];
+  let afterDoubleDash = false;
   for (let i = 0; i < args.length; i++) {
     const a = args[i];
+    if (afterDoubleDash) { positionals.push(a); continue; }
+    if (a === "--") { afterDoubleDash = true; continue; }
     if (a === "-") { positionals.push(a); continue; }
     if (a.startsWith("--")) {
       const eq = a.indexOf("=");

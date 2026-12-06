@@ -1,3 +1,5 @@
+import { saveConfirmation } from "./shopping-list.mjs";
+import { productUrl, savedProductIdentity } from "./shopping-card.mjs";
 import { isUlid } from './ids.mjs';
 import { APPROVAL_TTL_MS, PURCHASE_TRANSITIONS, validPurchaseTransition, PURCHASE_COLUMNS, PURCHASE_STATES, allowFields, insertPurchaseRow, parsePurchaseJson, purchaseCurrency, purchaseDigest, purchaseMinor, purchaseOptions, purchaseQuantity, purchaseRef, purchaseShop, purchaseText, purchaseTimestamp, purchaseUuid, purchaseUrl, purchaseTermsDigest, validApprovalFor, validatePurchaseRow } from './purchase-records.mjs';
 import { randomUUID } from "node:crypto";
@@ -156,14 +158,17 @@ export function listCreate(ctx, { positionals }) {
   const ci = nameCi(name);
   const existing = ctx.db.prepare("SELECT id FROM lists WHERE name_ci = ?").get(ci);
   if (existing) throw new CliError("name_exists", `list already exists: ${name}`);
-  const id = ctx.idgen();
-  const ts = ctx.now();
-  txn(ctx.db, () => {
-    ctx.db.prepare("INSERT INTO lists(id,name,name_ci,is_default,created_at,updated_at) VALUES (?,?,?,?,?,?)")
-      .run(id, name, ci, 0, ts, ts);
-  });
+  const id = txn(ctx.db, () => insertList(ctx, name));
   const row = ctx.db.prepare("SELECT * FROM lists WHERE id = ?").get(id);
   return { data: { list: listView(ctx.db, row) } };
+}
+
+function insertList(ctx, name) {
+  const id = ctx.idgen();
+  const ts = ctx.now();
+  ctx.db.prepare("INSERT INTO lists(id,name,name_ci,is_default,created_at,updated_at) VALUES (?,?,?,?,?,?)")
+    .run(id, name, nameCi(name), 0, ts, ts);
+  return id;
 }
 
 export function listView(db, row) {
@@ -179,6 +184,12 @@ export function listView(db, row) {
 export function listList(ctx) {
   const rows = ctx.db.prepare("SELECT * FROM lists ORDER BY is_default DESC, created_at ASC, id ASC").all();
   return { data: { lists: rows.map((r) => listView(ctx.db, r)) } };
+}
+
+export function listTitles(ctx, { positionals }) {
+  const list = resolveListRef(ctx.db, positionals[0]);
+  const rows = ctx.db.prepare("SELECT title, id, priority, created_at FROM items WHERE list_id=? AND status='active'").all(list.id);
+  return { data: { titles: rows.sort(compareItems).map(row => row.title) } };
 }
 
 export function listRename(ctx, { positionals, flags }) {
@@ -226,7 +237,11 @@ export function listDelete(ctx, { positionals, flags }) {
 // --- Items ---
 const TEXT_FIELDS = ["link", "model", "variant", "condition", "category", "recipient", "notes"];
 
-export function itemAdd(ctx, { positionals, flags }) {
+export function itemAdd(ctx, args) {
+  return txn(ctx.db, () => insertItem(ctx, args));
+}
+
+function insertItem(ctx, { positionals, flags }) {
   const title = validateName(positionals[0], "title");
   const list = flags.list !== undefined ? resolveListRef(ctx.db, flags.list) : getDefaultList(ctx.db);
   const kind = flags.kind !== undefined ? validateEnum(flags.kind, ["specific", "need"], "kind") : "need";
@@ -237,20 +252,37 @@ export function itemAdd(ctx, { positionals, flags }) {
   const ts = ctx.now();
   const vals = {};
   for (const f of TEXT_FIELDS) vals[f] = flags[f] !== undefined ? optionalText(flags[f], f) : null;
-  txn(ctx.db, () => {
-    ctx.db.prepare(`INSERT INTO items(id,list_id,title,kind,status,link,model,variant,condition,category,recipient,quantity,notes,priority,shortlisted,budget_amount,budget_currency,budget_kind,created_at,updated_at)
+  ctx.db.prepare(`INSERT INTO items(id,list_id,title,kind,status,link,model,variant,condition,category,recipient,quantity,notes,priority,shortlisted,budget_amount,budget_currency,budget_kind,created_at,updated_at)
       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
       .run(id, list.id, title, kind, "active", vals.link, vals.model, vals.variant, vals.condition, vals.category, vals.recipient, quantity, vals.notes, priority, flags.shortlisted ? 1 : 0,
         budget ? budget.amount : null, budget ? budget.currency : null, budget ? budget.kind : null, ts, ts);
-    for (const k of ["must", "prefer", "avoid"]) {
-      if (flags[k] && flags[k].length) setRequirements(ctx, id, k, flags[k]);
-    }
-  });
+  for (const k of ["must", "prefer", "avoid"]) {
+    if (flags[k] && flags[k].length) setRequirements(ctx, id, k, flags[k]);
+  }
   const row = ctx.db.prepare("SELECT * FROM items WHERE id=?").get(id);
   const warnings = duplicateWarnings(ctx.db, row);
   const out = { data: { item: buildItemView(ctx.db, row) } };
   if (warnings) out.warnings = warnings;
   return out;
+}
+
+export function cardSave(ctx, { positionals, flags }) {
+  const listName = {wishlist:"Wishlist", shopping:"Shopping list"}[validateEnum(flags.list, ["wishlist","shopping"], "list")];
+  const link = productUrl(flags.link);
+  const identity = savedProductIdentity(link);
+  return txn(ctx.db, () => {
+    const listId = ctx.db.prepare("SELECT id FROM lists WHERE name_ci=?").get(nameCi(listName))?.id ?? insertList(ctx, listName);
+    const active = ctx.db.prepare("SELECT * FROM items WHERE list_id=? AND status='active' AND link IS NOT NULL").all(listId);
+    const found = active.find(item => {
+      try { return savedProductIdentity(item.link) === identity; }
+      catch { return false; } // Older items may contain a plain-text reference.
+    });
+    const result = found
+      ? {data:{item:buildItemView(ctx.db, found)}}
+      : insertItem(ctx, {positionals,flags:{list:listId,kind:"specific",link}});
+    const created = !found;
+    return {...result,data:{...result.data,created,reply:saveConfirmation(listName, created)}};
+  });
 }
 
 export function itemList(ctx, { flags }) {

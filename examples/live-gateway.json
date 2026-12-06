@@ -1,0 +1,38 @@
+{
+  "status": "passed",
+  "examples": {
+    "manualOrder": {
+      "linked": true,
+      "deadline": "2026-12-19",
+      "polling": false,
+      "reminderCount": 0
+    },
+    "offers": [
+      {
+        "url": "https://cultpens.com/products/rhodia-classic-wirebound-notepad-a6-105-x-148",
+        "variant": "Dot Grid / Black",
+        "currency": "GBP",
+        "price": "4.00",
+        "checkedAt": "2026-12-05T00:06:04.000Z"
+      },
+      {
+        "url": "https://cultpens.com/products/rhodia-head-stapled-notepad-no-13-a6-105-x-148-black",
+        "variant": "lined / Single",
+        "currency": "GBP",
+        "price": "2.10",
+        "checkedAt": "2026-12-05T00:06:04.000Z"
+      }
+    ]
+  },
+  "transport": "gateway",
+  "agent": "main",
+  "separateSessions": true,
+  "skillLoaded": true,
+  "independentStoreRead": true,
+  "savedAndRecalled": {
+    "title": "Pocket field notebook",
+    "currency": "GBP",
+    "amount": "12",
+    "exactNoteVerified": true
+  }
+}
