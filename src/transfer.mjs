@@ -2,6 +2,7 @@ import { ORDER_TABLES, backfillOrdersFromReferences, exportOrders, importOrders,
 import { exportPurchases, importPurchases, purchaseCollectionCounts, validatePurchaseDocument } from "./purchase-transfer.mjs";
 import { purchaseRef, purchaseText, purchaseTimestamp } from "./purchase-records.mjs";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { candidateStorageForm, decisionScopeKey, effectiveRejection, itemStorageForm } from "./commands.mjs";
 import { CliError } from "./errors.mjs";
@@ -15,10 +16,136 @@ export const FIRST_CLASS_TABLES = ["candidate_offers", "decisions", "order_refer
 export const WATCH_HISTORY_TABLES = ["watch_check_runs", "watch_observations", "watch_notifications", "watch_notification_offers"];
 const PURCHASE_TABLES = ["purchase_attempts", "purchase_attempt_lines", "purchase_approvals", "purchase_attempt_events"];
 const COUNT_TABLES = [...FIRST_CLASS_TABLES, ...RESERVED_TABLES, ...WATCH_HISTORY_TABLES, ...PURCHASE_TABLES, ...ORDER_TABLES];
+const CHILD_ORPHAN_TABLES = ["item_requirements", "candidate_points", "candidate_evidence", "candidate_observations"];
+export const MAX_IMPORT_BYTES = 32 * 1024 * 1024;
 import { mapSqliteError } from "./store.mjs";
 import {
   canonicalTimestamp, CONDITIONS, FREQUENCIES, invalid, isValidDate, isValidMoney, nameCi, validateCurrency, validateDate, validateEnum, validateMoney, validateName, validateQuantity,
 } from "./validate.mjs";
+
+function assertNoSymlinkParent(targetPath) {
+  const resolved = path.resolve(targetPath);
+  const parent = path.dirname(resolved);
+  let parentStat;
+  try {
+    parentStat = fs.lstatSync(parent);
+  } catch (e) {
+    throw new CliError("io_error", `cannot write export to ${targetPath}: ${e.message}`);
+  }
+  if (parentStat.isSymbolicLink() || !parentStat.isDirectory()) {
+    throw new CliError("io_error", `cannot write export to ${targetPath}: parent path must be a real directory, not a symlink`);
+  }
+  const stopRoots = new Set([path.resolve(process.cwd()), path.resolve(os.homedir()), path.resolve(os.tmpdir()), "/tmp", "/var"]);
+  let cur = path.dirname(parent);
+  while (cur && cur !== path.dirname(cur) && !stopRoots.has(cur)) {
+    let st;
+    try {
+      st = fs.lstatSync(cur);
+    } catch {
+      break;
+    }
+    if (st.isSymbolicLink()) {
+      throw new CliError("io_error", `cannot write export to ${targetPath}: parent path must not traverse a symlink`);
+    }
+    cur = path.dirname(cur);
+  }
+}
+
+export function writeExportFile(outPath, doc) {
+  if (typeof outPath !== "string" || outPath.trim() === "" || outPath.includes("\0")) {
+    throw new CliError("invalid_input", "export output path must be a non-empty path without NUL bytes");
+  }
+  assertNoSymlinkParent(outPath);
+  const openFlags = fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | (fs.constants.O_NOFOLLOW || 0);
+  let fd;
+  try {
+    fd = fs.openSync(outPath, openFlags, 0o600);
+  } catch (e) {
+    if (e.code === "EEXIST") {
+      let st = null;
+      try { st = fs.lstatSync(outPath); } catch { /* fall through */ }
+      if (st && st.isSymbolicLink()) throw new CliError("io_error", `cannot write export to ${outPath}: refusing symlink target`);
+      if (st && st.isDirectory()) throw new CliError("io_error", `cannot write export to ${outPath}: path is a directory`);
+      if (st && !st.isFile()) throw new CliError("io_error", `cannot write export to ${outPath}: path is not a regular file`);
+      throw new CliError("output_exists", `output file already exists: ${outPath}`);
+    }
+    if (e.code === "ELOOP") {
+      throw new CliError("io_error", `cannot write export to ${outPath}: refusing symlink target`);
+    }
+    throw new CliError("io_error", `cannot write export to ${outPath}: ${e.message}`);
+  }
+  const payload = `${JSON.stringify(doc, null, 2)}\n`;
+  let closed = false;
+  try {
+    fs.fchmodSync(fd, 0o600);
+    fs.writeFileSync(fd, payload, "utf8");
+    fs.fsyncSync(fd);
+    fs.closeSync(fd);
+    closed = true;
+  } catch (e) {
+    if (!closed) try { fs.closeSync(fd); } catch { /* ignore */ }
+    try { fs.unlinkSync(outPath); } catch { /* ignore */ }
+    throw new CliError("io_error", `cannot write export to ${outPath}: ${e.message}`);
+  }
+}
+
+function readBoundedFd(fd, label, maxBytes, source) {
+  const chunks = [];
+  const buf = Buffer.allocUnsafe(65536);
+  let total = 0;
+  let retries = 0;
+  while (true) {
+    let n;
+    try {
+      n = fs.readSync(fd, buf, 0, buf.length, null);
+    } catch (e) {
+      if (e.code === "EAGAIN" && retries < 200) {
+        retries++;
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5);
+        continue;
+      }
+      throw new CliError("io_error", `cannot read import ${label} ${source}: ${e.message}`);
+    }
+    retries = 0;
+    if (n === 0) break;
+    total += n;
+    if (total > maxBytes) {
+      throw new CliError("invalid_input", `import ${label} exceeds maximum supported size of ${maxBytes} bytes`);
+    }
+    chunks.push(Buffer.from(buf.subarray(0, n)));
+  }
+  return Buffer.concat(chunks, total).toString("utf8");
+}
+
+export function readImportText(source, { maxBytes = MAX_IMPORT_BYTES } = {}) {
+  if (typeof source !== "string" || source === "" || source.includes("\0")) {
+    throw new CliError("invalid_input", "import path must be a non-empty path without NUL bytes");
+  }
+  if (source === "-") {
+    return readBoundedFd(0, "input", maxBytes, "-");
+  }
+  const openFlags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0) | (fs.constants.O_NONBLOCK || 0);
+  let fd;
+  try {
+    fd = fs.openSync(source, openFlags);
+  } catch (e) {
+    if (e.code === "ENOENT") throw new CliError("not_found", `import file not found: ${source}`);
+    if (e.code === "ELOOP") throw new CliError("io_error", `cannot read import file ${source}: refusing symlink`);
+    throw new CliError("io_error", `cannot read import file ${source}: ${e.message}`);
+  }
+  try {
+    const st = fs.fstatSync(fd);
+    if (!st.isFile()) {
+      throw new CliError("io_error", `cannot read import file ${source}: not a regular file`);
+    }
+    if (st.size > maxBytes) {
+      throw new CliError("invalid_input", `import file exceeds maximum supported size of ${maxBytes} bytes`);
+    }
+    return readBoundedFd(fd, "file", maxBytes, source);
+  } finally {
+    try { fs.closeSync(fd); } catch { /* ignore */ }
+  }
+}
 
 function sortByCreatedId(a, b) {
   const ca = a.created_at || "";
@@ -91,8 +218,20 @@ export function exportStore(ctx, { hooks = {} } = {}) {
   }
 }
 
+const DOC_KEYS = ["format", "format_version", "schema_version", "exported_at", "data"];
+const DATA_KEYS = ["lists", "items", ...COUNT_TABLES];
+const LIST_KEYS = ["id", "name", "is_default", "created_at", "updated_at"];
+const ITEM_KEYS = ["id", "list_id", "title", "kind", "status", "link", "model", "variant", "condition", "category", "recipient", "quantity", "notes", "priority", "shortlisted", "chosen_candidate_id", "budget", "requirements", "purchase", "created_at", "updated_at"];
+const BUDGET_KEYS = ["amount", "currency", "kind"];
+const REQUIREMENTS_KEYS = ["must", "prefer", "avoid"];
 const CANDIDATE_KEYS = ["id", "item_id", "title", "model", "variant", "condition", "seller", "link", "price", "delivery", "availability", "pros", "cons", "unknowns", "evidence", "notes", "checked_at", "archived", "history", "created_at", "updated_at", "current_observation_id", "purchase_flow_status", "purchase_flow_reason", "purchase_flow_checked_at"];
 const DECISION_KEYS = ["id", "item_id", "candidate_id", "scope", "model", "variant", "decision", "reason", "created_at"];
+
+function assertNoNul(value, table, field, rowId) {
+  if (typeof value === "string" && value.includes("\0")) {
+    badImport(`${table}.${field} must not contain NUL bytes`, { table, field, ...(rowId ? { ids: [rowId] } : {}) });
+  }
+}
 
 function validateMoneyPairField(value, table, field, rowId) {
   if (value === undefined) return null;
@@ -101,7 +240,9 @@ function validateMoneyPairField(value, table, field, rowId) {
   for (const key of Object.keys(value)) {
     if (!["amount", "currency"].includes(key)) badImport(`${table}.${field} has unknown field ${key}`, { table, field, ids: rowId ? [rowId] : [] });
   }
-  if (!value.amount || !value.currency) badImport(`${table}.${field} needs amount and currency`, { table, field, ids: rowId ? [rowId] : [] });
+  if (value.amount === undefined || value.amount === null || value.amount === "" || value.currency === undefined || value.currency === null || value.currency === "") {
+    badImport(`${table}.${field} needs amount and currency`, { table, field, ids: rowId ? [rowId] : [] });
+  }
   try {
     return { amount: validateMoney(value.amount, `${field} amount`), currency: validateCurrency(value.currency, `${field} currency`) };
   } catch (e) {
@@ -131,7 +272,11 @@ function expectedChosenFor(itemId, candidatesById, docDecisions) {
       return ka === kb ? a._rowid - b._rowid : (ka < kb ? -1 : 1);
     });
   const current = new Map();
-  for (const r of ordered) current.set(decisionScopeKey(r), r);
+  for (const r of ordered) {
+    if (r.scope === "offer" && typeof r.candidate_id !== "string") continue;
+    if (r.scope === "product" && typeof r.model !== "string") continue;
+    current.set(decisionScopeKey(r), r);
+  }
   const accepted = [...current.values()]
     .filter((r) => r.scope === "offer" && r.decision === "accepted")
     .sort((a, b) => {
@@ -149,9 +294,9 @@ function expectedChosenFor(itemId, candidatesById, docDecisions) {
 }
 
 function migrateV1Document(doc) {
-  if (!doc || typeof doc !== "object" || doc.schema_version !== 1) return doc;
+  if (!isPlainObject(doc) || doc.schema_version !== 1) return doc;
   const data = doc.data;
-  if (!data || typeof data !== "object") return doc;
+  if (!isPlainObject(data)) return doc;
   // Collection shapes are validated before any iteration: a non-array
   // collection is an invalid_input refusal, never a TypeError.
   for (const key of ["items", "candidate_offers", "decisions"]) {
@@ -176,7 +321,9 @@ function migrateV1Document(doc) {
     const condition = typeof r.condition === "string" && legacyConditions.has(r.condition.trim().toLowerCase())
       ? r.condition.trim().toLowerCase()
       : "unknown";
-    const evidence = r.source && r.link ? [{ label: String(r.source), url: String(r.link) }] : [];
+    const evidence = typeof r.source === "string" && r.source && typeof r.link === "string" && r.link
+      ? [{ label: r.source, url: r.link }]
+      : [];
     return {
       id: r.id, item_id: r.item_id, title: blankTextToNull(r.title), model: blankTextToNull(r.model), variant: blankTextToNull(r.variant),
       condition, seller: r.seller ?? null, link: r.link ?? null, price, delivery,
@@ -192,7 +339,7 @@ function migrateV1Document(doc) {
   // v1 items have no chosen pointer; derive it from the migrated decisions
   // so it agrees with them instead of defaulting to null.
   const candidatesById = new Map();
-  for (const c of data.candidate_offers) if (isPlainObject(c) && c.id !== undefined) candidatesById.set(c.id, c);
+  for (const c of data.candidate_offers) if (isPlainObject(c) && typeof c.id === "string") candidatesById.set(c.id, c);
   const plainDecisions = data.decisions.filter((r) => isPlainObject(r));
   for (const it of data.items || []) {
     if (isPlainObject(it) && it.chosen_candidate_id === undefined) {
@@ -203,25 +350,25 @@ function migrateV1Document(doc) {
 }
 
 function migratePurchaseDocument(doc) {
-  if (!doc || !Number.isInteger(doc.schema_version) || doc.schema_version<1 || doc.schema_version>=4 || !doc.data) return doc;
+  if (!isPlainObject(doc) || !Number.isSafeInteger(doc.schema_version) || doc.schema_version<1 || doc.schema_version>=4 || !isPlainObject(doc.data)) return doc;
   // Never replace any supplied history while migrating an older document.
   doc.data.purchase_attempts ??= [];
   doc.data.order_references ??= [];
-  for (const c of Array.isArray(doc.data.candidate_offers)?doc.data.candidate_offers:[]) if (c && typeof c==='object') {
+  for (const c of Array.isArray(doc.data.candidate_offers)?doc.data.candidate_offers:[]) if (isPlainObject(c)) {
     c.current_observation_id ??= c.id;
     c.purchase_flow_status ??= null;c.purchase_flow_reason ??= null;c.purchase_flow_checked_at ??= null;
   }
   return {...doc,schema_version:4};
 }
 function migrateOrderDocument(doc) {
-  if (!doc || !Number.isInteger(doc.schema_version) || doc.schema_version<1 || doc.schema_version>=5 || !doc.data) return doc;
+  if (!isPlainObject(doc) || !Number.isSafeInteger(doc.schema_version) || doc.schema_version<1 || doc.schema_version>=5 || !isPlainObject(doc.data)) return doc;
   doc.data.order_notifications ??= [];
   doc.data.order_reminders ??= [];
   if (doc.data.orders === undefined) {
     // Pre-tracking documents materialize orders from confirmed references
     // (grouped per provider/order_ref, polling and reminders off).
-    const itemIds = new Set((Array.isArray(doc.data.items) ? doc.data.items : []).map((r) => r && r.id));
-    const refs = Array.isArray(doc.data.order_references) ? doc.data.order_references.filter((r) => r && typeof r === "object") : [];
+    const itemIds = new Set((Array.isArray(doc.data.items) ? doc.data.items : []).map((r) => isPlainObject(r) ? r.id : null));
+    const refs = Array.isArray(doc.data.order_references) ? doc.data.order_references.filter((r) => isPlainObject(r)) : [];
     doc.data.orders = backfillOrdersFromReferences(refs, itemIds, createIdGenerator());
   }
   return {...doc,schema_version:5};
@@ -278,25 +425,41 @@ function validateAndCanonicalizeTimestamp(row, table, field) {
 function validateUlidField(v, table, field) {
   if (!isUlid(v)) badImport(`${table}.${field} must be a ULID`, { table, field });
 }
-function validateOptTextField(v, table, field) {
+function validateOptTextField(v, table, field, rowId) {
   if (v !== undefined && v !== null && typeof v !== "string") {
     badImport(`${table}.${field} must be a string or null`, { table, field });
   }
+  assertNoNul(v, table, field, rowId);
 }
 
-function validateDocument(doc) {
-  if (!doc || typeof doc !== "object") badImport("import document must be a JSON object", { field: "format" });
+function validateDocumentEnvelope(doc) {
+  if (!isPlainObject(doc)) badImport("import document must be a JSON object", { field: "format" });
+  for (const key of Object.keys(doc)) {
+    if (!DOC_KEYS.includes(key)) badImport(`import document has unknown field ${key}`, { field: key });
+  }
   if (doc.format !== "openclaw-shopping-export") badImport("import document format is not openclaw-shopping-export", { field: "format" });
   for (const vf of ["format_version", "schema_version"]) {
     if (doc[vf] === undefined || doc[vf] === null) badImport(`import document is missing ${vf}`, { field: vf });
-    if (!Number.isInteger(doc[vf]) || doc[vf] < 1) badImport(`import document ${vf} must be a positive integer`, { field: vf });
+    if (!Number.isSafeInteger(doc[vf]) || doc[vf] < 1) badImport(`import document ${vf} must be a positive integer`, { field: vf });
   }
   if (doc.format_version > 1 || doc.schema_version > CURRENT_SCHEMA_VERSION) {
     throw new CliError("newer_schema", `import document version is newer than supported (format_version ${doc.format_version}, schema_version ${doc.schema_version})`);
   }
+  if (doc.exported_at !== undefined && doc.exported_at !== null) {
+    if (canonicalTimestamp(doc.exported_at) === null) {
+      badImport("import document exported_at must be an ISO timestamp string", { field: "exported_at" });
+    }
+  }
+  if (!isPlainObject(doc.data)) badImport("import document is missing data", { field: "data" });
+}
+
+function validateDocument(doc) {
+  validateDocumentEnvelope(doc);
   const data = doc.data;
-  if (!data || typeof data !== "object") badImport("import document is missing data", { field: "data" });
-  for (const key of ["lists", "items", ...COUNT_TABLES]) {
+  for (const key of Object.keys(data)) {
+    if (!DATA_KEYS.includes(key)) badImport(`import document data has unknown field ${key}`, { field: `data.${key}` });
+  }
+  for (const key of DATA_KEYS) {
     if (data[key] !== undefined && !Array.isArray(data[key])) badImport(`import field data.${key} must be an array`, { field: `data.${key}` });
   }
   const lists = data.lists || [];
@@ -307,10 +470,14 @@ function validateDocument(doc) {
   let defaults = 0;
   for (const l of lists) {
     requireRow(l, "lists");
+    for (const key of Object.keys(l)) {
+      if (!LIST_KEYS.includes(key)) badImport(`lists row has unknown field ${key}`, { table: "lists", field: key });
+    }
     validateUlidField(l.id, "lists", "id");
     if (listIds.has(l.id)) badImport(`duplicate list id ${l.id}`, { table: "lists", field: "id" });
     listIds.add(l.id);
     const name = validateName(l.name, "list name");
+    assertNoNul(name, "lists", "name", l.id);
     const ci = nameCi(name);
     if (names.has(ci)) badImport(`duplicate list name ${name}`, { table: "lists", field: "name" });
     names.add(ci);
@@ -326,18 +493,21 @@ function validateDocument(doc) {
   const itemIds = new Set();
   for (const it of items) {
     requireRow(it, "items");
+    for (const key of Object.keys(it)) {
+      if (!ITEM_KEYS.includes(key)) badImport(`items row has unknown field ${key}`, { table: "items", field: key });
+    }
     validateUlidField(it.id, "items", "id");
     if (itemIds.has(it.id)) badImport(`duplicate item id ${it.id}`, { table: "items", field: "id" });
     itemIds.add(it.id);
-    validateName(it.title, "title");
+    assertNoNul(validateName(it.title, "title"), "items", "title", it.id);
     validateUlidField(it.list_id, "items", "list_id");
     if (!listIds.has(it.list_id)) badImport(`item ${it.id} references a list absent from the document`, { table: "items", field: "list_id" });
     if (it.kind !== undefined) validateEnum(it.kind, ["specific", "need"], "kind");
     if (it.status !== undefined) validateEnum(it.status, ["active", "purchased", "archived"], "status");
     if (it.priority !== undefined) validateEnum(it.priority, ["low", "medium", "high"], "priority");
-    if (it.quantity !== undefined) validateQuantity(it.quantity);
+    if (it.quantity !== undefined) it.quantity = validateQuantity(it.quantity);
     for (const f of ["link", "model", "variant", "condition", "category", "recipient", "notes"]) {
-      validateOptTextField(it[f], "items", f);
+      validateOptTextField(it[f], "items", f, it.id);
       it[f] = blankTextToNull(it[f]);
     }
     if (it.shortlisted !== undefined && typeof it.shortlisted !== "boolean" && it.shortlisted !== 0 && it.shortlisted !== 1) {
@@ -347,10 +517,15 @@ function validateDocument(doc) {
     validateAndCanonicalizeTimestamp(it, "items", "updated_at");
     if (it.budget !== null && it.budget !== undefined) {
       if (!isPlainObject(it.budget)) badImport("item budget must be an object or null", { table: "items", field: "budget" });
-      if (!it.budget.amount || !it.budget.currency) badImport("item budget needs amount and currency", { table: "items", field: "budget" });
+      for (const key of Object.keys(it.budget)) {
+        if (!BUDGET_KEYS.includes(key)) badImport(`item budget has unknown field ${key}`, { table: "items", field: "budget" });
+      }
+      if (it.budget.amount === undefined || it.budget.amount === null || it.budget.amount === "" || it.budget.currency === undefined || it.budget.currency === null || it.budget.currency === "") {
+        badImport("item budget needs amount and currency", { table: "items", field: "budget" });
+      }
       validateMoney(it.budget.amount, "budget amount");
       validateCurrency(it.budget.currency, "budget currency");
-      if (it.budget.kind) validateEnum(it.budget.kind, ["firm_max", "target"], "budget kind");
+      if (it.budget.kind !== undefined && it.budget.kind !== null) validateEnum(it.budget.kind, ["firm_max", "target"], "budget kind");
     }
     if (it.purchase !== null && it.purchase !== undefined) {
       if (!isPlainObject(it.purchase)) badImport("item purchase must be an object or null", { table: "items", field: "purchase" });
@@ -359,21 +534,30 @@ function validateDocument(doc) {
       }
       for (const key of Object.keys(it.purchase)) if (!['date','amount','currency','where','order_ref'].includes(key)) badImport('item purchase contains an unsupported field');
       if (it.purchase.order_ref!=null) purchaseRef(it.purchase.order_ref,'purchase.order_ref',500);
-      for (const f of ["date", "amount", "currency", "where"]) validateOptTextField(it.purchase[f], "items", `purchase.${f}`);
-      if (it.purchase.date) validateDate(it.purchase.date, "purchase date");
-      if (it.purchase.amount) validateMoney(it.purchase.amount, "purchase amount");
-      if (it.purchase.currency) validateCurrency(it.purchase.currency, "purchase currency");
-      if (Boolean(it.purchase.amount) !== Boolean(it.purchase.currency) && (it.purchase.amount || it.purchase.currency)) {
+      for (const f of ["date", "amount", "currency", "where"]) validateOptTextField(it.purchase[f], "items", `purchase.${f}`, it.id);
+      if (it.purchase.date !== undefined && it.purchase.date !== null) {
+        it.purchase.date = validateDate(it.purchase.date, "purchase date");
+      }
+      const hasPurchaseAmount = it.purchase.amount !== undefined && it.purchase.amount !== null;
+      const hasPurchaseCurrency = it.purchase.currency !== undefined && it.purchase.currency !== null;
+      if (hasPurchaseAmount !== hasPurchaseCurrency) {
         badImport("purchase amount and currency must be together", { table: "items", field: "purchase" });
       }
+      if (hasPurchaseAmount) it.purchase.amount = validateMoney(it.purchase.amount, "purchase amount");
+      if (hasPurchaseCurrency) it.purchase.currency = validateCurrency(it.purchase.currency, "purchase currency");
+      it.purchase.where = blankTextToNull(it.purchase.where);
     }
     if (it.requirements !== undefined && it.requirements !== null) {
       if (!isPlainObject(it.requirements)) badImport("item requirements must be an object", { table: "items", field: "requirements" });
+      for (const key of Object.keys(it.requirements)) {
+        if (!REQUIREMENTS_KEYS.includes(key)) badImport(`item requirements has unknown field ${key}`, { table: "items", field: "requirements" });
+      }
       for (const k of ["must", "prefer", "avoid"]) {
         if (it.requirements[k] === undefined) continue;
         if (!Array.isArray(it.requirements[k])) badImport(`requirements.${k} must be an array`, { table: "items", field: "requirements" });
         for (const entry of it.requirements[k]) {
           if (typeof entry !== "string") badImport(`requirements.${k} entries must be strings`, { table: "items", field: "requirements" });
+          assertNoNul(entry, "items", `requirements.${k}`, it.id);
         }
       }
     }
@@ -393,11 +577,13 @@ function validateDocument(doc) {
     validateUlidField(r.item_id, "candidate_offers", "item_id");
     if (!itemIds.has(r.item_id)) fail("item_id", "candidate_offers row references an item absent from the document");
     for (const f of ["title", "model", "variant", "notes"]) {
-      validateOptTextField(r[f], "candidate_offers", f);
+      validateOptTextField(r[f], "candidate_offers", f, r.id);
       r[f] = blankTextToNull(r[f]);
     }
     if (typeof r.seller !== "string" || !r.seller.trim()) fail("seller", "candidate_offers.seller must be a non-empty string");
+    assertNoNul(r.seller, "candidate_offers", "seller", r.id);
     if (typeof r.link !== "string" || !r.link.trim()) fail("link", "candidate_offers.link must be a non-empty string");
+    assertNoNul(r.link, "candidate_offers", "link", r.id);
     const checked = canonicalTimestamp(r.checked_at);
     if (checked === null) fail("checked_at", "candidate_offers.checked_at must be a full ISO-8601 instant with a Z or offset suffix");
     r.checked_at = checked;
@@ -412,7 +598,10 @@ function validateDocument(doc) {
     for (const f of ["pros", "cons", "unknowns"]) {
       if (r[f] === undefined) { r[f] = []; continue; }
       if (!Array.isArray(r[f])) fail(f, `candidate_offers.${f} must be an array`);
-      for (const entry of r[f]) if (typeof entry !== "string") fail(f, `candidate_offers.${f} entries must be strings`);
+      for (const entry of r[f]) {
+        if (typeof entry !== "string") fail(f, `candidate_offers.${f} entries must be strings`);
+        assertNoNul(entry, "candidate_offers", f, r.id);
+      }
     }
     if (!Array.isArray(r.evidence) || r.evidence.length < 1) fail("evidence", "candidate_offers.evidence must contain at least one entry");
     for (const ev of r.evidence) {
@@ -421,6 +610,8 @@ function validateDocument(doc) {
       if (typeof ev.label !== "string" || !ev.label.trim() || typeof ev.url !== "string" || !ev.url.trim()) {
         fail("evidence", "candidate_offers.evidence entries need a non-empty label and url");
       }
+      assertNoNul(ev.label, "candidate_offers", "evidence", r.id);
+      assertNoNul(ev.url, "candidate_offers", "evidence", r.id);
     }
     if (r.current_observation_id!=null) validateUlidField(r.current_observation_id,'candidate_offers','current_observation_id');
     if (r.purchase_flow_status!=null) validateEnum(r.purchase_flow_status,['supported','unsupported'],'purchase_flow_status');
@@ -460,7 +651,7 @@ function validateDocument(doc) {
     if (!["offer", "product"].includes(r.scope)) fail("scope", "decisions.scope is not a valid value");
     if (!["accepted", "rejected"].includes(r.decision)) fail("decision", "decisions.decision is not a valid value");
     for (const f of ["model", "variant", "reason"]) {
-      validateOptTextField(r[f], "decisions", f);
+      validateOptTextField(r[f], "decisions", f, r.id);
       r[f] = blankTextToNull(r[f]);
     }
     validateAndCanonicalizeTimestamp(r, "decisions", "created_at");
@@ -468,7 +659,10 @@ function validateDocument(doc) {
       if (!r.candidate_id || !candidatesById.has(r.candidate_id)) fail("candidate_id", "decisions row references a candidate absent from the document");
       if (candidatesById.get(r.candidate_id).item_id !== r.item_id) fail("candidate_id", "decisions candidate belongs to a different item");
     }
-    if (r.scope === "product" && (typeof r.model !== "string" || !r.model.trim())) fail("model", "product decisions require a model");
+    if (r.scope === "product") {
+      if (r.candidate_id !== null && r.candidate_id !== undefined) fail("candidate_id", "product decisions must not reference a candidate");
+      if (typeof r.model !== "string" || !r.model.trim()) fail("model", "product decisions require a model");
+    }
     if (r.decision === "rejected" && (typeof r.reason !== "string" || !r.reason.trim())) fail("reason", "a rejected decision requires a reason");
   }
   // Chosen pointers must agree with the in-document decisions.
@@ -494,6 +688,7 @@ function validateDocument(doc) {
         if (v !== null && v !== undefined && typeof v !== "string" && typeof v !== "number" && typeof v !== "boolean") {
           badImport(`${t}.${key} must be a scalar value`, { table: t, field: key });
         }
+        assertNoNul(v, t, key, r.id);
       }
       validateUlidField(r.id, t, "id");
       if (seen.has(r.id)) badImport(`duplicate ${t} id ${r.id}`, { table: t, field: "id" });
@@ -502,7 +697,7 @@ function validateDocument(doc) {
       validateAndCanonicalizeTimestamp(r, t, "created_at");
       if (RESERVED_COLUMNS[t].includes("updated_at")) validateAndCanonicalizeTimestamp(r, t, "updated_at");
       for (const cf of ["price_currency", "target_currency"]) {
-        if (r[cf] !== null && r[cf] !== undefined) validateCurrency(r[cf], `${t}.${cf}`);
+        if (r[cf] !== null && r[cf] !== undefined) r[cf] = validateCurrency(r[cf], `${t}.${cf}`);
       }
       for (const df of ["checked_at", "expires_at", "placed_at", "next_due_at", "last_checked_at", "last_alert_at"]) {
         if (r[df] === null || r[df] === undefined) continue;
@@ -524,13 +719,19 @@ function validateDocument(doc) {
         badImport("watches.status is not a valid value", { table: t, field: "status" });
       }
       if (t === "watches") {
+        if (r.include_shipping !== null && r.include_shipping !== undefined && ![0, 1, true, false].includes(r.include_shipping)) {
+          badImport("watches.include_shipping must be 0 or 1", { table: t, field: "include_shipping" });
+        }
+        for (const tf of ["model", "variant", "notification_destination"]) {
+          validateOptTextField(r[tf], t, tf, r.id);
+        }
         if (r.frequency !== null && r.frequency !== undefined && !FREQUENCIES.includes(r.frequency)) {
           badImport("watches.frequency is not a valid value", { table: t, field: "frequency" });
         }
         if (r.stop_reason !== null && r.stop_reason !== undefined && !["user", "purchased", "archived"].includes(r.stop_reason)) {
           badImport("watches.stop_reason is not a valid value", { table: t, field: "stop_reason" });
         }
-        if (r.alert_generation !== null && r.alert_generation !== undefined && (!Number.isInteger(r.alert_generation) || r.alert_generation < 0)) {
+        if (r.alert_generation === null || (r.alert_generation !== undefined && (!Number.isSafeInteger(r.alert_generation) || r.alert_generation < 0))) {
           badImport("watches.alert_generation must be a non-negative integer", { table: t, field: "alert_generation" });
         }
         // Lenient legacy encodings only (bare condition / null); malformed
@@ -563,7 +764,9 @@ function validateDocument(doc) {
         if (r.local_entity_type !== null && r.local_entity_type !== undefined && !["list", "item"].includes(r.local_entity_type)) {
           badImport("todero_mappings.local_entity_type is not a valid value", { table: t, field: "local_entity_type" });
         }
-        if (!r.local_id || !r.todero_id) badImport("todero_mappings row is missing local_id or todero_id", { table: t, field: "local_id" });
+        if (typeof r.local_id !== "string" || !r.local_id.trim() || typeof r.todero_id !== "string" || !r.todero_id.trim()) {
+          badImport("todero_mappings row is missing local_id or todero_id", { table: t, field: "local_id" });
+        }
       }
       for (const amountField of ["price_amount", "delivery_amount", "target_amount"]) {
         if (r[amountField] !== null && r[amountField] !== undefined && !isValidMoney(r[amountField])) {
@@ -574,7 +777,9 @@ function validateDocument(doc) {
   }
   // Watch history tables
   const watchIds = new Set((data.watches || []).map((r) => r.id));
-  const tableIds = {};
+  const checkRunWatchById = new Map();
+  const obsWatchById = new Map();
+  const notifWatchById = new Map();
   const jsonArrayOfStrings = (v) => {
     if (typeof v !== "string") return false;
     try { const p = JSON.parse(v); return Array.isArray(p) && p.every((x) => typeof x === "string"); } catch { return false; }
@@ -586,7 +791,6 @@ function validateDocument(doc) {
   for (const t of WATCH_HISTORY_TABLES) {
     const rows = data[t] || [];
     const seen = new Set();
-    tableIds[t] = seen;
     for (const r of rows) {
       requireRow(r, t);
       const fail = (field, msg) => badImport(msg, { table: t, field, ids: r.id ? [r.id] : [] });
@@ -594,6 +798,7 @@ function validateDocument(doc) {
         if (!WATCH_HISTORY_COLUMNS[t].includes(key)) fail(key, `${t} row has unknown field ${key}`);
         const v = r[key];
         if (v !== null && v !== undefined && typeof v !== "string" && typeof v !== "number" && typeof v !== "boolean") fail(key, `${t}.${key} must be a scalar value`);
+        assertNoNul(v, t, key, r.id);
       }
       validateUlidField(r.id, t, "id");
       if (seen.has(r.id)) fail("id", `duplicate ${t} id ${r.id}`);
@@ -601,7 +806,7 @@ function validateDocument(doc) {
       validateAndCanonicalizeTimestamp(r, t, "created_at");
       if (t === "watch_check_runs" || t === "watch_observations") validateAndCanonicalizeTimestamp(r, t, "checked_at");
       if (t === "watch_notifications" && r.delivered_at !== null && r.delivered_at !== undefined) validateAndCanonicalizeTimestamp(r, t, "delivered_at");
-      if ("watch_id" in r || t !== "watch_notification_offers") {
+      if (Object.hasOwn(r, "watch_id") || t !== "watch_notification_offers") {
         if (r.watch_id !== undefined) {
           validateUlidField(r.watch_id, t, "watch_id");
           if (!watchIds.has(r.watch_id)) fail("watch_id", `${t} row references a watch absent from the document`);
@@ -611,33 +816,43 @@ function validateDocument(doc) {
         if (!jsonArrayOfStrings(r.sources_checked)) fail("sources_checked", "watch_check_runs.sources_checked must be a JSON array of strings");
         if (!jsonArrayOfStrings(r.sources_failed)) fail("sources_failed", "watch_check_runs.sources_failed must be a JSON array of strings");
         if (r.all_sources_failed !== undefined && ![0, 1, true, false].includes(r.all_sources_failed)) fail("all_sources_failed", "watch_check_runs.all_sources_failed must be 0 or 1");
+        checkRunWatchById.set(r.id, r.watch_id);
       }
       if (t === "watch_observations") {
         validateUlidField(r.check_run_id, t, "check_run_id");
-        if (!tableIds.watch_check_runs.has(r.check_run_id)) fail("check_run_id", "watch_observations row references a check run absent from the document");
+        if (!checkRunWatchById.has(r.check_run_id)) fail("check_run_id", "watch_observations row references a check run absent from the document");
+        if (checkRunWatchById.get(r.check_run_id) !== r.watch_id) fail("check_run_id", "watch_observations check run belongs to a different watch");
+        for (const tf of ["source", "seller", "link", "model", "variant", "condition"]) validateOptTextField(r[tf], t, tf, r.id);
         if (r.availability !== null && r.availability !== undefined && !["in_stock", "out_of_stock", "preorder", "backorder", "unknown"].includes(r.availability)) fail("availability", "watch_observations.availability is not a valid value");
         if (r.non_match_reason !== null && r.non_match_reason !== undefined && !["model_mismatch", "variant_mismatch", "condition_mismatch", "currency_mismatch", "out_of_stock", "shipping_unknown", "excluded", "above_target"].includes(r.non_match_reason)) fail("non_match_reason", "watch_observations.non_match_reason is not a valid value");
         if (r.matched !== undefined && ![0, 1, true, false].includes(r.matched)) fail("matched", "watch_observations.matched must be 0 or 1");
-        if (r.price_currency !== null && r.price_currency !== undefined) validateCurrency(r.price_currency, "watch_observations.price_currency");
+        if (r.price_currency !== null && r.price_currency !== undefined) r.price_currency = validateCurrency(r.price_currency, "watch_observations.price_currency");
         for (const f of ["price_amount", "delivery_amount", "total_amount", "compared_amount"]) {
           if (r[f] !== null && r[f] !== undefined && !isValidMoney(r[f])) fail(f, `watch_observations.${f} is not a valid amount`);
         }
+        obsWatchById.set(r.id, r.watch_id);
       }
       if (t === "watch_notifications") {
         if (r.check_run_id !== null && r.check_run_id !== undefined) {
           validateUlidField(r.check_run_id, t, "check_run_id");
-          if (!tableIds.watch_check_runs.has(r.check_run_id)) fail("check_run_id", "watch_notifications row references a check run absent from the document");
+          if (!checkRunWatchById.has(r.check_run_id)) fail("check_run_id", "watch_notifications row references a check run absent from the document");
+          if (checkRunWatchById.get(r.check_run_id) !== r.watch_id) fail("check_run_id", "watch_notifications check run belongs to a different watch");
         }
         if (!["alert", "failing", "expired"].includes(r.kind)) fail("kind", "watch_notifications.kind is not a valid value");
         if (!["pending", "delivered", "undelivered", "superseded"].includes(r.status)) fail("status", "watch_notifications.status is not a valid value");
-        if (r.alert_generation !== undefined && (!Number.isInteger(r.alert_generation) || r.alert_generation < 0)) fail("alert_generation", "watch_notifications.alert_generation must be a non-negative integer");
+        if (r.alert_generation === null || (r.alert_generation !== undefined && (!Number.isSafeInteger(r.alert_generation) || r.alert_generation < 0))) fail("alert_generation", "watch_notifications.alert_generation must be a non-negative integer");
         if (!jsonObject(r.payload)) fail("payload", "watch_notifications.payload must be a JSON object string");
+        notifWatchById.set(r.id, r.watch_id);
       }
       if (t === "watch_notification_offers") {
         validateUlidField(r.notification_id, t, "notification_id");
-        if (!tableIds.watch_notifications.has(r.notification_id)) fail("notification_id", "watch_notification_offers row references a notification absent from the document");
+        if (!notifWatchById.has(r.notification_id)) fail("notification_id", "watch_notification_offers row references a notification absent from the document");
         validateUlidField(r.observation_id, t, "observation_id");
-        if (!tableIds.watch_observations.has(r.observation_id)) fail("observation_id", "watch_notification_offers row references an observation absent from the document");
+        if (!obsWatchById.has(r.observation_id)) fail("observation_id", "watch_notification_offers row references an observation absent from the document");
+        if (notifWatchById.get(r.notification_id) !== obsWatchById.get(r.observation_id)) {
+          fail("observation_id", "watch_notification_offers observation belongs to a different watch than its notification");
+        }
+        for (const tf of ["seller", "link", "variant", "condition"]) validateOptTextField(r[tf], t, tf, r.id);
         if (r.compared_amount !== null && r.compared_amount !== undefined && !isValidMoney(r.compared_amount)) fail("compared_amount", "watch_notification_offers.compared_amount is not a valid amount");
       }
     }
@@ -652,17 +867,24 @@ function countRows(db, table) {
 export function importStore(ctx, rawDoc, { hooks = {} } = {}) {
   const db = ctx.db;
   let doc = unwrapDocument(rawDoc);
-  if (doc && (doc.schema_version>CURRENT_SCHEMA_VERSION || doc.format_version>1)) throw new CliError('newer_schema','import document version is newer than supported');
-  // A v1 document migrates first (its raw legacy rows cannot pass the v2
+  validateDocumentEnvelope(doc);
+  // A v1-v4 document migrates first (its raw legacy rows cannot pass the v5
   // validation), then one validation pass governs everything.
-  if (doc && Number.isInteger(doc.schema_version) && doc.schema_version>=1 && doc.schema_version<CURRENT_SCHEMA_VERSION) doc = migrateExportDocument(doc);
+  if (doc.schema_version < CURRENT_SCHEMA_VERSION) doc = migrateExportDocument(doc);
   validateDocument(doc);
   const data = doc.data;
   // Capture placeholder identity (optimistic; authority is the locked re-read).
   let placeholder = null;
   const preLists = db.prepare("SELECT * FROM lists").all();
-  if (preLists.length === 1 && preLists[0].is_default && countRows(db, "items") === 0 && COUNT_TABLES.every((t) => countRows(db, t) === 0)) {
-    placeholder = { id: preLists[0].id, updated_at: preLists[0].updated_at };
+  if (
+    preLists.length === 1
+    && preLists[0].is_default
+    && preLists[0].name_ci === "wants"
+    && countRows(db, "items") === 0
+    && COUNT_TABLES.every((t) => countRows(db, t) === 0)
+    && CHILD_ORPHAN_TABLES.every((t) => countRows(db, t) === 0)
+  ) {
+    placeholder = { id: preLists[0].id, updated_at: preLists[0].updated_at, name_ci: preLists[0].name_ci };
   }
   if (hooks.beforeImportLock) hooks.beforeImportLock();
   try {
@@ -678,8 +900,13 @@ export function importStore(ctx, rawDoc, { hooks = {} } = {}) {
     };
     for (const t of COUNT_TABLES) counts[t] = countRows(db, t);
     const reservedEmpty = COUNT_TABLES.every((t) => counts[t] === 0);
-    const shapeEmpty = nowLists.length === 1 && counts.items === 0 && reservedEmpty && Boolean(nowLists[0].is_default);
-    const identityOk = placeholder && nowLists.length === 1 && nowLists[0].id === placeholder.id && nowLists[0].updated_at === placeholder.updated_at;
+    const childrenEmpty = CHILD_ORPHAN_TABLES.every((t) => countRows(db, t) === 0);
+    const shapeEmpty = nowLists.length === 1 && counts.items === 0 && reservedEmpty && childrenEmpty
+      && Boolean(nowLists[0].is_default) && nowLists[0].name_ci === "wants";
+    const identityOk = placeholder && nowLists.length === 1
+      && nowLists[0].id === placeholder.id
+      && nowLists[0].updated_at === placeholder.updated_at
+      && nowLists[0].name_ci === placeholder.name_ci;
     if (!shapeEmpty || !identityOk) {
       throw new CliError("store_not_empty", "import requires an empty store", { details: counts });
     }
@@ -751,7 +978,7 @@ export function importStore(ctx, rawDoc, { hooks = {} } = {}) {
     }
     for (const t of RESERVED_TABLES) {
       for (const r of data[t] || []) {
-        const cols = RESERVED_COLUMNS[t].filter((c) => c in r);
+        const cols = RESERVED_COLUMNS[t].filter((c) => Object.hasOwn(r, c) && r[c] !== undefined);
         const sql = `INSERT INTO ${t}(${cols.join(",")}) VALUES (${cols.map(() => "?").join(",")})`;
         db.prepare(sql).run(...cols.map((c) => (typeof r[c] === "boolean" ? (r[c] ? 1 : 0) : r[c])));
       }
@@ -759,7 +986,7 @@ export function importStore(ctx, rawDoc, { hooks = {} } = {}) {
     // Dependency order: runs, observations, notifications, offers.
     for (const t of WATCH_HISTORY_TABLES) {
       for (const r of data[t] || []) {
-        const cols = WATCH_HISTORY_COLUMNS[t].filter((c) => c in r);
+        const cols = WATCH_HISTORY_COLUMNS[t].filter((c) => Object.hasOwn(r, c) && r[c] !== undefined);
         const sql = `INSERT INTO ${t}(${cols.join(",")}) VALUES (${cols.map(() => "?").join(",")})`;
         db.prepare(sql).run(...cols.map((c) => (typeof r[c] === "boolean" ? (r[c] ? 1 : 0) : r[c])));
       }
@@ -788,12 +1015,30 @@ export function importStore(ctx, rawDoc, { hooks = {} } = {}) {
     try { db.exec("ROLLBACK"); } catch { /* ignore */ }
     if (e instanceof CliError) throw e;
     const text = `${e.code || ""} ${e.message || ""}`;
-    if ((Number(e.errcode) & 255) === 19 || /SQLITE_CONSTRAINT|CONSTRAINT|no column|has no column|no such column/i.test(text)) {
+    const baseCode = Number(e.errcode) & 255;
+    if (baseCode === 18 || baseCode === 19 || baseCode === 20 || /SQLITE_CONSTRAINT|SQLITE_MISMATCH|SQLITE_TOOBIG|CONSTRAINT|no column|has no column|no such column/i.test(text)) {
       const m = /(?:failed:\s*)([a-z_]+\.[a-z_]+)?/i.exec(e.message || "");
       throw new CliError("invalid_input", `import failed a constraint: ${e.message}`, { details: { constraint: e.message, table: m && m[1] ? m[1].split(".")[0] : undefined } });
     }
     throw mapSqliteError(e, ctx.dbPath) || e;
   }
+}
+
+function isSafeToderoStatePath(env = process.env, home = undefined) {
+  const stateHome = env.XDG_STATE_HOME || path.join(home || env.HOME || os.homedir(), ".local", "state");
+  const appDir = path.join(stateHome, "openclaw-shopping");
+  const toderoDir = path.join(appDir, "todero");
+  for (const dir of [appDir, toderoDir]) {
+    let st;
+    try {
+      st = fs.lstatSync(dir);
+    } catch (e) {
+      if (e.code === "ENOENT") return false;
+      throw e;
+    }
+    if (st.isSymbolicLink() || !st.isDirectory()) return false;
+  }
+  return true;
 }
 
 export async function deleteAll(input, { hooks = {} } = {}) {
@@ -826,6 +1071,10 @@ export async function deleteAll(input, { hooks = {} } = {}) {
     }
     for (const t of targets) {
       try {
+        if (t !== canonical) {
+          const st = fs.lstatSync(t);
+          if (st.isDirectory()) continue;
+        }
         fs.unlinkSync(t);
         removed.push(t);
       } catch (e) {
@@ -834,8 +1083,10 @@ export async function deleteAll(input, { hooks = {} } = {}) {
       }
     }
     try {
-      const toderoRemoved = cleanupToderoStateForStore(canonical, { env, home });
-      removed.push(...toderoRemoved);
+      if (isSafeToderoStatePath(env, home)) {
+        const toderoRemoved = cleanupToderoStateForStore(canonical, { env, home });
+        removed.push(...toderoRemoved);
+      }
     } catch (e) {
       throw new CliError("io_error", `cannot delete Todero state for ${canonical}: ${e.message}`, { details: { removed } });
     }

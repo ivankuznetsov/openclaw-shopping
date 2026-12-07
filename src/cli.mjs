@@ -9,7 +9,7 @@ import { canonicalizeDbPath, resolveDbPath } from "./paths.mjs";
 import { CURRENT_SCHEMA_VERSION } from "./schema.mjs";
 import { ensureSqliteOrReexec, UNAVAILABLE_MESSAGE } from "./sqlite.mjs";
 import { openStore } from "./store.mjs";
-import { deleteAll, exportStore, importStore } from "./transfer.mjs";
+import { deleteAll, exportStore, importStore, readImportText, writeExportFile } from "./transfer.mjs";
 import * as orders from "./orders.mjs";
 import * as watches from "./watches.mjs";
 
@@ -407,12 +407,7 @@ function exportCommand(ctx, { flags }) {
   }
   const doc = exportStore(ctx);
   if (flags.out !== undefined) {
-    try {
-      fs.writeFileSync(flags.out, `${JSON.stringify(doc, null, 2)}\n`, { flag: "wx", mode: 0o600 });
-    } catch (e) {
-      if (e.code === "EEXIST") throw new CliError("output_exists", `output file already exists: ${flags.out}`);
-      throw new CliError("io_error", `cannot write export to ${flags.out}: ${e.message}`);
-    }
+    writeExportFile(flags.out, doc);
     const counts = { lists: doc.data.lists.length, items: doc.data.items.length };
     for (const t of ["candidate_offers", "decisions", "watches", "watch_check_runs", "watch_observations", "watch_notifications", "watch_notification_offers", "order_references", "todero_mappings"]) counts[t] = (doc.data[t] || []).length;
     Object.assign(counts,purchaseCollectionCounts(doc.data));
@@ -427,13 +422,7 @@ function importCommand(ctx, { positionals }) {
   if (typeof source !== "string" || source.trim() === "" || source.includes("\0")) {
     throw new CliError("invalid_input", "import path must be non-empty and without NUL bytes");
   }
-  let text;
-  try {
-    text = source === "-" ? fs.readFileSync(0, "utf8") : fs.readFileSync(source, "utf8");
-  } catch (e) {
-    if (e.code === "ENOENT") throw new CliError("not_found", `import file not found: ${source}`);
-    throw new CliError("io_error", `cannot read import file ${source}: ${e.message}`);
-  }
+  const text = readImportText(source);
   let doc;
   try {
     doc = JSON.parse(text);
