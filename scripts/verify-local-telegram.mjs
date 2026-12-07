@@ -104,13 +104,15 @@ function inspect(db, fixture) {
     if (item.title !== fixture.itemTitle || item.notes !== "blue notebook") return failed("The saved item differs from the requested title or note.");
   } else {
     const details = [item.title, item.model, item.variant, item.notes,
-      ...item.requirements.must, ...item.requirements.prefer].join(" ");
+      ...(item.requirements?.must ?? []), ...(item.requirements?.prefer ?? [])].join(" ");
     if (!/\bnotebook\b/i.test(details) || !/\bnavy\b/i.test(details) || !/\b(?:dotted|dot[- ]grid)\b/i.test(details) ||
         item.budget?.currency !== "GBP" || Number(item.budget.amount) !== 12) {
       return failed("The linked notebook is missing its requested details or £12 budget.");
     }
   }
-  const { reminders } = readRecord(db, ["order", "reminder-list", "--status", "all", "--order", order.id]);
+  const reminderData = readRecord(db, ["order", "reminder-list", "--status", "all", "--order", order.id]);
+  if (!reminderData || !Array.isArray(reminderData.reminders)) return incomplete("Waiting for a reminder on the sample order.");
+  const { reminders } = reminderData;
   if (!reminders.length) return incomplete("Waiting for a reminder on the sample order.");
   if (reminders.length !== 1) return failed("More than one reminder was created for the sample order.");
   const [r] = reminders;

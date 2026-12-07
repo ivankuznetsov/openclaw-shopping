@@ -317,3 +317,119 @@ test("a normal shopping conversation correlates the receipt, linked notebook and
   command(380, ["item", "edit", item.id, "--budget-amount", "5"]);
   assert.equal(check().code, 1);
 });
+
+test("export reader blocks symlinks, FIFOs, type-coercion, overflow timestamps, and formatting bypasses", async () => {
+  const { assessTelegramExport, readTelegramExport } = await import("../scripts/telegram-export-evidence.mjs");
+  const folder = makeTempDir();
+  const baseTime = Date.parse(created) / 1000;
+  const realFile = path.join(folder, "real.json");
+  const validChat = {
+    id: Number(botId), name: privateLabel, type: "bot_chat",
+    messages: [{ id: 1, type: "message", from_id: "user" + botId, date_unixtime: String(baseTime), text: "ok" }],
+  };
+  fs.writeFileSync(realFile, JSON.stringify(validChat));
+
+  // Symlink must be refused without leaking target path.
+  const linkFile = path.join(folder, "symlink.json");
+  fs.symlinkSync(realFile, linkFile);
+  assert.throws(() => readTelegramExport(linkFile, botId), /Cannot read this Telegram JSON file/);
+
+  // FIFO (named pipe) must fail immediately rather than hanging openSync().
+  if (process.platform !== "win32") {
+    const fifo = path.join(folder, "export.fifo");
+    const mk = spawnSync("mkfifo", [fifo], { encoding: "utf8" });
+    if (mk.status === 0) {
+      assert.throws(() => readTelegramExport(fifo, botId), /Cannot read this Telegram JSON file/);
+    }
+  }
+
+  // Non-string botId is rejected.
+  assert.throws(() => readTelegramExport(realFile, Number(botId)), /numeric Telegram bot ID/);
+
+  // Malformed metadata and JS type-coercion payloads must be rejected.
+  const badChats = [
+    { ...validChat, messages: [{ id: 1, type: "message", from_id: ["user" + botId], date_unixtime: String(baseTime), text: "x" }] },
+    { ...validChat, messages: [{ id: 1, type: "message", from_id: "user" + botId, date_unixtime: [String(baseTime)], text: "x" }] },
+    { ...validChat, messages: [{ id: 1, type: "message", from_id: "user" + botId, date_unixtime: String(Number.MAX_SAFE_INTEGER), text: "x" }] },
+    { ...validChat, messages: [{ id: 1, type: "message", from_id: "user" + botId, date_unixtime: String(baseTime), edited_unixtime: "0x" + (baseTime + 5).toString(16), text: "x" }] },
+    { ...validChat, messages: [{ id: 1, type: "message", from_id: "user" + botId, date_unixtime: String(baseTime), edited_unixtime: ` ${baseTime + 5} `, text: "x" }] },
+    { ...validChat, messages: [{ id: 1, type: "message", from_id: "user" + botId, date_unixtime: String(baseTime), text: "x", reply_to_message_id: "1" }] },
+    { ...validChat, messages: [{ id: 1, type: "message", from_id: "user" + botId, date_unixtime: String(baseTime), text: "x", reply_to_message_id: -5 }] },
+    { ...validChat, messages: [{ id: 1, type: "message", from_id: "user" + botId, date_unixtime: String(baseTime), text: "x", reply_to_peer_id: 123 }] },
+    { ...validChat, messages: [{ id: 1, type: "message", from_id: "user" + botId, date_unixtime: String(baseTime), text: [{ text: "missing type" }] }] },
+    { ...validChat, messages: [{ id: 1, type: "message", from_id: "user" + botId, date_unixtime: String(baseTime), text: "ok", text_entities: "not-an-array" }] },
+  ];
+  for (const chat of badChats) {
+    const f = path.join(folder, "bad.json");
+    fs.writeFileSync(f, JSON.stringify(chat));
+    assert.throws(() => readTelegramExport(f, botId));
+  }
+
+  // Strikethrough in text array and blockquote/strikethrough in text_entities mark messages non-original.
+  const formattedChat = {
+    ...validChat,
+    messages: [
+      { id: 1, type: "message", from_id: "user" + botId, date_unixtime: String(baseTime), text: [{ type: "strikethrough", text: "Saved notebook" }] },
+      { id: 2, type: "message", from_id: "user" + botId, date_unixtime: String(baseTime + 1), text: "Saved notebook", text_entities: [{ type: "blockquote", text: "Saved notebook" }] },
+      { id: 3, type: "message", from_id: "user" + botId, date_unixtime: String(baseTime + 2), text: "Saved notebook", text_entities: [{ type: "strikethrough", text: "Saved notebook" }] },
+    ],
+  };
+  const fmtFile = path.join(folder, "formatted.json");
+  fs.writeFileSync(fmtFile, JSON.stringify(formattedChat));
+  assert.deepEqual(readTelegramExport(fmtFile, botId).map(m => m.original), [false, false, false]);
+
+  // Multi-sender export fails immediately even when the save prompt is absent.
+  const fixture = invoke(["plan", "--run", run, "--receipt", "PC-48271"]).data;
+  const multiChat = {
+    ...validChat,
+    messages: [
+      { id: 1, type: "message", from_id: "user11111", date_unixtime: String(baseTime), text: "hello" },
+      { id: 2, type: "message", from_id: "user22222", date_unixtime: String(baseTime + 1), text: "world" },
+    ],
+  };
+  const multiFile = path.join(folder, "multi.json");
+  fs.writeFileSync(multiFile, JSON.stringify(multiChat));
+  assert.equal(assessTelegramExport(readTelegramExport(multiFile, botId), botId, fixture).status, "failed");
+
+  // Natural recall rejects decimal-prefix and comma-grouped wrong amounts, while DST wall-clock shifts stay valid via date_unixtime.
+  const dstStart = Date.parse("2026-10-25T00:58:00.000Z") / 1000; // UK autumn DST fallback boundary
+  const atDst = sec => new Date((dstStart + sec) * 1000).toISOString();
+  const row = (id, actor, sec, text, fields) => ({
+    id, type: "message", from_id: "user" + actor,
+    date: sec >= 120 ? "2026-10-25T01:00:00" : "2026-10-25T01:59:00", // local wall-clock jumps backward across DST!
+    date_unixtime: String(dstStart + sec), text, ...fields,
+  });
+  const reminder = `Return deadline reminder: Little notebook from Paper Corner (order ${fixture.orderRef})`;
+  const buildNatural = recallText => {
+    const f = path.join(folder, "dst.json");
+    fs.writeFileSync(f, JSON.stringify({
+      id: Number(botId), name: privateLabel, type: "personal_chat",
+      messages: [
+        row(10, ownerId, 0, fixture.prompts[0]),
+        row(11, botId, 2, "Saved to your wishlist: a navy dotted notebook, £12."),
+        row(12, ownerId, 5, fixture.prompts[1]),
+        row(13, botId, 7, recallText),
+        row(16, ownerId, 14, fixture.prompts[2]),
+        row(17, botId, 17, `I'll remind you in five minutes for Paper Corner ${fixture.orderRef}.`),
+        row(18, botId, 316, reminder),
+        row(19, ownerId, 376, fixture.windowMarker, { reply_to_message_id: 18 }), // exact 60s observation boundary
+      ],
+    }));
+    return assessTelegramExport(readTelegramExport(f, botId), botId, fixture, atDst(316), reminder, {
+      item: atDst(1), order: atDst(15), reminder: atDst(15),
+    });
+  };
+  assert.equal(buildNatural("You said £12.00.").status, "passed");
+  assert.equal(buildNatural("You said twelve pounds.").status, "passed");
+  for (const bogus of [
+    "You said 99.12 pounds.",
+    "You said 100.12 GBP.",
+    "You said 1,12 pounds.",
+    "You said £12 or 1,200 pounds.",
+    "You said £12.50.",
+  ]) {
+    const res = buildNatural(bogus);
+    assert.equal(res.recallReplyCorrect, false, `Expected rejection for ${bogus}`);
+    assert.equal(res.status, "incomplete");
+  }
+});
