@@ -31,6 +31,12 @@ what it returns:
   requirements or budget last changed. Surface them as a question
   ("you rejected X for Y before the budget changed — is it still
   out?") rather than silently keeping or dropping them.
+- `purchase`: check `buy_suggestion_allowed`, `open_attempt`, and
+  `confirmed_references`. When `buy_suggestion_allowed` is `false`
+  (the item is archived/purchased, has an open or unresolved purchase
+  attempt, or has a confirmed provider order), do not suggest buying
+  again — surface the purchase state and any `open_attempt.warning`
+  first (`purchase.md`).
 
 ## 3. Ask only what blocks a meaningful search
 
@@ -79,7 +85,11 @@ Record each presented candidate with `wants candidate add` (see
   Never label an older search result with the current time.
 - Copy links and identifiers exactly as the source returned them,
   including query parameters. Keep each evidence entry tied to the
-  exact variant it supports.
+  exact variant it supports. Rotating Shop attribution parameters
+  (`_gsid`, `utm_source`, `utm_medium`, `utm_campaign`) on variant
+  URLs are ignored when matching candidate identity on re-record, so
+  always pass the fresh verbatim URL without stripping parameters by
+  hand.
 - Record price and delivery exactly as returned. Unknown delivery is
   omitted entirely — never record it as 0. Never invent a price,
   delivery cost, stock state, or arrival claim; shipping eligibility
@@ -109,14 +119,21 @@ Present offers only from `wants candidate compare <item-ref>` output:
   fit), and phrase any superlative strictly as the best offer found
   among the sources checked, naming those sources. Never claim an
   offer is the best or lowest beyond the sources checked.
+- Check `purchase.buy_suggestion_allowed` before presenting offers:
+  when `false` (inactive/purchased item, open/unresolved attempt, or
+  confirmed order), `compare` intentionally returns empty `groups` to
+  suppress buy suggestions — relay the `purchase` state and any
+  warning instead of treating empty `groups` as missing research.
 - Relay each candidate's `violations` and `warnings` and its material
   unknowns. Candidates over a firm-maximum budget and currently
   rejected ones appear under `excluded` with reasons — mention them
   only as excluded, never as live options.
 - A `must_unconfirmed` warning means the CLI's text match did not find
-  the must-have in the candidate text. Judge it against the evidence
-  you actually read and say what remains unverified; do not present
-  the text match as a verdict either way.
+  the must-have in the candidate's descriptive or positive fields
+  (entries in `--con` and `--unknown` do not confirm a must-have, and
+  `--unknown` entries do not trigger `avoid_match`). Judge it against
+  the evidence you actually read and say what remains unverified; do
+  not present the text match as a verdict either way.
 
 ### Product cards in conversation
 
