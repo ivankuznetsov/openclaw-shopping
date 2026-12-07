@@ -70,6 +70,14 @@ test("single-chat receipt checks the real card independently of its transport re
     chat => { chat.messages[3].text = card.message + " Already purchased."; },
     chat => { chat.messages[3].photo_file_size = 0; },
     chat => { chat.messages[3].date_unixtime = String(start + 1850); },
+    // Third sender outside the 30-minute window must still fail single-chat exclusivity.
+    chat => { chat.messages.unshift({ type: "message", id: 0, from_id: "user999999", date_unixtime: String(start - 60), text: "intruder" }); chat.messages.forEach((m, i) => { m.id = i + 1; }); },
+    chat => { chat.messages.push({ type: "message", id: 99, from_id: "user999999", date_unixtime: String(start + 3600), text: "intruder later" }); },
+    // Coerced array photo_id and malformed 1D inline_bot_buttons must be rejected.
+    chat => { chat.messages[1].rich_message.blocks[1].photo_id = ["22"]; },
+    chat => { chat.messages[3].inline_bot_buttons = chat.messages[3].inline_bot_buttons[0]; },
+    // Invalid 1-decimal GBP price cannot pass as priced.
+    chat => { chat.messages[1].rich_message.blocks[0].text.text.text = "Wirebound A6 · £3.5"; },
   ]) {
     const chat = receipt();
     corrupt(chat);
@@ -77,6 +85,7 @@ test("single-chat receipt checks the real card independently of its transport re
   }
   assert.throws(() => check(receipt(), "2026-11-29T12:00:01Z"), /request/);
   assert.throws(() => check(receipt(), "2026-11-29"), /inclusive UTC/);
+  assert.throws(() => check(receipt(), "1969-12-31T23:59:59Z"), /inclusive UTC/);
 });
 
 test("verify-product-cards CLI handles missing build dir and blank option values without stack traces", t => {

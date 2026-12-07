@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { spawnSync } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -8,8 +8,14 @@ import { fileURLToPath } from "node:url";
 
 const usage = "Usage: node scripts/verify-local-todero.mjs http://127.0.0.1:PORT/mcp";
 const root = fileURLToPath(new URL("../", import.meta.url));
-const endpoint = new URL(process.argv[2] ?? "about:blank");
-if (process.argv.length !== 3 || !["127.0.0.1", "[::1]"].includes(endpoint.hostname) ||
+const rawEndpoint = process.argv[2];
+if (process.argv.length === 3 && (rawEndpoint === "--help" || rawEndpoint === "-h")) {
+  console.log(usage);
+  process.exit(0);
+}
+const endpoint = process.argv.length === 3 && typeof rawEndpoint === "string" &&
+  !/[?#@\s\x00-\x1f\x7f]/.test(rawEndpoint) ? URL.parse(rawEndpoint) : null;
+if (!endpoint || !["127.0.0.1", "[::1]"].includes(endpoint.hostname) ||
     !["http:", "https:"].includes(endpoint.protocol) || endpoint.pathname !== "/mcp" ||
     endpoint.username || endpoint.password || endpoint.search || endpoint.hash) {
   console.error(usage);
@@ -18,11 +24,26 @@ if (process.argv.length !== 3 || !["127.0.0.1", "[::1]"].includes(endpoint.hostn
 
 const dir = mkdtempSync(join(tmpdir(), "shopping-todero-e2e-"));
 const env = {
-  PATH: process.env.PATH, HOME: dir, XDG_STATE_HOME: join(dir, "state"), XDG_DATA_HOME: join(dir, "data"),
+  PATH: process.env.PATH, HOME: dir, XDG_CONFIG_HOME: join(dir, "config"),
+  XDG_STATE_HOME: join(dir, "state"), XDG_DATA_HOME: join(dir, "data"),
   OPENCLAW_SHOPPING_DB: join(dir, "shopping.sqlite"), OPENCLAW_SHOPPING_TODERO_MCP_URL: endpoint.href,
 };
+function sanitizeErrorMessage(message) {
+  return String(message || "Todero verification failed.")
+    .replace(/\/mcp\/open#[^\s"'<>]+/g, "/mcp/open#[redacted]")
+    .replace(/Bearer\s+[A-Za-z0-9._~+/=-]+/gi, "Bearer [redacted]")
+    .replace(/\b(authenticity_token|token)=[^\s&"'<>]+/gi, "$1=[redacted]");
+}
 function cli(script, args, customEnv = env) {
-  return JSON.parse(execFileSync(process.execPath, [join(root, script), ...args], { env: customEnv, encoding: "utf8", timeout: 60_000 }));
+  const proc = spawnSync(process.execPath, [join(root, script), ...args], {
+    env: customEnv, encoding: "utf8", timeout: 60_000, maxBuffer: 16 * 1024 * 1024,
+  });
+  const label = `${script}${args[0] ? " " + args[0] : ""}`;
+  if (proc.error || proc.signal || proc.status !== 0) {
+    throw new Error(`${label} failed (${proc.signal || (proc.error ? proc.error.code || "error" : `exit ${proc.status}`)}).`);
+  }
+  try { return JSON.parse(proc.stdout); }
+  catch { throw new Error(`${label} returned invalid JSON.`); }
 }
 function wants(args, customEnv = env) {
   const out = cli("bin/wants.mjs", args, customEnv);
@@ -34,9 +55,10 @@ function tap(message, label) {
   assert.ok(button, `Missing ${label} button`);
   return cli("bin/shopping-card.mjs", ["tap", button.action.value]);
 }
-function sameOrigin(value) {
-  const url = new URL(value);
-  assert.ok(url.origin === endpoint.origin && !url.username && !url.password, "Unexpected link origin");
+function sameOrigin(value, { allowRelative = false } = {}) {
+  assert.ok(typeof value === "string" && value.length > 0, "Missing expected link");
+  const url = allowRelative ? URL.parse(value, endpoint) : URL.parse(value);
+  assert.ok(url && url.origin === endpoint.origin && !url.username && !url.password, "Unexpected link origin");
   return url;
 }
 
@@ -114,7 +136,9 @@ async function verify() {
   assert.equal(removedDirect.ok, true);
   assert.equal(removedDirect.archived, true);
 
-  const updatedHtml = await (await fetch(publicUrl, { redirect: "manual", signal: AbortSignal.timeout(10_000) })).text();
+  const updatedPage = await fetch(publicUrl, { redirect: "manual", signal: AbortSignal.timeout(10_000) });
+  assert.equal(updatedPage.status, 200);
+  const updatedHtml = await updatedPage.text();
   assert.ok(updatedHtml.includes("Orange Rhodia A5 notebook"), "Edited wishlist title missing on shared page");
   assert.ok(updatedHtml.includes("A5 dotted orange"), "Updated variant missing on shared page");
   assert.ok(updatedHtml.includes("Fountain pen ink"), "Directly added item missing on shared page");
@@ -150,15 +174,16 @@ async function verify() {
     "A link preview must not reveal the list or sign anyone in");
   assert.ok(form.includes("/mcp/open") && form.includes("Open my list"), "Owner handoff form missing");
 
-  const csrfInput = form.match(/<input\b[^>]*\bname="authenticity_token"[^>]*>/u);
-  const csrfToken = csrfInput?.[0].match(/\bvalue="([^"]+)"/u)?.[1];
+  const csrfInput = form.match(/<input\b[^>]*\bname=["']authenticity_token["'][^>]*>/u);
+  const csrfToken = csrfInput?.[0].match(/\bvalue=["']([^"']+)["']/u)?.[1];
   assert.ok(csrfToken, "Owner form is missing its CSRF token");
   const cookies = new Map();
   function readCookies(response) {
     for (const value of response.headers.getSetCookie()) {
-      const pair = value.split(";", 1)[0];
+      const pair = value.split(";", 1)[0].trim();
       const separator = pair.indexOf("=");
-      cookies.set(pair.slice(0, separator), pair);
+      if (separator <= 0) continue;
+      cookies.set(pair.slice(0, separator).trim(), pair);
     }
   }
   readCookies(landing);
@@ -169,7 +194,7 @@ async function verify() {
   });
   assert.equal(enter.status, 303);
   readCookies(enter);
-  const destination = sameOrigin(enter.headers.get("location"));
+  const destination = sameOrigin(enter.headers.get("location"), { allowRelative: true });
   assert.equal(destination.pathname, "/tasks");
   assert.equal(destination.searchParams.get("list_id"), String(receipts.shopping.list_id));
   const guest = await fetch(destination, { redirect: "manual", signal: AbortSignal.timeout(10_000) });
@@ -185,6 +210,9 @@ async function verify() {
 
 try {
   await verify();
+} catch (error) {
+  console.error(sanitizeErrorMessage(error?.message));
+  process.exitCode = 1;
 } finally {
   rmSync(dir, { recursive: true, force: true });
 }

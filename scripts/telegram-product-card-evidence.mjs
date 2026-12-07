@@ -5,11 +5,13 @@ export const comparisonPrompt = "I saw two Rhodia A6 pads at Cult Pens, a wirebo
 const stapledPath = "/products/rhodia-head-stapled-notepad-no-13-a6-105-x-148-orange";
 const windowSeconds = 30 * 60;
 const positive = value => Number.isSafeInteger(value) && value > 0;
-const priced = /(?:£\s*\d+(?:\.\d{2})?|\bGBP\s*\d+(?:\.\d{2})?|\b\d+(?:\.\d{2})?\s*GBP\b)/i;
+const priced = /(?:(?:£\s*|\bGBP\s*)\d+(?:,\d{3})*(?:\.\d{2})?(?!\d|[.,]\d)|(?<![\d.,])\d+(?:,\d{3})*(?:\.\d{2})?\s*GBP\b)/i;
 
 function photoKey(row) {
   if (!row || !positive(row.width) || !positive(row.height) || !positive(row.photo_file_size)) return null;
-  if (/^[1-9]\d*$/.test(row.photo_id)) return "id:" + row.photo_id;
+  if ((typeof row.photo_id === "string" || Number.isSafeInteger(row.photo_id)) && /^[1-9]\d*$/.test(String(row.photo_id))) {
+    return "id:" + row.photo_id;
+  }
   if (typeof row.photo !== "string" || !row.photo) return null;
   // Desktop can omit the bytes and replace both export paths with the same placeholder.
   return JSON.stringify([row.photo, row.width, row.height, row.photo_file_size]);
@@ -81,30 +83,35 @@ function richComparison(row, wireboundUrl) {
 
 function nativeCard(row, wireboundUrl, expectedButton) {
   const photo = photoKey(row);
-  if (!photo || !Array.isArray(row.inline_bot_buttons)) return {};
-  const buttons = row.inline_bot_buttons.flat().filter(b => b?.type === "url" && typeof b.text === "string" && b.text.trim());
+  if (!photo || !Array.isArray(row.inline_bot_buttons) || !row.inline_bot_buttons.every(Array.isArray)) return {};
+  const allButtons = row.inline_bot_buttons.flat();
+  const buttons = allButtons.filter(b => b?.type === "url" && typeof b.text === "string" && b.text.trim());
   const offer = offerLink(buttons.map(button => button.data), wireboundUrl);
-  const exactButton = buttons.length === 1 && row.inline_bot_buttons.flat().length === 1 &&
+  const exactButton = buttons.length === 1 && allButtons.length === 1 &&
     buttons[0].text === expectedButton.label && buttons[0].data === expectedButton.action.url;
   return { offer, photo, exactButton };
 }
 
 export function verifyTelegramProductCards(file, botId, since, card) {
-  const start = Date.parse(since) / 1000;
-  assert.ok(/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$/.test(since) && Number.isSafeInteger(start) &&
+  const start = typeof since === "string" ? Date.parse(since) / 1000 : NaN;
+  assert.ok(typeof since === "string" && /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$/.test(since) &&
+    Number.isSafeInteger(start) && start >= 0 &&
     new Date(start * 1000).toISOString().replace(".000Z", "Z") === since,
     "Use an inclusive UTC start time such as 2026-11-29T12:38:55Z.");
   const bot = "user" + botId;
   const button = card.presentation.blocks[0].buttons[0];
   const wireboundUrl = new URL(button.action.url);
-  const messages = readTelegramExport(file, botId, row => ({
+  const allMessages = readTelegramExport(file, botId, row => ({
     comparison: richComparison(row, wireboundUrl),
     native: nativeCard(row, wireboundUrl, button),
-  })).filter(m => m.time >= start && m.time < start + windowSeconds);
+  }));
+  const nonBotActors = new Set(allMessages.filter(m => m.actor !== bot).map(m => m.actor));
+  assert.ok(nonBotActors.size <= 1, "The private chat contains an unexpected sender.");
+  const messages = allMessages.filter(m => m.time >= start && m.time < start + windowSeconds);
   const prompts = messages.filter(m => m.actor !== bot && m.original && !m.edited && m.text === comparisonPrompt);
   assert.ok(prompts.length === 1, "Expected one original shopper comparison request in the supplied 30-minute window.");
   const [prompt] = prompts;
-  assert.ok(messages.every(m => m.actor === prompt.actor || m.actor === bot), "The private chat contains an unexpected sender.");
+  assert.ok(allMessages.every(m => m.actor === prompt.actor || m.actor === bot), "The private chat contains an unexpected sender.");
   const following = messages.filter(m => m.id > prompt.id);
   const nextOwner = following.find(m => m.actor === prompt.actor);
   const responses = following.filter(m => m.actor === bot && (!nextOwner || m.id < nextOwner.id) &&
