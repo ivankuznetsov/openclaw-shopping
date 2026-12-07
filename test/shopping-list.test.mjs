@@ -97,3 +97,61 @@ test("multipage Telegram delivery returns partial outcome and non-zero exit when
   assert.ok(out.unsent >= 0);
   assert.equal(out.receipts.length, 2);
 });
+
+test("shopping-list validates list names, handles overlong titles without empty/overflow pages, redacts tricky URLs, and propagates --db", t => {
+  // List-name canonicalization and rejection of unknown/non-string lists
+  const lowerWish = listMessages("wishlist", ["Notebook"], false);
+  assert.deepEqual(buttons(lowerWish[0]).map(b => b.label), ["Share", "Share to Todero"]);
+  assert.deepEqual(readTap(buttons(lowerWish[0])[0].action.value), { action: "share", list: "Wishlist" });
+  assert.throws(() => listMessages("Groceries", ["Milk"], false), err => err.code === "invalid_input");
+  assert.throws(() => saveConfirmation(123, true), err => err.code === "invalid_input");
+  assert.throws(() => saveConfirmation({}, true), err => err.code === "invalid_input");
+
+  // Overlong single titles never produce an empty page 1 or exceed Telegram's 4096-char limit
+  for (const huge of ["A".repeat(4500), "🎉".repeat(2500)]) {
+    const pages = listMessages("Wishlist", [huge], false);
+    assert.ok(pages.length >= 2);
+    assert.ok(pages[0].message.includes("\n• "));
+    assert.ok(pages.every(p => p.message.length <= 3900 && p.message.isWellFormed()));
+    assert.equal(pages.filter(p => p.presentation).length, 1);
+  }
+
+  // shareTitle redacts port URLs, IPv4 URLs, protocol-relative, underscore-prefixed, mailto/tel, control/bidi chars
+  for (const [raw, expected] of [
+    ["Gift_https://checkout.example/secret", "My wishlist\n• Gift_[link omitted]"],
+    ["Gift checkout.example.com:8443/cart/secret", "My wishlist\n• Gift [link omitted]"],
+    ["Gift 127.0.0.1/cart/secret", "My wishlist\n• Gift [link omitted]"],
+    ["Gift //checkout.example.com/tok", "My wishlist\n• Gift [link omitted]"],
+    ["Gift mailto:secret@example.com", "My wishlist\n• Gift [link omitted]"],
+    ["Gift [click](https://checkout.example.com/tok)", "My wishlist\n• Gift [click]([link omitted])"],
+    ["Gift\x00\x1b[31m\u202eabc", "My wishlist\n• Gift abc"],
+    ["Rhodia A6 (105 x 148) 1.8 oz Ratio 16:9", "My wishlist\n• Rhodia A6 (105 x 148) 1.8 oz Ratio 16:9"],
+  ]) {
+    assert.deepEqual(listMessages("Wishlist", [raw], true), [{ message: expected }]);
+  }
+
+  // CLI --db propagation and safe error handling on empty --db or bad saved stdin
+  const dir = mkdtempSync(join(tmpdir(), "shopping-list-db-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const db = join(dir, "isolated.sqlite");
+  assert.equal(runCli(["card", "save", "Pocket pad", "--link", "https://pens.example/p?variant=1", "--list", "wishlist"], { db }).status, 0);
+  const cli = fileURLToPath(new URL("../scripts/shopping-list.mjs", import.meta.url));
+  const envWithoutDb = { ...process.env };
+  delete envWithoutDb.OPENCLAW_SHOPPING_DB;
+  const viewRes = spawnSync(process.execPath, [cli, "view", "wishlist", "--db", db], { encoding: "utf8", env: envWithoutDb });
+  assert.equal(viewRes.status, 0, viewRes.stderr);
+  assert.equal(JSON.parse(viewRes.stdout).messages[0].message, "Your wishlist\n• Pocket pad");
+  const shareRes = spawnSync(process.execPath, [cli, "share", "wishlist", "--db", db], { encoding: "utf8", env: envWithoutDb });
+  assert.equal(shareRes.status, 0, shareRes.stderr);
+  assert.equal(JSON.parse(shareRes.stdout).messages[0].message, "My wishlist\n• Pocket pad");
+  const emptyDb = spawnSync(process.execPath, [cli, "view", "wishlist", "--db", ""], { encoding: "utf8", env: envWithoutDb });
+  assert.equal(emptyDb.status, 2);
+  const badSaved = spawnSync(process.execPath, [cli, "saved"], { input: "", encoding: "utf8", env: envWithoutDb });
+  assert.equal(badSaved.status, 2);
+  const badListName = spawnSync(process.execPath, [cli, "saved"], {
+    input: JSON.stringify({ ok: true, data: { item: { list_name: 123 }, created: true } }),
+    encoding: "utf8",
+    env: envWithoutDb,
+  });
+  assert.equal(badListName.status, 2);
+});
