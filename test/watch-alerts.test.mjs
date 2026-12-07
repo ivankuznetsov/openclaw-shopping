@@ -310,3 +310,131 @@ test("default sources snapshot: verbatim include string alerts, paraphrase is ex
   d = rec(at, w, verbatim, day(3));
   assert.ok(d.notification, "verbatim source name alerts");
 });
+
+test("0.00 delivered offer stays silent on repeat; same-run above_target does not trigger rise-and-return", () => {
+  const { at, w } = setup();
+  // Zero-price offer must not re-alert on every subsequent check
+  let d = atPrice(at, w, "0.00", day(1));
+  assert.ok(d.notification);
+  assert.equal(confirm(at, d.notification.id, day(1)).status, 0);
+  d = atPrice(at, w, "0.00", day(2));
+  assert.equal(d.notification, null, "0.00 offer stays silent after delivery");
+
+  // Same-run above_target on another source must NOT count as a prior rise
+  const s2 = setup();
+  let d2 = atPrice(s2.at, s2.w, "120.00", day(1));
+  assert.equal(confirm(s2.at, d2.notification.id, day(1)).status, 0);
+  const sameRun = JSON.stringify({
+    format: "openclaw-shopping-check", format_version: 1,
+    sources: [
+      { source: "shop", outcome: "ok", offers: [offer({ price_amount: "120.00", delivery_amount: "0.00" })] },
+      { source: "other", outcome: "ok", offers: [offer({ price_amount: "125.00", delivery_amount: "0.00" })] },
+    ],
+  });
+  d2 = rec(s2.at, s2.w, sameRun, day(2));
+  assert.equal(d2.notification, null, "same-run above_target must not re-alert");
+});
+
+test("same-timestamp multi-process checks preserve insertion order for rise-and-return and failing streak", () => {
+  for (let trial = 0; trial < 5; trial++) {
+    const { at, w } = setup();
+    // All checks executed with identical OPENCLAW_SHOPPING_NOW across separate CLI processes
+    const d1 = atPrice(at, w, "120.00", T0);
+    assert.ok(d1.notification);
+    assert.equal(confirm(at, d1.notification.id, T0).status, 0);
+    // Rise then return at identical timestamp
+    assert.equal(atPrice(at, w, "125.00", T0).notification, null);
+    const d3 = atPrice(at, w, "120.00", T0);
+    assert.ok(d3.notification, `trial ${trial}: rise-and-return must fire at identical timestamp`);
+    assert.equal(confirm(at, d3.notification.id, T0).status, 0);
+    // 3 consecutive full failures at identical timestamp must queue exactly 1 failing notice
+    const failDoc = JSON.stringify({ format: "openclaw-shopping-check", format_version: 1, sources: [{ source: "shop", outcome: "failed", offers: [] }] });
+    rec(at, w, failDoc, T0);
+    rec(at, w, failDoc, T0);
+    const df3 = rec(at, w, failDoc, T0);
+    assert.equal(df3.notification?.kind, "failing", `trial ${trial}: 3rd failure at identical timestamp must queue failing notice`);
+    assert.equal(rec(at, w, failDoc, T0).notification, null, `trial ${trial}: 4th failure must not duplicate`);
+  }
+});
+
+test("multi-hop carried-only alert keeps true origin run attribution; multi-run carried excludes succeeded sources from failed", () => {
+  const { at, w } = setup();
+  // Day 1: "other" succeeds with ShopB @ 119.00
+  const d1 = rec(at, w, JSON.stringify({
+    format: "openclaw-shopping-check", format_version: 1,
+    sources: [{ source: "other", outcome: "ok", offers: [offer({ seller: "ShopB", link: "https://example.invalid/b", price_amount: "119.00", delivery_amount: "0.00" })] }],
+  }), day(1));
+  const origText = d1.notification.payload.text;
+  // Day 2: "other" fails, "shop" succeeds with ShopA @ 120.00 -> combined alert
+  rec(at, w, JSON.stringify({
+    format: "openclaw-shopping-check", format_version: 1,
+    sources: [
+      { source: "shop", outcome: "ok", offers: [offer({ price_amount: "120.00", delivery_amount: "0.00" })] },
+      { source: "other", outcome: "failed", offers: [] },
+    ],
+  }), day(2));
+  // Day 3: "shop" invalidates ShopA (130), "other" fails -> carried-only ShopB must revert to Day 1's attribution
+  const d3 = rec(at, w, JSON.stringify({
+    format: "openclaw-shopping-check", format_version: 1,
+    sources: [
+      { source: "shop", outcome: "ok", offers: [offer({ price_amount: "130.00", delivery_amount: "0.00" })] },
+      { source: "other", outcome: "failed", offers: [] },
+    ],
+  }), day(3));
+  assert.ok(d3.notification);
+  assert.equal(d3.notification.payload.checked_at, day(1));
+  assert.deepEqual(d3.notification.payload.sources_checked, ["other"]);
+  assert.deepEqual(d3.notification.payload.sources_failed, []);
+  assert.equal(d3.notification.payload.text, origText);
+
+  // Two carried offers from two distinct origin runs where s1 succeeded in run 1 and s2 in run 2, while s3 failed in both
+  const s2 = setup();
+  rec(s2.at, s2.w, JSON.stringify({
+    format: "openclaw-shopping-check", format_version: 1,
+    sources: [
+      { source: "s1", outcome: "ok", offers: [offer({ seller: "ShopA", link: "https://example.invalid/a", price_amount: "119.00", delivery_amount: "0.00" })] },
+      { source: "s2", outcome: "failed", offers: [] },
+      { source: "s3", outcome: "failed", offers: [] },
+    ],
+  }), day(1));
+  rec(s2.at, s2.w, JSON.stringify({
+    format: "openclaw-shopping-check", format_version: 1,
+    sources: [
+      { source: "s1", outcome: "failed", offers: [] },
+      { source: "s2", outcome: "ok", offers: [offer({ seller: "ShopB", link: "https://example.invalid/b", price_amount: "118.00", delivery_amount: "0.00" })] },
+      { source: "s3", outcome: "failed", offers: [] },
+    ],
+  }), day(2));
+  const bothCarried = rec(s2.at, s2.w, JSON.stringify({
+    format: "openclaw-shopping-check", format_version: 1,
+    sources: [
+      { source: "s1", outcome: "failed", offers: [] },
+      { source: "s2", outcome: "failed", offers: [] },
+      { source: "s3", outcome: "failed", offers: [] },
+    ],
+  }), day(3));
+  const p = bothCarried.notification.payload;
+  assert.equal(p.checked_at, day(2));
+  assert.deepEqual(p.sources_checked, ["s1", "s2", "s3"]);
+  assert.deepEqual(p.sources_failed, ["s3"]);
+  assert.match(p.text, /Best offer found among the sources checked: s1, s2/);
+  assert.match(p.text, /Sources that could not be checked: s3/);
+});
+
+test("recovery supersedes pending failing notice so queue clears and next streak does not duplicate", () => {
+  const { at, w } = setup();
+  const failDoc = JSON.stringify({ format: "openclaw-shopping-check", format_version: 1, sources: [{ source: "shop", outcome: "failed", offers: [] }] });
+  const okDoc = JSON.stringify({ format: "openclaw-shopping-check", format_version: 1, sources: [{ source: "shop", outcome: "no_matching_offer", offers: [] }] });
+  for (let d = 1; d <= 3; d++) rec(at, w, failDoc, day(d));
+  assert.equal(queue(at).length, 1);
+  const firstFailId = queue(at)[0].id;
+  // Day 4 succeeds while failing notice is still pending -> pending failing notice must be superseded
+  rec(at, w, okDoc, day(4));
+  assert.equal(queue(at).length, 0);
+  assert.equal(allNotes(at).find((n) => n.id === firstFailId).status, "superseded");
+  // Next 3 failures queue exactly one new failing notice
+  for (let d = 5; d <= 7; d++) rec(at, w, failDoc, day(d));
+  assert.equal(queue(at).length, 1);
+  assert.equal(queue(at)[0].kind, "failing");
+  assert.notEqual(queue(at)[0].id, firstFailId);
+});
