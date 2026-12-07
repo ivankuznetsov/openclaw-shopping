@@ -84,3 +84,31 @@ test("provider partial unique index rejects duplicate references at SQL level", 
   });
   assert.notEqual(r.status, 0, JSON.stringify(r));
 });
+
+test("v5 migration normalizes lowercase currency and trims whitespace provider/shop/order_ref", () => {
+  const dir = makeTempDir();
+  const d = path.join(dir, "s.sqlite3");
+  const made = runSqliteChild("create-previous-store", {
+    db: d,
+    rows: {
+      lists: [{ id: IDS.list, name: "Wants", name_ci: "wants", is_default: 1, created_at: TS, updated_at: TS }],
+      items: [{ id: IDS.item1, list_id: IDS.list, title: "Coat", created_at: TS, updated_at: TS }],
+      order_references: [
+        { id: IDS.ref1, item_id: IDS.item1, provider: " shop ", order_ref: " ORD-LC ", status: "confirmed", placed_at: TS, notes: null, created_at: TS, updated_at: TS, shop: " fixture.example ", paid_total_minor: 1500, currency: "gbp" },
+        { id: IDS.ref2, item_id: IDS.item1, provider: "   ", order_ref: "   ", status: "confirmed", placed_at: TS, notes: null, created_at: TS, updated_at: TS, shop: "   ", paid_total_minor: null, currency: null },
+      ],
+    },
+  });
+  assert.equal(made.json.ok, true, JSON.stringify(made));
+  const orders = runCli(["order", "list", "--status", "all"], { db: d }).json.data.orders;
+  assert.equal(orders.length, 2);
+  const lc = orders.find((o) => o.order_ref === "ORD-LC");
+  assert.ok(lc);
+  assert.equal(lc.provider, "shop");
+  assert.equal(lc.retailer, "fixture.example");
+  assert.deepEqual(lc.amount_paid, { amount: "15.00", currency: "GBP" });
+  const ws = orders.find((o) => o.order_ref === null);
+  assert.ok(ws);
+  assert.equal(ws.provider, "unknown");
+  assert.equal(ws.retailer, "unknown");
+});

@@ -1,6 +1,7 @@
 import { createHash, randomBytes as cryptoRandomBytes } from "node:crypto";
 
 const ALPHABET = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+const MAX_ULID_TIME = 0xffffffffffff;
 
 function encodeTime(ms) {
   let out = "";
@@ -49,8 +50,9 @@ export function createIdGenerator({ now, random, seed } = {}) {
     return bytesToBigInt(cryptoRandomBytes(10));
   }
   return function generateId() {
-    let t = typeof nowFn() === "string" ? Date.parse(nowFn()) : nowFn();
-    if (!Number.isFinite(t) || t < 0) t = Date.now();
+    const rawNow = nowFn();
+    let t = typeof rawNow === "string" ? Date.parse(rawNow) : rawNow;
+    if (!Number.isFinite(t) || t < 0 || t > MAX_ULID_TIME) t = Date.now();
     t = Math.floor(t);
     let rand;
     if (t <= lastTime) {
@@ -58,6 +60,7 @@ export function createIdGenerator({ now, random, seed } = {}) {
       rand = lastRandom + 1n;
       if (rand >= 1n << 80n) {
         t = lastTime + 1;
+        if (t > MAX_ULID_TIME) throw new RangeError("ULID timestamp overflow");
         rand = nextRandom();
       }
     } else {

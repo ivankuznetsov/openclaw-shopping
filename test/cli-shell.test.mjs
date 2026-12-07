@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import path from "node:path";
 import test from "node:test";
+import { CliError, exitFor } from "../src/errors.mjs";
 import { CURRENT_SCHEMA_VERSION } from "../src/schema.mjs";
 import { createIdGenerator, isUlid } from "../src/ids.mjs";
 import { ensureSqliteOrReexec } from "../src/sqlite.mjs";
@@ -117,4 +118,62 @@ test("ULID shape, ordering, determinism and uniqueness", () => {
   const many = new Set();
   for (let i = 0; i < 10000; i++) many.add(gen2());
   assert.equal(many.size, 10000);
+});
+
+test("prototype property names are rejected as unknown flags and never corrupt exit codes", () => {
+  const dir = makeTempDir();
+  const db = path.join(dir, "s.sqlite3");
+  for (const protoFlag of ["--toString", "--constructor", "--valueOf", "--hasOwnProperty", "--__proto__"]) {
+    const r = runCli(["info", protoFlag, "val"], { db });
+    assert.equal(r.status, 2, `${protoFlag}: ${r.stdout}`);
+    assert.equal(r.json.error.code, "invalid_input");
+    assert.equal(r.stderr, "");
+  }
+  const eq = runCli(["item", "list", "--toString=abc"], { db });
+  assert.equal(eq.status, 2);
+  assert.equal(eq.json.error.code, "invalid_input");
+  assert.equal(exitFor("toString"), 1);
+  assert.equal(exitFor("constructor"), 1);
+  assert.equal(new CliError("toString", "bad").exitCode, 1);
+});
+
+test("whitespace-only --db, OPENCLAW_SHOPPING_DB, --out, and import path exit 2 invalid_input", () => {
+  const dir = makeTempDir();
+  const db = path.join(dir, "s.sqlite3");
+  assert.equal(runCli(["info"], { db }).status, 0);
+  const a = runCli(["--db", "   ", "info"]);
+  assert.equal(a.status, 2, a.stdout);
+  assert.equal(a.json.error.code, "invalid_input");
+  const b = runCli(["info"], { env: { OPENCLAW_SHOPPING_DB: "   " } });
+  assert.equal(b.status, 2, b.stdout);
+  assert.equal(b.json.error.code, "invalid_input");
+  const c = runCli(["export", "--out", ""], { db });
+  assert.equal(c.status, 2, c.stdout);
+  assert.equal(c.json.error.code, "invalid_input");
+  const d = runCli(["export", "--out", "   "], { db });
+  assert.equal(d.status, 2, d.stdout);
+  assert.equal(d.json.error.code, "invalid_input");
+  const e = runCli(["import", "   "], { db });
+  assert.equal(e.status, 2, e.stdout);
+  assert.equal(e.json.error.code, "invalid_input");
+});
+
+test("createIdGenerator invokes now() once per ID and bounds 48-bit timestamps", () => {
+  let calls = 0;
+  const gen = createIdGenerator({ now: () => { calls += 1; return 1700000000000 + calls * 1000; } });
+  const id1 = gen();
+  assert.equal(calls, 1);
+  assert.ok(isUlid(id1));
+  // Out-of-range timestamp > 2^48-1 falls back to current clock rather than encoding 8000.../0000...
+  const maxTime = 0xffffffffffff;
+  const overGen = createIdGenerator({ now: () => maxTime + 1 });
+  const overId = overGen();
+  assert.ok(isUlid(overId));
+  assert.ok(overId[0] >= "0" && overId[0] <= "7", `expected 48-bit ULID leading digit 0-7, got ${overId}`);
+  // Random overflow at maxTime throws instead of wrapping backwards
+  const maxRand = Buffer.alloc(10, 0xff);
+  const maxGen = createIdGenerator({ now: () => maxTime, random: () => maxRand });
+  const boundary = maxGen();
+  assert.equal(boundary, "7ZZZZZZZZZZZZZZZZZZZZZZZZZ");
+  assert.throws(() => maxGen(), /ULID timestamp overflow/);
 });
