@@ -87,7 +87,7 @@ openclaw plugins install ./openclaw-shopping-0.1.0.tgz --force --accept-capabili
 
 - **Required:** Node.js `>=22.5` (zero third-party runtime dependencies; uses Node's built-in SQLite).
 - **Optional — Shopify Shop CLI (`shop`):** Enables live Shopify catalogue search, cart creation, and checkout preparation. Without it, research continues with web tools.
-- **Optional — Todero MCP:** Enables two-way wishlist and shopping-list sync, shared gift wishlists, and existing-list editing. Works with a free agent account or an existing Todero OAuth token (`OPENCLAW_SHOPPING_TODERO_ACCESS_TOKEN`).
+- **Optional — Todero MCP:** Enables two-way wishlist and shopping-list sync, shared gift wishlists, and existing-list editing (wishlists and shopping lists only; non-shopping list types such as places are ignored). Automatically reuses existing OAuth credentials in priority order (`OPENCLAW_SHOPPING_TODERO_ACCESS_TOKEN`, shared Todero CLI credentials at `~/.config/todero/credentials.json` with automatic refresh, then plugin-stored OAuth tokens from `scripts/todero-list.mjs login`), checks email before first-time setup (`check-email` / `--email`), and supports an explicit free anonymous agent account (`--anonymous`).
 
 ## Verification and evidence
 

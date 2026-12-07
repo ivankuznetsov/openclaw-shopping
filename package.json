@@ -50,6 +50,7 @@
     "scripts/telegram-product-card-evidence.mjs",
     "scripts/verify-local-gateway.mjs",
     "scripts/verify-local-telegram.mjs",
+    "scripts/verify-local-todero.mjs",
     "scripts/verify-product-cards.mjs"
   ]
 }
