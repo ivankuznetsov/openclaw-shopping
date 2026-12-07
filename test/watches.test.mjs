@@ -226,3 +226,118 @@ test("watch add revalidates item inside insert txn (purchase racing creation)", 
   assert.equal(r.json.code, "invalid_input");
   assert.equal(r.json.watches, 0);
 });
+
+test("watch edit: reordered conditions keep generation; unchecked frequency edit keeps immediate due; legacy incomplete refused", () => {
+  const { at, db, now } = dbSetup();
+  const item = addItem(at);
+  const w = addWatch(at, item.id, ["--condition", "new", "--condition", "used"]);
+  // Reordering identical condition set must neither bump alert_generation nor supersede pending
+  const checkDoc = JSON.stringify({
+    format: "openclaw-shopping-check", format_version: 1,
+    sources: [{ source: "shop", outcome: "ok", offers: [{
+      seller: "ShopA", link: "https://example.invalid/a", model: "WH-1000XM5", variant: "black",
+      condition: "new", availability: "in_stock", price_amount: "110.00", price_currency: "GBP",
+      delivery_amount: null, total_amount: null,
+    }] }],
+  });
+  const rec = at(["watch", "record-check", w.id, "--input-json", checkDoc], now);
+  assert.equal(rec.status, 0, rec.stdout);
+  assert.ok(rec.json.data.notification);
+  const reordered = at(["watch", "edit", w.id, "--condition", "used", "--condition", "new"], "2026-02-01T10:05:00.000Z");
+  assert.equal(reordered.status, 0, reordered.stdout);
+  assert.equal(reordered.json.data.watch.alert_generation, 0);
+  assert.equal(at(["watch", "notifications"]).json.data.notifications.length, 1);
+  // Changing frequency on an unchecked watch must keep it immediately due
+  const w2 = addWatch(at, item.id, ["--target-amount", "95"]);
+  const freqEdit = at(["watch", "edit", w2.id, "--frequency", "weekly"], "2026-02-01T10:05:00.000Z");
+  assert.equal(freqEdit.status, 0, freqEdit.stdout);
+  assert.equal(freqEdit.json.data.watch.next_due_at, now);
+  const dueIds = at(["watch", "due"], "2026-02-01T10:06:00.000Z").json.data.due.map((x) => x.id);
+  assert.ok(dueIds.includes(w2.id));
+  // Legacy incomplete watch row must be refused with watch_not_active (never mutated or crashed)
+  runSqliteChild("insert-reserved", {
+    db, table: "watches",
+    row: {
+      id: "01ARZ3NDEKTSV4RRFFQ69G5FC9", item_id: item.id, target_amount: null, target_currency: null,
+      include_shipping: null, acceptable_condition: "not json!!", sources: "{oops", frequency: "hourly",
+      expires_at: null, notification_destination: null, status: "active",
+      created_at: "not-a-date", updated_at: "not-a-date",
+    },
+  });
+  const legDest = at(["watch", "edit", "01ARZ3NDEKTSV4RRFFQ69G5FC9", "--destination", "#x"]);
+  assert.equal(legDest.status, 5, legDest.stdout);
+  assert.equal(legDest.json.error.code, "watch_not_active");
+  const legFreq = at(["watch", "edit", "01ARZ3NDEKTSV4RRFFQ69G5FC9", "--frequency", "daily"]);
+  assert.equal(legFreq.status, 5, legFreq.stdout);
+  assert.equal(legFreq.json.error.code, "watch_not_active");
+});
+
+test("watch add/edit: past & expanded-year expires-at refused; archived candidates excluded; duplicate sources deduplicated", () => {
+  const { at, now } = dbSetup();
+  const item = addItem(at);
+  const cLive = at(["candidate", "add", item.id, "--seller", "LiveShop", "--link", "https://example.invalid/live", "--checked-at", now, "--evidence", "live-src|https://example.invalid/live"]).json.data.candidate;
+  const cArch = at(["candidate", "add", item.id, "--seller", "ArchShop", "--link", "https://example.invalid/arch", "--checked-at", now, "--evidence", "arch-src|https://example.invalid/arch"]).json.data.candidate;
+  assert.ok(cLive);
+  at(["candidate", "archive", cArch.id]);
+  // Past / equal expires-at refused on add
+  assert.equal(at(["watch", "add", item.id, "--target-amount", "120", "--expires-at", "2020-01-01T00:00:00Z"]).json.error.code, "invalid_input");
+  assert.equal(at(["watch", "add", item.id, "--target-amount", "120", "--expires-at", now]).json.error.code, "invalid_input");
+  // Year-9999 negative offset expanding to +010000-... refused on add
+  assert.equal(at(["watch", "add", item.id, "--target-amount", "120", "--expires-at", "9999-12-31T23:59:59-05:00"]).json.error.code, "invalid_input");
+  // Default sources snapshot excludes archived candidates
+  const w = addWatch(at, item.id);
+  assert.deepEqual(w.sources.include, ["live-src"]);
+  // Past & expanded-year expires-at refused on edit
+  assert.equal(at(["watch", "edit", w.id, "--expires-at", "2020-01-01T00:00:00Z"]).json.error.code, "invalid_input");
+  assert.equal(at(["watch", "edit", w.id, "--expires-at", "9999-12-31T23:59:59-05:00"]).json.error.code, "invalid_input");
+  // Duplicate case-folded source/seller flags deduplicated preserving first casing
+  const wDup = addWatch(at, item.id, ["--source", "Shop", "--source", "shop", "--exclude-seller", "Bad", "--exclude-seller", "BAD"]);
+  assert.deepEqual(wDup.sources.include, ["Shop"]);
+  assert.deepEqual(wDup.sources.exclude_sellers, ["Bad"]);
+});
+
+test("watch due compares non-UTC offset expires_at and next_due_at by UTC instant", () => {
+  const { at, db } = dbSetup();
+  const item = addItem(at);
+  const w = addWatch(at, item.id, ["--expires-at", "2026-02-01T12:00:00Z"]);
+  // Simulate legacy migrated row storing +02:00 offset: 12:00:00+02:00 === 10:00:00Z
+  runSqliteChild("exec", {
+    db,
+    sql: "UPDATE watches SET expires_at=?, next_due_at=? WHERE id=?",
+    params: ["2026-02-01T12:00:00+02:00", "2026-02-01T12:00:00+02:00", w.id],
+  });
+  // At 11:00:00Z the watch is already 1 hour past expiry
+  const due = at(["watch", "due"], "2026-02-01T11:00:00.000Z");
+  assert.deepEqual(due.json.data.expired, [w.id]);
+});
+
+test("watch and notification ref resolution handles untrimmed refs, item ULIDs, and ULID-shaped exact titles", () => {
+  const { at, now } = dbSetup();
+  const item = addItem(at);
+  const w = addWatch(at, item.id);
+  // Untrimmed watch ULID, untrimmed item title, and item ULID all resolve
+  assert.equal(at(["watch", "show", `  ${w.id}  `]).json.data.watch.id, w.id);
+  assert.equal(at(["watch", "show", "  Sony headphones  "]).json.data.watch.id, w.id);
+  assert.equal(at(["watch", "show", item.id]).json.data.watch.id, w.id);
+  assert.equal(at(["watch", "pause", item.id]).json.data.watch.status, "paused");
+  assert.equal(at(["watch", "resume", ` ${item.id} `]).json.data.watch.status, "active");
+  // Untrimmed notification ULID resolves
+  const rec = at(["watch", "record-check", ` ${w.id} `, "--input-json", JSON.stringify({
+    format: "openclaw-shopping-check", format_version: 1,
+    sources: [{ source: "shop", outcome: "ok", offers: [{
+      seller: "ShopA", link: "https://example.invalid/a", model: "WH-1000XM5", variant: "black",
+      condition: "new", availability: "in_stock", price_amount: "110.00", price_currency: "GBP",
+      delivery_amount: null, total_amount: null,
+    }] }],
+  })], now);
+  const nid = rec.json.data.notification.id;
+  assert.equal(at(["watch", "confirm-delivery", `  ${nid}  `]).status, 0);
+  // ULID-shaped exact item title resolves without enabling substring match for unknown ULIDs
+  const ulidTitle = "S0NYWH1000XM5HEADPH0NES123";
+  const ulidItem = addItem(at, ulidTitle);
+  const wUlid = addWatch(at, ulidItem.id);
+  assert.equal(at(["watch", "show", ulidTitle]).json.data.watch.id, wUlid.id);
+  const posterItem = addItem(at, "01ARZ3NDEKTSV4RRFFQ69G5FAV poster");
+  addWatch(at, posterItem.id);
+  assert.equal(at(["watch", "show", "01ARZ3NDEKTSV4RRFFQ69G5FAV"]).status, 3);
+});

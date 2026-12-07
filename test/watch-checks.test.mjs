@@ -191,3 +191,70 @@ test("record-check by item title: stopped/expired is watch_not_active, not not_f
   assert.equal(r.status, 0, r.stdout);
   assert.equal(r.json.data.watch.id, w2.id);
 });
+
+test("exact BigInt money arithmetic prevents precision loss and Infinity.NaN corruption", () => {
+  const { at, item } = setup();
+  // Individual amounts above MAX_SAFE_INTEGER minor units are rejected cleanly
+  let bad = at(["watch", "add", item.id, "--model", "WH-1000XM5", "--variant", "Black", "--condition", "new",
+    "--target-amount", "90071992547409.92", "--target-currency", "GBP", "--frequency", "daily", "--source", "shop"]);
+  assert.equal(bad.status, 2, bad.stdout);
+  assert.equal(bad.json.error.code, "invalid_input");
+
+  const w = addWatch(at, item.id, ["--include-shipping", "--target-amount", "90071992547409.91"]);
+  // Sum 0.01 above Number.MAX_SAFE_INTEGER/100 stays exact BigInt and must NOT match
+  let r = record(at, w.id, checkDoc([offer({ price_amount: "90071992547409.90", delivery_amount: "0.02" })]), "2026-02-01T10:00:00.000Z");
+  assert.equal(r.status, 0, r.stdout);
+  assert.equal(r.json.data.observations[0].matched, false);
+  assert.equal(r.json.data.observations[0].non_match_reason, "above_target");
+  assert.equal(r.json.data.observations[0].compared_amount, "90071992547409.92");
+  // Exact boundary matches
+  r = record(at, w.id, checkDoc([offer({ price_amount: "90071992547409.90", delivery_amount: "0.01" })]), "2026-02-02T10:00:00.000Z");
+  assert.equal(r.status, 0, r.stdout);
+  assert.equal(r.json.data.observations[0].matched, true);
+  assert.equal(r.json.data.observations[0].compared_amount, "90071992547409.91");
+  // Sum far above Number.MAX_SAFE_INTEGER stays exact decimal (never scientific notation or Infinity.NaN)
+  r = record(at, w.id, checkDoc([offer({ price_amount: "90071992547409.91", delivery_amount: "90071992547409.91" })]), "2026-02-03T10:00:00.000Z");
+  assert.equal(r.status, 0, r.stdout);
+  assert.equal(r.json.data.observations[0].matched, false);
+  assert.equal(r.json.data.observations[0].non_match_reason, "above_target");
+  assert.equal(r.json.data.observations[0].compared_amount, "180143985094819.82");
+  // Huge raw input is rejected instead of corrupting into Infinity.NaN
+  const huge = "1" + "0".repeat(308);
+  r = record(at, w.id, checkDoc([offer({ price_amount: huge, delivery_amount: "1.00" })]), "2026-02-04T10:00:00.000Z");
+  assert.equal(r.status, 2, r.stdout);
+  assert.equal(r.json.error.code, "invalid_input");
+});
+
+test("parseCheckDocument rejects non-string currency, control chars, overlong fields, and expanded-year timestamps", () => {
+  const { at, item, db } = setup();
+  const w = addWatch(at, item.id);
+  const badDocs = [
+    checkDoc([offer({ price_currency: ["gbp"] })]),
+    checkDoc([offer({ seller: "Shop\u0000A" })]),
+    checkDoc([offer({ seller: "ShopA\nInjected line" })]),
+    checkDoc([offer({ link: "https://example.invalid/a\r\nX" })]),
+    checkDoc([offer({ model: "WH-1000XM5\nfake" })]),
+    checkDoc([offer({ seller: "A".repeat(600) })]),
+    checkDoc([offer({ link: "https://example.invalid/" + "a".repeat(9000) })]),
+    JSON.stringify({ format: "openclaw-shopping-check", format_version: 1, sources: [{ source: "shop\nfake", outcome: "failed", offers: [] }] }),
+    checkDoc([offer()], { checked_at: "9999-12-31T23:59:59-05:00" }),
+  ];
+  for (const bad of badDocs) {
+    const r = record(at, w.id, bad, "2026-02-02T10:00:00.000Z");
+    assert.equal(r.status, 2, `expected invalid_input for ${bad.slice(0, 80)}: ${r.stdout}`);
+    assert.equal(r.json.error.code, "invalid_input");
+  }
+  assert.equal(runSqliteChild("query", { db, sql: "SELECT COUNT(*) AS c FROM watch_check_runs" }).json.rows[0].c, 0);
+});
+
+test("omitted checked_at rejects backward clock skew before last_checked_at", () => {
+  const { at, item } = setup();
+  const w = addWatch(at, item.id);
+  let r = record(at, w.id, checkDoc([offer()]), "2026-02-05T10:00:00.000Z");
+  assert.equal(r.status, 0, r.stdout);
+  // Clock steps back 5 minutes with checked_at omitted
+  r = record(at, w.id, checkDoc([offer()]), "2026-02-05T09:55:00.000Z");
+  assert.equal(r.status, 2, r.stdout);
+  assert.equal(r.json.error.code, "invalid_input");
+  assert.equal(at(["watch", "show", w.id]).json.data.watch.last_checked_at, "2026-02-05T10:00:00.000Z");
+});
