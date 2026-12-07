@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 import { comparisonPrompt, verifyTelegramProductCards } from "../scripts/telegram-product-card-evidence.mjs";
 
 const card = JSON.parse(readFileSync(new URL("../examples/product-card.json", import.meta.url)));
@@ -75,4 +77,18 @@ test("single-chat receipt checks the real card independently of its transport re
   }
   assert.throws(() => check(receipt(), "2026-11-29T12:00:01Z"), /request/);
   assert.throws(() => check(receipt(), "2026-11-29"), /inclusive UTC/);
+});
+
+test("verify-product-cards CLI handles missing build dir and blank option values without stack traces", t => {
+  const dir = mkdtempSync(join(tmpdir(), "claw-verify-cards-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const cli = fileURLToPath(new URL("../scripts/verify-product-cards.mjs", import.meta.url));
+  const help = spawnSync(process.execPath, [cli, "--help"], { encoding: "utf8" });
+  assert.equal(help.status, 0);
+  const missing = spawnSync(process.execPath, [cli, join(dir, "no-such-openclaw")], { encoding: "utf8" });
+  assert.equal(missing.status, 1);
+  assert.match(missing.stderr, /Could not load built OpenClaw package/);
+  assert.ok(!missing.stderr.includes("ERR_MODULE_NOT_FOUND"));
+  const blankOpt = spawnSync(process.execPath, [cli, dir, "--telegram-export", "", "--bot-id", "123", "--since", "2026-11-29T12:00:00Z"], { encoding: "utf8" });
+  assert.equal(blankOpt.status, 2);
 });
