@@ -31,18 +31,23 @@ selected_destination_id, lines, totals, delivery}`. Exact mapping:
 | delivery | fulfillment.methods[]: id (optional null), type, line_item_ids, groups (optional null). Groups retain returned IDs, selected_option_id, options and dates verbatim. |
 
 Line totals are required arrays. Selected option name/label pairs stay exact.
-The supported group option fields are id, title, description, totals,
-min_delivery_date, max_delivery_date, delivery_date. Unrecognized terms-bearing
-root/line/item/fulfillment/group/option fields fail closed. Destinations retain
-all keys to detect a changed street address behind the same saved ID. Checkout
-status participates, so an approval digest requires ready_for_complete too.
+`item.quantity_unit`, when present, must match the UCP `2026-08-25` shape
+(`unit`, `display_text`, optional integer `scale` 0–15 with `C62` requiring `0`,
+and optional positive integer `increment`). The supported group option fields
+are id, title, description, totals, min_delivery_date, max_delivery_date,
+delivery_date. Unrecognized terms-bearing root/line/item/fulfillment/group/option
+fields fail closed. Destinations retain all keys (bounded valid JSON only) to
+detect a changed street address behind the same saved ID. Checkout status
+participates, so an approval digest requires ready_for_complete too.
 Instruments, buyer/email, signals, attribution and next are excluded. Do not
 store this projection or the full checkout in wants or chat.
 
 Recursively sort object keys, preserve array order, exact strings and integer
 amounts, then JSON.stringify without whitespace or newline and SHA-256 UTF-8
 to lowercase hex. No trimming, Unicode or money normalization. The executable
-helper prints only the digest and errors never print input values.
+helper reads only a regular, non-symlink, owner-only (`0600`) valid UTF-8 file
+up to 4 MiB, accepts `--` before a path starting with `-`, prints only the
+digest, and never prints input values on error.
 
 Private file recipe (agent shell, no live request in this example). Set
 `WANTS_SKILL_DIR` to the absolute directory containing the installed shopping

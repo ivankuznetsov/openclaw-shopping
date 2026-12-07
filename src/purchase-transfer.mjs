@@ -16,7 +16,7 @@ export function exportPurchases(db,data) {
 function array(v,field) {if(!Array.isArray(v)) invalid(`${field} must be an array`);return v;}
 function checkTimeOrder(start,end,field) {if(start!=null&&end!=null&&start>end) invalid(`${field} timestamp order is invalid`);}
 function checkEvents(a) {
-  let state=null,attemptedAt=null,confirmedAt=null,wasUnresolved=false,lastTime=a.created_at;
+  let state=null,attemptedAt=null,confirmedAt=null,lastApprovedAt=null,wasUnresolved=false,lastTime=a.created_at;
   let requestedCompletedRead=false,beginCount=0;
   for(const e of a.events) {
     if(e.attempt_id!==a.id||e.prior_state!==state) invalid('purchase event parent or prior state is inconsistent');
@@ -25,18 +25,21 @@ function checkEvents(a) {
     const old=state,newState=e.new_state;
     let allowed=validPurchaseTransition(e.kind,old,newState);
     switch(e.kind){
+      case 'approved':
+        if(old==='approved') allowed=allowed&&lastApprovedAt!=null&&Date.parse(e.recorded_at)-Date.parse(lastApprovedAt)>=APPROVAL_TTL_MS;
+        lastApprovedAt=e.recorded_at;break;
       case 'begin_completion':
         allowed=allowed&&e.provider_status==='ready_for_complete';attemptedAt=e.recorded_at;beginCount++;break;
       case 'unresolved': wasUnresolved=true;break;
       case 'confirmed':
-        allowed=allowed&&e.provider_status==='completed'&&(old!=='unresolved'||(e.user_requested===1&&requestedCompletedRead));confirmedAt=e.recorded_at;break;
+        allowed=allowed&&e.provider_status==='completed'&&(old!=='unresolved'||e.user_requested===1)&&(e.user_requested!==1||requestedCompletedRead);confirmedAt=e.recorded_at;break;
       case 'failed':case 'expired':
         if(old==='completion_attempted') allowed=allowed&&!!e.provider_error_code&&(e.kind==='expired'?e.error_category==='complete_expired':['complete_declined','complete_validation_refused'].includes(e.error_category));
         break;
       case 'closed_unresolved': allowed=allowed&&e.accept_duplicate_risk===1&&!!e.utterance;break;
       case 'recheck':
         allowed=allowed&&!!e.checked_at;
-        if(e.user_requested===1)requestedCompletedRead=e.provider_status==='completed'&&e.checked_at>=attemptedAt;
+        if(e.user_requested===1)requestedCompletedRead=e.provider_status==='completed'&&!e.error_category&&attemptedAt!=null&&e.checked_at>=attemptedAt;
         break;
     }
     if(!allowed) invalid('purchase event history has an invalid transition or evidence');
@@ -88,12 +91,21 @@ export function validatePurchaseDocument(data) {
     if(['approved','completion_attempted','unresolved'].includes(a.state)&&live.length!==1)invalid('purchase state needs its original approval');
     if(['prepared','failed','abandoned','expired'].includes(a.state)&&live.length)invalid('purchase state has an unvoided approval');
     if(['approved','completion_attempted','unresolved','confirmed'].includes(a.state) && (a.mode!=='agent'||!a.checkout_id||a.total_minor==null||a.price_minor==null||!a.private_terms_digest||!a.address_id||a.lines.some(l=>!l.shop_line_id||l.checkout_unit_minor==null||l.checkout_line_minor==null))) invalid('purchase approval/completion terms are incomplete');
-    if(a.events.filter(e=>e.kind==='approved').length!==approvals.length)invalid('approval history disagrees with approval events');
+    const approvedEventTimes=a.events.filter(e=>e.kind==='approved').map(e=>e.recorded_at).sort();
+    const approvalTimes=approvals.map(p=>p.approved_at).sort();
+    if(approvedEventTimes.length!==approvalTimes.length||approvedEventTimes.some((t,i)=>t!==approvalTimes[i]))invalid('approval history disagrees with approval events');
     if(live.length && purchaseTermsDigest(a,lines,live[0])!==live[0].terms_digest)invalid('purchase approval terms digest is inconsistent');
     checkEvents(a);
     if(a.completion_attempted_at){
       if(a.mode!=='agent'||!a.checkout_id||!a.completion_idempotency_key||!approvals.length)invalid('completion evidence is incomplete');
-      const approval=approvals.filter(p=>p.approved_at<=a.completion_attempted_at&&(!p.voided_at||p.voided_at>=a.completion_attempted_at)).at(-1);
+      const approval=approvals
+        .filter(p=>p.approved_at<=a.completion_attempted_at&&(!p.voided_at||p.voided_at>=a.completion_attempted_at))
+        .sort((x,y)=>{
+          if(x.approved_at!==y.approved_at) return x.approved_at<y.approved_at?-1:1;
+          const vx=x.voided_at??'\uffff',vy=y.voided_at??'\uffff';
+          return vx<vy?-1:vx>vy?1:0;
+        })
+        .at(-1);
       if(!approval||Date.parse(a.completion_attempted_at)-Date.parse(approval.approved_at)>=APPROVAL_TTL_MS)invalid('completion lacks a valid original approval');
     }
   }

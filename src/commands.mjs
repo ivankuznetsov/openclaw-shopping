@@ -1500,6 +1500,12 @@ export function purchaseList(ctx,{positionals,flags}) {
 }
 export function purchaseUpdate(ctx,{positionals,flags}) {
   if (!Object.keys(flags).length) invalid('purchase update requires supplied change fields');
+  if (flags['clear-delivery'] && ['delivery-minor','delivery-option-id','delivery-option-label','delivery-date'].some(k=>flags[k]!==undefined)) {
+    invalid('--clear-delivery cannot be combined with delivery flags');
+  }
+  if (flags['clear-address'] && ['address-id','address-label'].some(k=>flags[k]!==undefined)) {
+    invalid('--clear-address cannot be combined with address flags');
+  }
   return purchaseWrite(ctx,positionals[0],a=>{
     requirePurchaseTransition(a,'updated');
     const patch={updated_at:ctx.now()};
@@ -1538,7 +1544,8 @@ export function purchaseNote(ctx,{positionals,flags}) {
   return purchaseWrite(ctx,positionals[0],a=>{
     const note=purchaseText(flags.note,'note');
     if (flags['user-requested'] && !flags['checked-at']) invalid('recheck requires checked_at');
-    recordAttemptEvent(ctx,a,flags['checked-at']?'recheck':'note',{note,checked_at:flags['checked-at']??null,provider_status:flags['provider-status']??null,error_category:flags['error-category']??null,user_requested:flags['user-requested']?1:0});
+    const checkedAt=flags['checked-at']===undefined?null:purchaseTimestamp(flags['checked-at'],'checked_at');
+    recordAttemptEvent(ctx,a,checkedAt?'recheck':'note',{note,checked_at:checkedAt,provider_status:flags['provider-status']??null,error_category:flags['error-category']??null,user_requested:flags['user-requested']?1:0});
   });
 }
 function closePurchase(ctx,args,state) {
@@ -1552,6 +1559,8 @@ function closePurchase(ctx,args,state) {
       if (!allowed.includes(category)) purchaseTransitionError(a,'synchronous complete-call refusal evidence is required; otherwise mark unresolved');
       if (!args.flags['provider-error-code']) invalid('provider-error-code is required for synchronous refusal');
       Object.assign(extra,{error_category:category,provider_error_code:purchaseText(args.flags['provider-error-code'],'provider_error_code')});
+    } else if (args.flags['evidence-category']!==undefined || args.flags['provider-error-code']!==undefined) {
+      invalid('--evidence-category and --provider-error-code apply only to synchronous completion_attempted refusals');
     }
     finishAttempt(ctx,a,state,purchaseText(args.flags.reason,'reason'),extra);
   });
@@ -1629,12 +1638,12 @@ export function purchaseConfirm(ctx,{positionals,flags}) {
     if (a.state==='unresolved' && source!=='get') purchaseTransitionError(a,'unresolved confirmation requires a requested checkout get');
     if (source==='get') {
       const evidence=ctx.db.prepare("SELECT * FROM purchase_attempt_events WHERE attempt_id=? AND kind='recheck' AND user_requested=1 ORDER BY recorded_at DESC,rowid DESC LIMIT 1").get(a.id);
-      if (!flags['user-requested']||!evidence||evidence.provider_status!=='completed'||evidence.checked_at<a.completion_attempted_at) purchaseTransitionError(a,'record the user-requested completed checkout re-check first');
+      if (!flags['user-requested']||!evidence||evidence.provider_status!=='completed'||evidence.error_category||evidence.checked_at<a.completion_attempted_at) purchaseTransitionError(a,'record the user-requested completed checkout re-check first');
     }
     const order=purchaseRef(flags['order-id'],'order_id');
     const total=flags['paid-total-minor']===undefined?null:purchaseMinor(flags['paid-total-minor'],'paid_total_minor');
     const currency=flags.currency===undefined?null:purchaseCurrency(flags.currency);
-    if (total!==null&&currency===null) invalid('currency is required with paid total');
+    if ((total===null)!==(currency===null)) invalid('paid total and currency must be given together');
     const lines=purchaseLines(ctx.db,a.id),ts=ctx.now();
     for (const l of lines) {
       insertPurchaseRow(ctx.db,'order_references',{id:ctx.idgen(),item_id:l.item_id,provider:'shop',order_ref:order,status:'confirmed',placed_at:ts,notes:null,created_at:ts,updated_at:ts,attempt_id:a.id,checkout_id:a.checkout_id,shop:a.shop,paid_total_minor:total,currency,permalink_url:flags['permalink-url']??null,confirmation_source:source});
