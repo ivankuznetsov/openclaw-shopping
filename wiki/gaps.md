@@ -28,8 +28,10 @@ Web-only list callbacks identify the exact URL by its hash. If the original card
 
 A forwarded wishlist is a static copy. Changes to the local list do not update or recall a message that the shopper forwarded.
 
-Two-way Todero wishlist and shopping-list sync, existing-list pull, and
-in-place item editing are implemented in `scripts/todero-list.mjs` and
-`src/todero-sync.mjs` (keeping per-account sync baselines in `XDG_STATE_HOME`
+Two-way Todero wishlist and shopping-list sync, existing-list pull,
+in-place item editing, CLI OAuth credential reuse/refresh, pre-auth
+`check_account` gating, and OAuth device login are implemented in
+`scripts/todero-list.mjs`, `src/todero-state.mjs`, and `src/todero-sync.mjs`
+(keeping per-account sync baselines and plugin OAuth state in `XDG_STATE_HOME`
 while SQLite `todero_mappings` remains reserved). Availability on the public
-Todero domain depends on deploying Todero's updated MCP endpoint.
+Todero domain depends on deploying Todero's updated MCP and OAuth endpoints.

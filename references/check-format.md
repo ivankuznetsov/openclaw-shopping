@@ -21,22 +21,26 @@ Fields:
 - `format` must be `openclaw-shopping-check`; `format_version` must
   be `1`.
 - `checked_at` (optional): omit it in the live workflow; the CLI
-  stamps the current time. When supplied it must not be after now
-  and not before the watch's last recorded check.
+  stamps the current time. Whether supplied or stamped, the check
+  time must be a valid 4-digit-year UTC instant, must not be after
+  now, and must not be before the watch's last recorded check.
 - `sources`: a non-empty array, source names unique (compared
-  trimmed and lowercased). Copy each `source` name verbatim from
-  the watch's `sources.include` strings (see Copy rules below).
-  Each source has an `outcome` of `ok`, `no_matching_offer`, or
-  `failed`; `offers` must be empty unless the outcome is `ok`.
-- Per offer: `seller` and `link` are required non-empty text and are
-  stored verbatim — copy the seller name and link exactly.
-  `price_amount` is a decimal string; `price_currency` a 3-letter
-  code. `delivery_amount` and `total_amount` are decimal strings or
-  `null` (unknown / not stated, never coerced to zero).
-- `model`, `variant`, `condition` are text or `null`;
-  `availability` is text or `null` (anything other than `in_stock`,
-  `out_of_stock`, `preorder`, `backorder`, `unknown` is recorded as
-  `unknown`).
+  trimmed and lowercased, single-line text without control
+  characters). Copy each `source` name verbatim from the watch's
+  `sources.include` strings (see Copy rules below). Each source has
+  an `outcome` of `ok`, `no_matching_offer`, or `failed`; `offers`
+  must be empty unless the outcome is `ok`.
+- Per offer: `seller` and `link` are required non-empty single-line
+  strings without control characters and are stored verbatim — copy
+  the seller name and link exactly. `price_amount` is a non-negative
+  decimal string (at most 2 decimal places); `price_currency` is a
+  3-letter string code. `delivery_amount` and `total_amount` are
+  non-negative decimal strings or `null` (unknown / not stated,
+  never coerced to zero).
+- `model`, `variant`, `condition` are single-line strings without
+  control characters, or `null`; `availability` is a single-line
+  string or `null` (anything other than `in_stock`, `out_of_stock`,
+  `preorder`, `backorder`, `unknown` is recorded as `unknown`).
 
 Copy rules:
 

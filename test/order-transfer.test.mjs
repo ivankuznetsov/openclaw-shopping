@@ -176,3 +176,54 @@ test("polling an imported undated delivery preserves history when its tracking n
   const reopen = run(["order", "edit", previous.id, "--status", "shipped"], restored, now);
   assert.equal(reopen.json.error.code, "invalid_input");
 });
+
+test("order import rejects padded dates, empty/control-char refs, non-string money, huge offset_days, and inconsistent states", async () => {
+  const d = db();
+  buildStore(d);
+  const doc = ok(["export"], d);
+  const badCases = {
+    "padded return_deadline": (x) => { x.data.orders[0].return_deadline = "  2026-12-01  "; },
+    "padded delivery_estimate": (x) => { x.data.orders[0].delivery_estimate = "  2026-11-10  "; },
+    "empty order_ref": (x) => { x.data.orders[0].order_ref = ""; },
+    "control char order_ref": (x) => { x.data.orders[0].order_ref = "AUD-1\r\n"; },
+    "padded tracking_number": (x) => { x.data.orders[1].tracking_number = "  CS-TRK  "; },
+    "control char provider": (x) => { x.data.orders[0].provider = "shop\x00evil"; },
+    "crlf carrier": (x) => { x.data.orders[0].carrier = "\r\n\t"; },
+    "crlf tracking_link": (x) => { x.data.orders[0].tracking_link = "https://example.invalid/a\r\nb"; },
+    "array amount_paid": (x) => { x.data.orders[0].amount_paid = { amount: ["99.50"], currency: ["GBP"] }; },
+    "year-overflow ordered_at": (x) => { x.data.orders[0].ordered_at = "9999-12-31T23:59:59-05:00"; },
+    "delivered_at while placed": (x) => { x.data.orders[0].status = "placed"; x.data.orders[0].delivered_at = T0; },
+    "cancelled_at while placed": (x) => { x.data.orders[0].status = "placed"; x.data.orders[0].cancelled_at = T0; },
+    "disposition_at without disposition": (x) => { x.data.orders[0].disposition = null; x.data.orders[0].disposition_at = T0; },
+    "deadline_source without deadline": (x) => { x.data.orders[0].return_deadline = null; x.data.orders[0].return_deadline_source = "user"; },
+    "check outcome without timestamp": (x) => { x.data.orders[0].last_check_outcome = "failed"; x.data.orders[0].last_checked_at = null; },
+    "huge reminder offset_days": (x) => { x.data.order_reminders[0].offset_days = 999999999; },
+    "sent reminder without sent_at": (x) => { x.data.order_reminders[0].status = "sent"; x.data.order_reminders[0].sent_at = null; },
+    "claimed reminder without claimed_at": (x) => { x.data.order_reminders[0].status = "claimed"; x.data.order_reminders[0].claimed_at = null; },
+    "pending reminder with sent_at": (x) => { x.data.order_reminders[0].status = "pending"; x.data.order_reminders[0].sent_at = T0; },
+    "delivered notification without delivered_at": (x) => { x.data.order_notifications[0].status = "delivered"; x.data.order_notifications[0].delivered_at = null; },
+    "pending notification with delivered_at": (x) => { x.data.order_notifications[0].status = "pending"; x.data.order_notifications[0].delivered_at = T0; },
+  };
+  for (const [label, mutate] of Object.entries(badCases)) {
+    const copy = structuredClone(doc);
+    mutate(copy);
+    const target = db();
+    const r = runCli(["import", "-"], { db: target, input: JSON.stringify(copy), env: { OPENCLAW_SHOPPING_NOW: T0 } });
+    assert.equal(r.json?.ok, false, label);
+    assert.equal(r.json.error.code, "invalid_input", label);
+    assert.equal(ok(["order", "list", "--status", "all"], target).orders.length, 0, label);
+  }
+  // Pre-v5 backfill orders offset created_at instants chronologically and normalizes whitespace provider/ref.
+  const { backfillOrdersFromReferences } = await import("../src/order-transfer.mjs");
+  const { createIdGenerator } = await import("../src/ids.mjs");
+  const backfilled = backfillOrdersFromReferences([
+    { id: "01ARZ3NDEKTSV4RRFFQ69G5FB2", item_id: null, provider: "shop", order_ref: "OFF-1", status: "confirmed", placed_at: "2026-01-01T10:00:00+05:00", created_at: "2026-01-01T10:00:00+05:00", shop: "early.example" },
+    { id: "01ARZ3NDEKTSV4RRFFQ69G5FB1", item_id: null, provider: "shop", order_ref: "OFF-1", status: "confirmed", placed_at: "2026-01-01T08:00:00.000Z", created_at: "2026-01-01T08:00:00.000Z", shop: "late.example" },
+    { id: "01ARZ3NDEKTSV4RRFFQ69G5FB3", item_id: null, provider: "   ", order_ref: "   ", status: null, placed_at: null, created_at: T0 },
+  ], new Set(), createIdGenerator());
+  assert.equal(backfilled.length, 2);
+  assert.equal(backfilled[0].order_reference_id, "01ARZ3NDEKTSV4RRFFQ69G5FB2");
+  assert.equal(backfilled[0].retailer, "early.example");
+  assert.equal(backfilled[1].provider, "unknown");
+  assert.equal(backfilled[1].order_ref, null);
+});

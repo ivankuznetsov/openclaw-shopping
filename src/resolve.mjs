@@ -1,12 +1,14 @@
 import { CliError } from "./errors.mjs";
 import { isUlid } from "./ids.mjs";
-import { nameCi } from "./validate.mjs";
+import { invalid, nameCi } from "./validate.mjs";
 
-export const PRIORITY_ORDER = { high: 0, medium: 1, low: 2 };
+export const PRIORITY_ORDER = Object.freeze(
+  Object.assign(Object.create(null), { high: 0, medium: 1, low: 2 }),
+);
 
 export function compareItems(a, b) {
-  const pa = PRIORITY_ORDER[a.priority] ?? 1;
-  const pb = PRIORITY_ORDER[b.priority] ?? 1;
+  const pa = Object.hasOwn(PRIORITY_ORDER, a.priority) ? PRIORITY_ORDER[a.priority] : 1;
+  const pb = Object.hasOwn(PRIORITY_ORDER, b.priority) ? PRIORITY_ORDER[b.priority] : 1;
   if (pa !== pb) return pa - pb;
   if (a.created_at !== b.created_at) return a.created_at < b.created_at ? -1 : 1;
   return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
@@ -20,14 +22,16 @@ function lookupById(db, sql, s) {
 }
 
 export function resolveListRef(db, ref) {
-  if (ref === undefined || ref === null || String(ref).trim() === "") {
+  if (ref === undefined || ref === null) {
     throw new CliError("not_found", `list not found: ${ref}`);
   }
-  const s = String(ref);
+  const s = String(ref).trim();
+  if (s === "") {
+    throw new CliError("not_found", `list not found: ${ref}`);
+  }
   if (isUlid(s)) {
     const row = lookupById(db, "SELECT * FROM lists WHERE id = ?", s);
     if (row) return row;
-    throw new CliError("not_found", `list not found: ${ref}`);
   }
   const row = db.prepare("SELECT * FROM lists WHERE name_ci = ?").get(nameCi(s));
   if (row) return row;
@@ -53,8 +57,8 @@ function candidateSummary(db, row) {
 }
 
 export function resolveItemRef(db, ref) {
-  const s = String(ref ?? "");
-  if (s.trim() === "") {
+  const s = String(ref ?? "").trim();
+  if (s === "") {
     throw new CliError("invalid_input", "item reference must not be empty");
   }
   if (isUlid(s)) {
@@ -83,7 +87,8 @@ export function resolveItemRef(db, ref) {
 }
 
 export function findItems(db, text, { status, listId } = {}) {
-  const needle = String(text).toLowerCase();
+  const needle = String(text ?? "").trim().toLowerCase();
+  if (!needle) invalid("find text must not be empty");
   let rows = db.prepare("SELECT * FROM items").all();
   rows = rows.filter((r) =>
     [r.title, r.model, r.variant, r.recipient, r.category].some(
@@ -96,7 +101,7 @@ export function findItems(db, text, { status, listId } = {}) {
 }
 
 export function resolveCandidateRef(db, ref) {
-  const s = String(ref ?? "");
+  const s = String(ref ?? "").trim();
   if (isUlid(s)) {
     const row = lookupById(db, "SELECT * FROM candidate_offers WHERE id = ?", s);
     if (row) return row;
@@ -113,9 +118,9 @@ export function resolvePurchaseItemRef(db,ref) {
   }
 }
 export function resolveAttemptRef(db, ref) {
-  const s=String(ref??'');
+  const s=String(ref??'').trim();
   if (isUlid(s)) {
-    const a=db.prepare('SELECT * FROM purchase_attempts WHERE id=?').get(s.toUpperCase());
+    const a=db.prepare('SELECT * FROM purchase_attempts WHERE id=?').get(s.toUpperCase()) || db.prepare('SELECT * FROM purchase_attempts WHERE id=?').get(s);
     if (a) return a;
     throw new CliError('not_found','purchase attempt not found');
   }

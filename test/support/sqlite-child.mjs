@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import { itemAdd, itemEdit, itemPurchase } from "../../src/commands.mjs";
+import { itemAdd, itemArchive, itemEdit, itemMove, itemPurchase, itemRemove, itemReopen, listCreate, listDelete, listRename } from "../../src/commands.mjs";
 import { createIdGenerator } from "../../src/ids.mjs";
 import { acquireLifecycleLease } from "../../src/lifecycle-lock.mjs";
 import { CURRENT_SCHEMA_VERSION, MIGRATIONS } from "../../src/schema.mjs";
@@ -325,6 +325,92 @@ try {
       } catch (e) {
         out({ ok: true, created: false, code: e.code || "internal", watches: real.prepare("SELECT COUNT(*) AS c FROM watches").get().c });
       }
+    } finally {
+      if (store) store.close();
+      lease.release();
+    }
+  } else if (scenario === "slice02-toctou-races") {
+    const now = nowFn();
+    const idgen = createIdGenerator();
+    const lease = await acquireLifecycleLease(args.db, { mode: "shared", timeoutMs: 5000 });
+    let store = null;
+    try {
+      store = await openStore(args.db, { now, idgen, lifecycleLease: lease });
+      const real = store.db;
+      const baseCtx = { db: real, dbPath: args.db, now, idgen };
+      const racingCtx = (onBegin) => {
+        let fired = false;
+        const db = new Proxy(real, {
+          get(t, prop) {
+            if (prop === "exec") {
+              return (sql) => {
+                if (sql === "BEGIN IMMEDIATE" && !fired) { fired = true; onBegin(); }
+                return t.exec(sql);
+              };
+            }
+            const v = t[prop];
+            return typeof v === "function" ? v.bind(t) : v;
+          },
+        });
+        return { ...baseCtx, db };
+      };
+      const capture = (fn) => {
+        try { return { ok: true, data: fn().data }; }
+        catch (e) { return { ok: false, code: e.code || "internal", message: e.message }; }
+      };
+      const l1 = listCreate(baseCtx, { positionals: ["RaceEmpty1"], flags: {} }).data.list;
+      const deleteNonEmpty = capture(() =>
+        listDelete(racingCtx(() => itemAdd(baseCtx, { positionals: ["Sneaky1"], flags: { list: l1.id } })), { positionals: [l1.id], flags: {} }),
+      );
+      const l2 = listCreate(baseCtx, { positionals: ["RaceEmpty2"], flags: {} }).data.list;
+      let sneaky2Id = null;
+      const deleteArchive = capture(() =>
+        listDelete(racingCtx(() => { sneaky2Id = itemAdd(baseCtx, { positionals: ["Sneaky2"], flags: { list: l2.id } }).data.item.id; }), { positionals: [l2.id], flags: { "archive-items": true } }),
+      );
+      const sneaky2Row = real.prepare("SELECT status, list_id FROM items WHERE id=?").get(sneaky2Id);
+      const l3 = listCreate(baseCtx, { positionals: ["RaceRenameDel"], flags: {} }).data.list;
+      const renameDeleted = capture(() =>
+        listRename(racingCtx(() => real.prepare("DELETE FROM lists WHERE id=?").run(l3.id)), { positionals: [l3.id], flags: { name: "Renamed" } }),
+      );
+      const i1 = itemAdd(baseCtx, { positionals: ["RaceEditDel1"], flags: {} }).data.item;
+      const editNotesDeleted = capture(() =>
+        itemEdit(racingCtx(() => real.prepare("DELETE FROM items WHERE id=?").run(i1.id)), { positionals: [i1.id], flags: { notes: "hello" } }),
+      );
+      const i2 = itemAdd(baseCtx, { positionals: ["RaceEditDel2"], flags: {} }).data.item;
+      const editMustDeleted = capture(() =>
+        itemEdit(racingCtx(() => real.prepare("DELETE FROM items WHERE id=?").run(i2.id)), { positionals: [i2.id], flags: { must: ["fast"] } }),
+      );
+      const i3 = itemAdd(baseCtx, { positionals: ["RaceArchDel"], flags: {} }).data.item;
+      const archiveDeleted = capture(() =>
+        itemArchive(racingCtx(() => real.prepare("DELETE FROM items WHERE id=?").run(i3.id)), { positionals: [i3.id], flags: {} }),
+      );
+      const i4 = itemAdd(baseCtx, { positionals: ["RaceReopenDel"], flags: {} }).data.item;
+      itemArchive(baseCtx, { positionals: [i4.id], flags: {} });
+      const reopenDeleted = capture(() =>
+        itemReopen(racingCtx(() => real.prepare("DELETE FROM items WHERE id=?").run(i4.id)), { positionals: [i4.id], flags: {} }),
+      );
+      const l4 = listCreate(baseCtx, { positionals: ["RaceMoveDest"], flags: {} }).data.list;
+      const i5 = itemAdd(baseCtx, { positionals: ["RaceMoveItem"], flags: {} }).data.item;
+      const moveDeletedDest = capture(() =>
+        itemMove(racingCtx(() => real.prepare("DELETE FROM lists WHERE id=?").run(l4.id)), { positionals: [i5.id], flags: { to: l4.id } }),
+      );
+      const i6 = itemAdd(baseCtx, { positionals: ["RaceDoubleRemove"], flags: {} }).data.item;
+      const removeDeleted = capture(() =>
+        itemRemove(racingCtx(() => real.prepare("DELETE FROM items WHERE id=?").run(i6.id)), { positionals: [i6.id], flags: {} }),
+      );
+      out({
+        ok: true,
+        deleteNonEmpty,
+        deleteArchive,
+        sneaky2Status: sneaky2Row?.status,
+        renameDeleted,
+        editNotesDeleted,
+        editMustDeleted,
+        archiveDeleted,
+        reopenDeleted,
+        moveDeletedDest,
+        removeDeleted,
+      });
     } finally {
       if (store) store.close();
       lease.release();

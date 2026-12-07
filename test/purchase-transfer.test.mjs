@@ -172,3 +172,74 @@ test('import independently validates completion TTL, event evidence and warned c
   const closed=other.ok(['export']);closed.data.purchase_attempts[0].events.at(-1).accept_duplicate_risk=0;
   assertImportRefused(closed,'purchase event history has an invalid transition or evidence');
 });
+
+test('import closes forged get-confirm without recheck, mismatched approval timestamps, premature re-approval, orphan currency and accepts reordered approvals',()=>{
+  // Forged confirmation_source='get' + user_requested=1 on completion_attempted with zero recheck events must fail.
+  const s=session(),a=approve(s,ready(s));assert.equal(begin(s,a).status,0);
+  s.ok(['purchase','confirm',a.id,'--checkout-id',a.checkout_id,'--provider-status','completed','--order-id','ord-1','--source','complete']);
+  const forgedGet=s.ok(['export']);
+  forgedGet.data.order_references[0].confirmation_source='get';
+  forgedGet.data.purchase_attempts[0].events.at(-1).user_requested=1;
+  assertImportRefused(forgedGet,'purchase event history has an invalid transition or evidence');
+
+  // Orphan currency without paid_total_minor on provider order_references must fail.
+  const orphanCur=s.ok(['export']);
+  orphanCur.data.order_references[0].currency='GBP';
+  assertImportRefused(orphanCur,'order_references.paid_total_minor is required with currency');
+
+  // Unknown currency exponent ZZZ on import must fail closed.
+  const badCur=s.ok(['export']);
+  badCur.data.purchase_attempts[0].currency='ZZZ';
+  assertImportRefused(badCur,'unsupported currency exponent; use manual-buy guidance');
+
+  // Re-approved attempt with reordered approvals array imports cleanly; premature re-approval (<15m) fails.
+  const s2=session(),a2=approve(s2,ready(s2));
+  const reapproved=s2.ok(['purchase','approve',a2.id,'--utterance','Buy again after expiry','--instrument-description','Selected card'],'2026-11-14T12:15:00.000Z').attempt;
+  assert.equal(begin(s2,reapproved,'2026-11-14T12:15:00.000Z').status,0);
+  const exp2=s2.ok(['export'],'2026-11-14T12:15:00.000Z');
+  const reordered=structuredClone(exp2);
+  reordered.data.purchase_attempts[0].approvals.reverse();
+  const target=session();
+  assert.equal(runCli(['import','-'],{db:target.db,input:JSON.stringify(reordered)}).status,0);
+
+  // Premature approved -> approved (<15m) must fail.
+  const premature=structuredClone(exp2);
+  const early='2026-11-14T12:05:00.000Z';
+  premature.data.purchase_attempts[0].updated_at=early;
+  premature.data.purchase_attempts[0].completion_attempted_at=early;
+  premature.data.purchase_attempts[0].approvals[0].voided_at=early;
+  premature.data.purchase_attempts[0].approvals[1].approved_at=early;
+  premature.data.purchase_attempts[0].events[3].recorded_at=early;
+  premature.data.purchase_attempts[0].events[4].recorded_at=early;
+  assertImportRefused(premature,'purchase event history has an invalid transition or evidence');
+
+  // Backdated 2nd approval sharing 1st approval timestamp while 2nd approved event is later must fail.
+  const s3=session(),a3=approve(s3,ready(s3));
+  s3.ok(['purchase','void-approval',a3.id,'--reason','recheck'],'2026-11-14T12:01:00.000Z');
+  s3.ok(['purchase','approve',a3.id,'--utterance','Buy after void','--instrument-description','Selected card'],'2026-11-14T12:02:00.000Z');
+  const mismatched=s3.ok(['export'],'2026-11-14T12:02:00.000Z');
+  mismatched.data.purchase_attempts[0].approvals[1].approved_at=NOW;
+  assertImportRefused(mismatched,'approval history disagrees with approval events');
+
+  // Candidate with null current_observation_id cannot produce an unexportable prepare line.
+  const s4=session(); const {candidate}=s4.seed('Coat');
+  const doc4=s4.ok(['export']);
+  doc4.data.candidate_offers[0].current_observation_id=null;
+  const s5=session();
+  assert.equal(runCli(['import','-'],{db:s5.db,input:JSON.stringify(doc4)}).status,0);
+  const badPrep=s5.call(['purchase','prepare','Coat','--candidate',candidate.id,'--shop','fixture.example','--product-id','p','--variant-id','v','--checked-at',NOW,'--price-minor','2000','--currency','GBP','--country','GB']);
+  assert.equal(badPrep.status,2);
+  assert.equal(s5.call(['export']).status,0);
+
+  // Confirmed 2-item group after removing one terminal member still round-trips through import.
+  const s6=session(),one=s6.seed('Coat'),two=s6.seed('Hat');
+  const g=s6.prepare('Coat',one.candidate,['--line',JSON.stringify({item_ref:'Hat',candidate_ref:two.candidate.id,product_id:'p2',variant_id:'v2',quantity:1,checked_at:NOW,price_minor:2000,currency:'GBP',selected_options:[]})]);
+  s6.ok(['purchase','update',g.id,'--checkout-id','group-rem','--provider-status','ready_for_complete','--total-minor','4000','--address-id','home','--private-terms-digest','a'.repeat(64),...g.lines.flatMap((l,i)=>['--line-update',JSON.stringify({id:l.id,shop_line_id:`l-${i}`,checkout_unit_minor:2000,checkout_line_minor:2000})])]);
+  const ga=approve(s6,{...g,checkout_id:'group-rem'});
+  assert.equal(begin(s6,ga).status,0);
+  s6.ok(['purchase','confirm',g.id,'--checkout-id','group-rem','--provider-status','completed','--order-id','ord-group-rem','--source','complete','--paid-total-minor','4000','--currency','GBP']);
+  s6.ok(['item','remove','Coat']);
+  const partialGroup=s6.ok(['export']);
+  const s7=session();
+  assert.equal(runCli(['import','-'],{db:s7.db,input:JSON.stringify(partialGroup)}).status,0);
+});

@@ -5,7 +5,7 @@ import { APPROVAL_TTL_MS, PURCHASE_TRANSITIONS, validPurchaseTransition, PURCHAS
 import { randomUUID } from "node:crypto";
 import { CliError } from "./errors.mjs";
 import { compareItems, findItems, getDefaultList, resolveAttemptRef, resolveCandidateRef, resolveItemRef, resolvePurchaseItemRef, resolveListRef } from "./resolve.mjs";
-import { catalogMinorText, decimalToPurchaseMinor, compareMoney, deliveredTotal, moneyPair } from "./money.mjs";
+import { catalogMinorText, decimalToPurchaseMinor, compareMoney, deliveredTotal, moneyPair, validateCurrencyMoney2dp } from "./money.mjs";
 import { CANDIDATE_AVAILABILITIES, CANDIDATE_CONDITIONS } from "./schema.mjs";
 import { mapSqliteError } from "./store.mjs";
 import {
@@ -88,7 +88,7 @@ export function txn(db, fn) {
     if (/UNIQUE constraint failed: lists\.name_ci/i.test(e.message || "")) {
       throw new CliError("name_exists", "a list with that name already exists");
     }
-    if (/CONSTRAINT/i.test(`${e.code || ""} ${e.message || ""}`) && /lists/i.test(e.message || "")) {
+    if (/CONSTRAINT/i.test(`${e.code || ""} ${e.message || ""}`) && /lists\.name_ci/i.test(e.message || "")) {
       throw new CliError("name_exists", "a list with that name already exists");
     }
     throw e;
@@ -109,13 +109,34 @@ export function stopWatchesForItems(db, itemIds, reason, ts) {
   }
 }
 
+const REQ_CONTROL_RE = /[\x00-\x1f\x7f-\x9f]/;
+const REQ_INVISIBLE_RE = /[\u00ad\u034f\u061c\u180e\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]/g;
+
+function validateRequirements(texts, kind) {
+  const out = [];
+  const seen = new Set();
+  for (const raw of texts) {
+    if (typeof raw !== "string") invalid(`${kind} requirement must be a string`);
+    if (REQ_CONTROL_RE.test(raw)) invalid(`${kind} requirement must not contain control characters`);
+    const s = raw.trim();
+    if (!s || !s.replace(REQ_INVISIBLE_RE, "").trim()) invalid(`${kind} requirement must not be empty`);
+    if (s.length > 5000) invalid(`${kind} requirement is too long`);
+    const key = s.toLowerCase();
+    if (!seen.has(key)) {
+      seen.add(key);
+      out.push(s);
+    }
+  }
+  return out;
+}
+
 function setRequirements(ctx, itemId, kind, texts) {
+  const clean = validateRequirements(texts, kind);
   ctx.db.prepare("DELETE FROM item_requirements WHERE item_id = ? AND kind = ?").run(itemId, kind);
-  // Recompute positions across all kinds? Positions are per (item,kind) via unique.
-  texts.forEach((text, i) => {
-    ctx.db
-      .prepare("INSERT INTO item_requirements(id, item_id, kind, text, position, created_at) VALUES (?,?,?,?,?,?)")
-      .run(ctx.idgen(), itemId, kind, text, i, ctx.now());
+  const insert = ctx.db.prepare("INSERT INTO item_requirements(id, item_id, kind, text, position, created_at) VALUES (?,?,?,?,?,?)");
+  const ts = ctx.now();
+  clean.forEach((text, i) => {
+    insert.run(ctx.idgen(), itemId, kind, text, i, ts);
   });
 }
 
@@ -124,21 +145,39 @@ function parseBudget(flags, existing) {
   const hasCurrency = flags["budget-currency"] !== undefined;
   const hasKind = flags["budget-kind"] !== undefined;
   if (!hasAmount && !hasCurrency && !hasKind) return existing ?? null;
-  const amount = hasAmount ? validateMoney(flags["budget-amount"], "budget amount") : existing?.amount;
   const currency = hasCurrency ? validateCurrency(flags["budget-currency"], "budget currency") : existing?.currency;
-  if ((amount === undefined) !== (currency === undefined) || !amount || !currency) {
+  const rawAmount = hasAmount ? flags["budget-amount"] : existing?.amount;
+  if ((rawAmount === undefined) !== (currency === undefined) || rawAmount === undefined || !currency) {
     invalid("budget amount and currency must be given together");
   }
+  const amount = validateCurrencyMoney2dp(rawAmount, currency, "budget amount");
   const kind = hasKind ? validateEnum(flags["budget-kind"], ["firm_max", "target"], "budget kind") : (existing ? existing.kind : "target");
   return { amount, currency, kind };
 }
 
+function normalizeDuplicateLink(raw) {
+  const trimmed = String(raw).trim();
+  try {
+    const u = new URL(trimmed);
+    if (u.protocol === "http:" || u.protocol === "https:") {
+      if (u.pathname.length > 1 && u.pathname.endsWith("/")) {
+        u.pathname = u.pathname.replace(/\/+$/, "") || "/";
+      }
+      return u.href;
+    }
+  } catch { /* plain-text non-URL link */ }
+  return trimmed;
+}
+
 function duplicateWarnings(db, item) {
   const rows = db.prepare("SELECT * FROM items WHERE status = 'active' AND id <> ?").all(item.id);
+  const itemLink = item.link ? normalizeDuplicateLink(item.link) : null;
+  const itemTitle = item.title.trim().toLowerCase();
+  const itemModel = item.model ? String(item.model).trim().toLowerCase() : null;
   const matches = rows.filter((r) => {
-    if (item.link && r.link && String(r.link).trim() === String(item.link).trim()) return true;
-    if (item.model && r.list_id === item.list_id && r.title.toLowerCase() === item.title.toLowerCase()
-        && String(r.model || "").toLowerCase() === String(item.model).toLowerCase()) return true;
+    if (itemLink && r.link && normalizeDuplicateLink(r.link) === itemLink) return true;
+    if (itemModel && r.list_id === item.list_id && r.title.trim().toLowerCase() === itemTitle
+        && String(r.model || "").trim().toLowerCase() === itemModel) return true;
     return false;
   });
   if (!matches.length) return null;
@@ -156,11 +195,13 @@ function duplicateWarnings(db, item) {
 export function listCreate(ctx, { positionals }) {
   const name = validateName(positionals[0], "list name");
   const ci = nameCi(name);
-  const existing = ctx.db.prepare("SELECT id FROM lists WHERE name_ci = ?").get(ci);
-  if (existing) throw new CliError("name_exists", `list already exists: ${name}`);
-  const id = txn(ctx.db, () => insertList(ctx, name));
-  const row = ctx.db.prepare("SELECT * FROM lists WHERE id = ?").get(id);
-  return { data: { list: listView(ctx.db, row) } };
+  return txn(ctx.db, () => {
+    const existing = ctx.db.prepare("SELECT id FROM lists WHERE name_ci = ?").get(ci);
+    if (existing) throw new CliError("name_exists", `list already exists: ${name}`);
+    const id = insertList(ctx, name);
+    const row = ctx.db.prepare("SELECT * FROM lists WHERE id = ?").get(id);
+    return { data: { list: listView(ctx.db, row) } };
+  });
 }
 
 function insertList(ctx, name) {
@@ -182,44 +223,48 @@ export function listView(db, row) {
 }
 
 export function listList(ctx) {
-  const rows = ctx.db.prepare("SELECT * FROM lists ORDER BY is_default DESC, created_at ASC, id ASC").all();
-  return { data: { lists: rows.map((r) => listView(ctx.db, r)) } };
+  return readSnapshot(ctx.db, () => {
+    const rows = ctx.db.prepare("SELECT * FROM lists ORDER BY is_default DESC, created_at ASC, id ASC").all();
+    return { data: { lists: rows.map((r) => listView(ctx.db, r)) } };
+  });
 }
 
 export function listTitles(ctx, { positionals }) {
-  const list = resolveListRef(ctx.db, positionals[0]);
-  const rows = ctx.db.prepare("SELECT title, id, priority, created_at FROM items WHERE list_id=? AND status='active'").all(list.id);
-  return { data: { titles: rows.sort(compareItems).map(row => row.title) } };
+  return readSnapshot(ctx.db, () => {
+    const list = resolveListRef(ctx.db, positionals[0]);
+    const rows = ctx.db.prepare("SELECT title, id, priority, created_at FROM items WHERE list_id=? AND status='active'").all(list.id);
+    return { data: { titles: rows.sort(compareItems).map(row => row.title) } };
+  });
 }
 
 export function listRename(ctx, { positionals, flags }) {
-  const list = resolveListRef(ctx.db, positionals[0]);
-  const name = validateName(flags.name, "list name");
-  const ci = nameCi(name);
-  const clash = ctx.db.prepare("SELECT id FROM lists WHERE name_ci = ? AND id <> ?").get(ci, list.id);
-  if (clash) throw new CliError("name_exists", `list already exists: ${name}`);
-  txn(ctx.db, () => {
+  return txn(ctx.db, () => {
+    const list = resolveListRef(ctx.db, positionals[0]);
+    const name = validateName(flags.name, "list name");
+    const ci = nameCi(name);
+    const clash = ctx.db.prepare("SELECT id FROM lists WHERE name_ci = ? AND id <> ?").get(ci, list.id);
+    if (clash) throw new CliError("name_exists", `list already exists: ${name}`);
     ctx.db.prepare("UPDATE lists SET name=?, name_ci=?, updated_at=? WHERE id=?").run(name, ci, ctx.now(), list.id);
+    const row = ctx.db.prepare("SELECT * FROM lists WHERE id = ?").get(list.id);
+    return { data: { list: listView(ctx.db, row) } };
   });
-  const row = ctx.db.prepare("SELECT * FROM lists WHERE id = ?").get(list.id);
-  return { data: { list: listView(ctx.db, row) } };
 }
 
 export function listDelete(ctx, { positionals, flags }) {
-  const list = resolveListRef(ctx.db, positionals[0]);
-  if (list.is_default) throw new CliError("default_list", "the default list cannot be deleted");
-  if (flags["move-items-to"] !== undefined && flags["archive-items"]) invalid("--move-items-to and --archive-items cannot be combined");
-  const count = ctx.db.prepare("SELECT COUNT(*) AS c FROM items WHERE list_id = ?").get(list.id).c;
-  if (count > 0 && flags["move-items-to"] === undefined && !flags["archive-items"]) {
-    throw new CliError("list_not_empty", `list is not empty: ${list.name}`, { details: { item_count: count } });
-  }
-  // A supplied move target is always validated, even for an empty list.
-  let moveTarget = null;
-  if (flags["move-items-to"] !== undefined) {
-    moveTarget = resolveListRef(ctx.db, flags["move-items-to"]);
-    if (moveTarget.id === list.id) invalid("cannot move items into the list being deleted");
-  }
-  txn(ctx.db, () => {
+  return txn(ctx.db, () => {
+    const list = resolveListRef(ctx.db, positionals[0]);
+    if (list.is_default) throw new CliError("default_list", "the default list cannot be deleted");
+    if (flags["move-items-to"] !== undefined && flags["archive-items"]) invalid("--move-items-to and --archive-items cannot be combined");
+    const count = ctx.db.prepare("SELECT COUNT(*) AS c FROM items WHERE list_id = ?").get(list.id).c;
+    if (count > 0 && flags["move-items-to"] === undefined && !flags["archive-items"]) {
+      throw new CliError("list_not_empty", `list is not empty: ${list.name}`, { details: { item_count: count } });
+    }
+    // A supplied move target is always validated, even for an empty list.
+    let moveTarget = null;
+    if (flags["move-items-to"] !== undefined) {
+      moveTarget = resolveListRef(ctx.db, flags["move-items-to"]);
+      if (moveTarget.id === list.id) invalid("cannot move items into the list being deleted");
+    }
     if (count > 0 && moveTarget) {
       ctx.db.prepare("UPDATE items SET list_id=?, updated_at=? WHERE list_id=?").run(moveTarget.id, ctx.now(), list.id);
     } else if (count > 0 && flags["archive-items"]) {
@@ -230,8 +275,8 @@ export function listDelete(ctx, { positionals, flags }) {
       ctx.db.prepare("UPDATE items SET list_id=?, updated_at=? WHERE list_id=?").run(def.id, ctx.now(), list.id);
     }
     ctx.db.prepare("DELETE FROM lists WHERE id=?").run(list.id);
+    return { data: { deleted: true, list: { id: list.id, name: list.name } } };
   });
-  return { data: { deleted: true, list: { id: list.id, name: list.name } } };
 }
 
 // --- Items ---
@@ -248,6 +293,10 @@ function insertItem(ctx, { positionals, flags }) {
   const priority = flags.priority !== undefined ? validateEnum(flags.priority, ["low", "medium", "high"], "priority") : "medium";
   const quantity = flags.quantity !== undefined ? validateQuantity(flags.quantity) : 1;
   const budget = parseBudget(flags, null);
+  const reqs = {};
+  for (const k of ["must", "prefer", "avoid"]) {
+    if (flags[k] && flags[k].length) reqs[k] = validateRequirements(flags[k], k);
+  }
   const id = ctx.idgen();
   const ts = ctx.now();
   const vals = {};
@@ -257,7 +306,7 @@ function insertItem(ctx, { positionals, flags }) {
       .run(id, list.id, title, kind, "active", vals.link, vals.model, vals.variant, vals.condition, vals.category, vals.recipient, quantity, vals.notes, priority, flags.shortlisted ? 1 : 0,
         budget ? budget.amount : null, budget ? budget.currency : null, budget ? budget.kind : null, ts, ts);
   for (const k of ["must", "prefer", "avoid"]) {
-    if (flags[k] && flags[k].length) setRequirements(ctx, id, k, flags[k]);
+    if (reqs[k]) setRequirements(ctx, id, k, reqs[k]);
   }
   const row = ctx.db.prepare("SELECT * FROM items WHERE id=?").get(id);
   const warnings = duplicateWarnings(ctx.db, row);
@@ -267,6 +316,7 @@ function insertItem(ctx, { positionals, flags }) {
 }
 
 export function cardSave(ctx, { positionals, flags }) {
+  validateName(positionals[0], "title");
   const listName = {wishlist:"Wishlist", shopping:"Shopping list"}[validateEnum(flags.list, ["wishlist","shopping"], "list")];
   const link = productUrl(flags.link);
   const identity = savedProductIdentity(link);
@@ -286,72 +336,78 @@ export function cardSave(ctx, { positionals, flags }) {
 }
 
 export function itemList(ctx, { flags }) {
-  const status = flags.status !== undefined ? validateEnum(flags.status, ["active", "purchased", "archived", "all"], "status") : "active";
-  const priorityFilter = flags.priority !== undefined ? validateEnum(flags.priority, ["low", "medium", "high"], "priority") : undefined;
-  const kindFilter = flags.kind !== undefined ? validateEnum(flags.kind, ["specific", "need"], "kind") : undefined;
-  let rows = ctx.db.prepare("SELECT * FROM items").all();
-  if (status !== "all") rows = rows.filter((r) => r.status === status);
-  if (flags.list !== undefined) {
-    const list = resolveListRef(ctx.db, flags.list);
-    rows = rows.filter((r) => r.list_id === list.id);
-  }
-  if (flags.shortlisted) rows = rows.filter((r) => r.shortlisted);
-  if (priorityFilter !== undefined) rows = rows.filter((r) => r.priority === priorityFilter);
-  if (kindFilter !== undefined) rows = rows.filter((r) => r.kind === kindFilter);
-  rows.sort(compareItems);
-  return { data: { items: rows.map((r) => buildItemView(ctx.db, r)) } };
+  return readSnapshot(ctx.db, () => {
+    const status = flags.status !== undefined ? validateEnum(flags.status, ["active", "purchased", "archived", "all"], "status") : "active";
+    const priorityFilter = flags.priority !== undefined ? validateEnum(flags.priority, ["low", "medium", "high"], "priority") : undefined;
+    const kindFilter = flags.kind !== undefined ? validateEnum(flags.kind, ["specific", "need"], "kind") : undefined;
+    let rows = ctx.db.prepare("SELECT * FROM items").all();
+    if (status !== "all") rows = rows.filter((r) => r.status === status);
+    if (flags.list !== undefined) {
+      const list = resolveListRef(ctx.db, flags.list);
+      rows = rows.filter((r) => r.list_id === list.id);
+    }
+    if (flags.shortlisted) rows = rows.filter((r) => r.shortlisted);
+    if (priorityFilter !== undefined) rows = rows.filter((r) => r.priority === priorityFilter);
+    if (kindFilter !== undefined) rows = rows.filter((r) => r.kind === kindFilter);
+    rows.sort(compareItems);
+    return { data: { items: rows.map((r) => buildItemView(ctx.db, r)) } };
+  });
 }
 
 export function itemShow(ctx, { positionals }) {
-  const row = resolveItemRef(ctx.db, positionals[0]);
-  return { data: { item: buildItemView(ctx.db, row) } };
+  return readSnapshot(ctx.db, () => {
+    const row = resolveItemRef(ctx.db, positionals[0]);
+    return { data: { item: buildItemView(ctx.db, row) } };
+  });
 }
 
 export function itemFind(ctx, { positionals, flags }) {
-  const text = String(positionals[0] ?? "");
-  if (!text.trim()) invalid("find text must not be empty");
-  const status = flags.status !== undefined ? validateEnum(flags.status, ["active", "purchased", "archived", "all"], "status") : undefined;
-  let listId;
-  if (flags.list !== undefined) listId = resolveListRef(ctx.db, flags.list).id;
-  const rows = findItems(ctx.db, text, { status, listId });
-  return { data: { items: rows.map((r) => buildItemView(ctx.db, r)) } };
+  return readSnapshot(ctx.db, () => {
+    const text = String(positionals[0] ?? "");
+    if (!text.trim()) invalid("find text must not be empty");
+    const status = flags.status !== undefined ? validateEnum(flags.status, ["active", "purchased", "archived", "all"], "status") : undefined;
+    let listId;
+    if (flags.list !== undefined) listId = resolveListRef(ctx.db, flags.list).id;
+    const rows = findItems(ctx.db, text, { status, listId });
+    return { data: { items: rows.map((r) => buildItemView(ctx.db, r)) } };
+  });
 }
 
 export function itemEdit(ctx, { positionals, flags }) {
-  const row = resolveItemRef(ctx.db, positionals[0]);
-  // Contradictory flags
-  if (flags.shortlist && flags.unshortlist) invalid("--shortlist and --unshortlist cannot be combined");
-  const clearMap = { "clear-link": "link", "clear-model": "model", "clear-variant": "variant", "clear-condition": "condition", "clear-category": "category", "clear-recipient": "recipient", "clear-notes": "notes" };
-  for (const [cf, field] of Object.entries(clearMap)) {
-    if (flags[cf] && flags[field] !== undefined) invalid(`--${field} and --${cf} cannot be combined`);
-  }
-  if (flags["clear-budget"] && (flags["budget-amount"] !== undefined || flags["budget-currency"] !== undefined || flags["budget-kind"] !== undefined)) {
-    invalid("--clear-budget cannot be combined with budget flags");
-  }
-  const updates = {};
-  if (flags.title !== undefined) updates.title = validateName(flags.title, "title");
-  if (flags.kind !== undefined) updates.kind = validateEnum(flags.kind, ["specific", "need"], "kind");
-  if (flags.priority !== undefined) updates.priority = validateEnum(flags.priority, ["low", "medium", "high"], "priority");
-  if (flags.quantity !== undefined) updates.quantity = validateQuantity(flags.quantity);
-  for (const f of TEXT_FIELDS) if (flags[f] !== undefined) updates[f] = optionalText(flags[f], f);
-  for (const [cf, field] of Object.entries(clearMap)) if (flags[cf]) updates[field] = null;
-  if (flags.shortlist) updates.shortlisted = 1;
-  if (flags.unshortlist) updates.shortlisted = 0;
-  if (flags.list !== undefined) updates.list_id = resolveListRef(ctx.db, flags.list).id;
-  const clearReq = flags["clear-requirements"];
-  if (clearReq !== undefined) validateEnum(clearReq, ["must", "prefer", "avoid", "all"], "clear-requirements");
-  for (const k of ["must", "prefer", "avoid"]) {
-    if (flags[k] && flags[k].length && (clearReq === k || clearReq === "all")) invalid(`--${k} and --clear-requirements cannot be combined`);
-  }
-  txn(ctx.db, () => {
-    // Re-read and merge the current budget inside the write transaction so a
-    // concurrent edit committed since resolveItemRef is not overwritten.
+  return txn(ctx.db, () => {
+    const row = resolveItemRef(ctx.db, positionals[0]);
+    // Contradictory flags
+    if (flags.shortlist && flags.unshortlist) invalid("--shortlist and --unshortlist cannot be combined");
+    const clearMap = { "clear-link": "link", "clear-model": "model", "clear-variant": "variant", "clear-condition": "condition", "clear-category": "category", "clear-recipient": "recipient", "clear-notes": "notes" };
+    for (const [cf, field] of Object.entries(clearMap)) {
+      if (flags[cf] && flags[field] !== undefined) invalid(`--${field} and --${cf} cannot be combined`);
+    }
+    if (flags["clear-budget"] && (flags["budget-amount"] !== undefined || flags["budget-currency"] !== undefined || flags["budget-kind"] !== undefined)) {
+      invalid("--clear-budget cannot be combined with budget flags");
+    }
+    const updates = {};
+    if (flags.title !== undefined) updates.title = validateName(flags.title, "title");
+    if (flags.kind !== undefined) updates.kind = validateEnum(flags.kind, ["specific", "need"], "kind");
+    if (flags.priority !== undefined) updates.priority = validateEnum(flags.priority, ["low", "medium", "high"], "priority");
+    if (flags.quantity !== undefined) updates.quantity = validateQuantity(flags.quantity);
+    for (const f of TEXT_FIELDS) if (flags[f] !== undefined) updates[f] = optionalText(flags[f], f);
+    for (const [cf, field] of Object.entries(clearMap)) if (flags[cf]) updates[field] = null;
+    if (flags.shortlist) updates.shortlisted = 1;
+    if (flags.unshortlist) updates.shortlisted = 0;
+    if (flags.list !== undefined) updates.list_id = resolveListRef(ctx.db, flags.list).id;
+    const clearReq = flags["clear-requirements"];
+    if (clearReq !== undefined) validateEnum(clearReq, ["must", "prefer", "avoid", "all"], "clear-requirements");
+    const reqs = {};
+    for (const k of ["must", "prefer", "avoid"]) {
+      if (flags[k] && flags[k].length) {
+        if (clearReq === k || clearReq === "all") invalid(`--${k} and --clear-requirements cannot be combined`);
+        reqs[k] = validateRequirements(flags[k], k);
+      }
+    }
     let budgetUpdate;
     if (flags["clear-budget"]) budgetUpdate = null;
     else if (flags["budget-amount"] !== undefined || flags["budget-currency"] !== undefined || flags["budget-kind"] !== undefined) {
-      const current = ctx.db.prepare("SELECT * FROM items WHERE id=?").get(row.id);
-      if (!current) throw new CliError("not_found", `item not found: ${positionals[0]}`, { details: { candidates: [] } });
-      const existing = current.budget_amount ? { amount: current.budget_amount, currency: current.budget_currency, kind: current.budget_kind } : null;
+      const existing = row.budget_amount ? { amount: row.budget_amount, currency: row.budget_currency, kind: row.budget_kind } : null;
       budgetUpdate = parseBudget(flags, existing);
     }
     if (budgetUpdate !== undefined) {
@@ -367,97 +423,92 @@ export function itemEdit(ctx, { positionals, flags }) {
       ctx.db.prepare("UPDATE items SET updated_at=? WHERE id=?").run(ctx.now(), row.id);
     }
     for (const k of ["must", "prefer", "avoid"]) {
-      if (flags[k] && flags[k].length) setRequirements(ctx, row.id, k, flags[k]);
+      if (reqs[k]) setRequirements(ctx, row.id, k, reqs[k]);
     }
     if (clearReq === "all") {
       ctx.db.prepare("DELETE FROM item_requirements WHERE item_id=?").run(row.id);
     } else if (clearReq) {
       ctx.db.prepare("DELETE FROM item_requirements WHERE item_id=? AND kind=?").run(row.id, clearReq);
     }
+    const fresh = ctx.db.prepare("SELECT * FROM items WHERE id=?").get(row.id);
+    return { data: { item: buildItemView(ctx.db, fresh) } };
   });
-  const fresh = ctx.db.prepare("SELECT * FROM items WHERE id=?").get(row.id);
-  return { data: { item: buildItemView(ctx.db, fresh) } };
 }
 
 export function itemMove(ctx, { positionals, flags }) {
-  const row = resolveItemRef(ctx.db, positionals[0]);
-  if (flags.to === undefined) invalid("--to is required");
-  const target = resolveListRef(ctx.db, flags.to);
-  const moved = target.id !== row.list_id;
-  if (moved) {
-    txn(ctx.db, () => {
+  return txn(ctx.db, () => {
+    const row = resolveItemRef(ctx.db, positionals[0]);
+    if (flags.to === undefined) invalid("--to is required");
+    const target = resolveListRef(ctx.db, flags.to);
+    const moved = target.id !== row.list_id;
+    if (moved) {
       ctx.db.prepare("UPDATE items SET list_id=?, updated_at=? WHERE id=?").run(target.id, ctx.now(), row.id);
-    });
-  }
-  const fresh = ctx.db.prepare("SELECT * FROM items WHERE id=?").get(row.id);
-  return { data: { item: buildItemView(ctx.db, fresh), moved } };
+    }
+    const fresh = ctx.db.prepare("SELECT * FROM items WHERE id=?").get(row.id);
+    return { data: { item: buildItemView(ctx.db, fresh), moved } };
+  });
 }
 
 export function itemArchive(ctx, { positionals }) {
-  const row = resolveItemRef(ctx.db, positionals[0]);
-  const changed = row.status !== "archived";
-  if (changed) {
-    txn(ctx.db, () => {
+  return txn(ctx.db, () => {
+    const row = resolveItemRef(ctx.db, positionals[0]);
+    const changed = row.status !== "archived";
+    if (changed) {
       ctx.db.prepare("UPDATE items SET status='archived', updated_at=? WHERE id=?").run(ctx.now(), row.id);
       stopWatchesForItems(ctx.db, [row.id], "archived", ctx.now());
-    });
-  }
-  const fresh = ctx.db.prepare("SELECT * FROM items WHERE id=?").get(row.id);
-  return { data: { item: buildItemView(ctx.db, fresh), changed } };
+    }
+    const fresh = ctx.db.prepare("SELECT * FROM items WHERE id=?").get(row.id);
+    return { data: { item: buildItemView(ctx.db, fresh), changed } };
+  });
 }
 
 export function itemReopen(ctx, { positionals }) {
-  const row = resolveItemRef(ctx.db, positionals[0]);
-  const changed = row.status !== "active";
-  if (changed) {
-    txn(ctx.db, () => {
+  return txn(ctx.db, () => {
+    const row = resolveItemRef(ctx.db, positionals[0]);
+    const changed = row.status !== "active";
+    if (changed) {
       if (confirmedProviderForItem(ctx.db,row.id)) throw new CliError('invalid_transition','provider-confirmed purchases cannot be reopened; reversal is deferred');
       ctx.db.prepare("UPDATE items SET status='active', purchase_date=NULL, purchase_amount=NULL, purchase_currency=NULL, purchase_where=NULL, purchase_order_ref=NULL, updated_at=? WHERE id=?").run(ctx.now(), row.id);
-    });
-  }
-  const fresh = ctx.db.prepare("SELECT * FROM items WHERE id=?").get(row.id);
-  return { data: { item: buildItemView(ctx.db, fresh), changed } };
+    }
+    const fresh = ctx.db.prepare("SELECT * FROM items WHERE id=?").get(row.id);
+    return { data: { item: buildItemView(ctx.db, fresh), changed } };
+  });
 }
 
 export function itemPurchase(ctx, { positionals, flags }) {
-  const row = resolveItemRef(ctx.db, positionals[0]);
-  const hasPrice = flags.price !== undefined;
-  const hasCurrency = flags.currency !== undefined;
-  if (hasPrice !== hasCurrency) invalid("price and currency must be given together");
-  // Omitted date defaults to today (UTC), including repeat purchases.
-  // Omitted price/currency/where preserve any prior purchase record
-  // (purchased, or archived with purchase fields kept).
-  const purchaseDate = flags.date !== undefined ? validateDate(flags.date, "purchase date") : ctx.now().slice(0, 10);
-  const suppliedAmount = hasPrice ? validateMoney(flags.price, "price") : undefined;
-  const suppliedCurrency = hasCurrency ? validateCurrency(flags.currency) : undefined;
-  const suppliedWhere = flags.where !== undefined ? optionalText(flags.where, "where") : undefined;
-  if (suppliedWhere != null) purchaseText(suppliedWhere, "where", 5000);
-  txn(ctx.db, () => {
-    // Re-read and merge the current purchase record inside the write
-    // transaction so a concurrent purchase committed since resolveItemRef
-    // is not overwritten by stale preserved fields.
-    const current = ctx.db.prepare("SELECT * FROM items WHERE id=?").get(row.id);
-    if (!current) throw new CliError("not_found", `item not found: ${positionals[0]}`, { details: { candidates: [] } });
+  return txn(ctx.db, () => {
+    const current = resolveItemRef(ctx.db, positionals[0]);
+    const hasPrice = flags.price !== undefined;
+    const hasCurrency = flags.currency !== undefined;
+    if (hasPrice !== hasCurrency) invalid("price and currency must be given together");
+    // Omitted date defaults to today (UTC), including repeat purchases.
+    // Omitted price/currency/where preserve any prior purchase record
+    // (purchased, or archived with purchase fields kept).
+    const purchaseDate = flags.date !== undefined ? validateDate(flags.date, "purchase date") : ctx.now().slice(0, 10);
+    const suppliedCurrency = hasCurrency ? validateCurrency(flags.currency) : undefined;
+    const suppliedAmount = hasPrice ? validateCurrencyMoney2dp(flags.price, suppliedCurrency, "price") : undefined;
+    const suppliedWhere = flags.where !== undefined ? optionalText(flags.where, "where") : undefined;
+    if (suppliedWhere != null) purchaseText(suppliedWhere, "where", 5000);
     guardManualPurchase(ctx,current.id);
     const orderRef=flags['order-ref']===undefined?current.purchase_order_ref:purchaseRef(flags['order-ref'],'order_ref',500);
     const hasPriorPurchase =
-      current.purchase_date !== null || current.purchase_amount !== null || current.purchase_currency !== null || current.purchase_where !== null;
+      current.purchase_date !== null || current.purchase_amount !== null || current.purchase_currency !== null || current.purchase_where !== null || current.purchase_order_ref !== null;
     const amount = suppliedAmount !== undefined ? suppliedAmount : (hasPriorPurchase ? current.purchase_amount : null);
     const currency = suppliedCurrency !== undefined ? suppliedCurrency : (hasPriorPurchase ? current.purchase_currency : null);
     const where = suppliedWhere !== undefined ? suppliedWhere : (hasPriorPurchase ? current.purchase_where : null);
     ctx.db.prepare("UPDATE items SET status='purchased', purchase_date=?, purchase_amount=?, purchase_currency=?, purchase_where=?, updated_at=? WHERE id=?")
-      .run(purchaseDate, amount, currency, where ?? null, ctx.now(), row.id);
-    ctx.db.prepare("UPDATE items SET purchase_order_ref=? WHERE id=?").run(orderRef??null,row.id);
-    stopWatchesForItems(ctx.db, [row.id], "purchased", ctx.now());
+      .run(purchaseDate, amount, currency, where ?? null, ctx.now(), current.id);
+    ctx.db.prepare("UPDATE items SET purchase_order_ref=? WHERE id=?").run(orderRef??null,current.id);
+    stopWatchesForItems(ctx.db, [current.id], "purchased", ctx.now());
+    const fresh = ctx.db.prepare("SELECT * FROM items WHERE id=?").get(current.id);
+    return { data: { item: buildItemView(ctx.db, fresh) } };
   });
-  const fresh = ctx.db.prepare("SELECT * FROM items WHERE id=?").get(row.id);
-  return { data: { item: buildItemView(ctx.db, fresh) } };
 }
 
 export function itemRemove(ctx, { positionals }) {
-  const row = resolveItemRef(ctx.db, positionals[0]);
-  const view = buildItemView(ctx.db, row);
-  txn(ctx.db, () => {
+  return txn(ctx.db, () => {
+    const row = resolveItemRef(ctx.db, positionals[0]);
+    const view = buildItemView(ctx.db, row);
     const open=openAttemptsForItem(ctx.db,row.id)[0];
     if (open) purchaseTransitionError(open,'open purchase history prevents item removal');
     const attempts=ctx.db.prepare('SELECT attempt_id FROM purchase_attempt_lines WHERE item_id=?').all(row.id);
@@ -469,30 +520,32 @@ export function itemRemove(ctx, { positionals }) {
     ctx.db.prepare("DELETE FROM items WHERE id=?").run(row.id);
     // Remove orphaned checkout history only after its last terminal member.
     for (const a of attempts) ctx.db.prepare('DELETE FROM purchase_attempts WHERE id=? AND NOT EXISTS (SELECT 1 FROM purchase_attempt_lines WHERE attempt_id=?)').run(a.attempt_id,a.attempt_id);
+    return { data: { removed: true, item: view } };
   });
-  return { data: { removed: true, item: view } };
 }
 
 export function info(ctx) {
-  const def = getDefaultList(ctx.db);
-  const lists = ctx.db.prepare("SELECT COUNT(*) AS c FROM lists").get().c;
-  const items = ctx.db.prepare("SELECT COUNT(*) AS c FROM items").get().c;
-  const active = ctx.db.prepare("SELECT COUNT(*) AS c FROM items WHERE status='active'").get().c;
-  const candidates = ctx.db.prepare("SELECT COUNT(*) AS c FROM candidate_offers").get().c;
-  const decisions = ctx.db.prepare("SELECT COUNT(*) AS c FROM decisions").get().c;
-  const purchaseCounts=Object.fromEntries(['purchase_attempts','purchase_approvals','purchase_attempt_events','order_references'].map(t=>[t,ctx.db.prepare(`SELECT COUNT(*) AS n FROM ${t}`).get().n]));
-  const orderCounts={orders:ctx.db.prepare("SELECT COUNT(*) AS n FROM orders").get().n,open_orders:ctx.db.prepare("SELECT COUNT(*) AS n FROM orders WHERE status NOT IN ('delivered','cancelled') AND disposition IS NULL").get().n};
-  const purchaseStates=Object.fromEntries(PURCHASE_STATES.map(state=>[state,ctx.db.prepare('SELECT COUNT(*) AS n FROM purchase_attempts WHERE state=?').get(state).n]));
-  const versionRow = ctx.db.prepare("PRAGMA user_version").get();
-  return {
-    data: {
-      db_path: ctx.dbPath,
-      schema_version: versionRow.user_version,
-      default_list_id: def.id,
-      counts: { lists, items, active_items: active, candidates, decisions, ...purchaseCounts, ...orderCounts },
-      purchase_states: purchaseStates,
-    },
-  };
+  return readSnapshot(ctx.db, () => {
+    const def = getDefaultList(ctx.db);
+    const lists = ctx.db.prepare("SELECT COUNT(*) AS c FROM lists").get().c;
+    const items = ctx.db.prepare("SELECT COUNT(*) AS c FROM items").get().c;
+    const active = ctx.db.prepare("SELECT COUNT(*) AS c FROM items WHERE status='active'").get().c;
+    const candidates = ctx.db.prepare("SELECT COUNT(*) AS c FROM candidate_offers").get().c;
+    const decisions = ctx.db.prepare("SELECT COUNT(*) AS c FROM decisions").get().c;
+    const purchaseCounts=Object.fromEntries(['purchase_attempts','purchase_approvals','purchase_attempt_events','order_references'].map(t=>[t,ctx.db.prepare(`SELECT COUNT(*) AS n FROM ${t}`).get().n]));
+    const orderCounts={orders:ctx.db.prepare("SELECT COUNT(*) AS n FROM orders").get().n,open_orders:ctx.db.prepare("SELECT COUNT(*) AS n FROM orders WHERE status NOT IN ('delivered','cancelled') AND disposition IS NULL").get().n};
+    const purchaseStates=Object.fromEntries(PURCHASE_STATES.map(state=>[state,ctx.db.prepare('SELECT COUNT(*) AS n FROM purchase_attempts WHERE state=?').get(state).n]));
+    const versionRow = ctx.db.prepare("PRAGMA user_version").get();
+    return {
+      data: {
+        db_path: ctx.dbPath,
+        schema_version: versionRow.user_version,
+        default_list_id: def.id,
+        counts: { lists, items, active_items: active, candidates, decisions, ...purchaseCounts, ...orderCounts },
+        purchase_states: purchaseStates,
+      },
+    };
+  });
 }
 
 // --- Candidates ---
@@ -642,12 +695,33 @@ function variantKey(value) {
   return s === "" ? null : s.toLowerCase();
 }
 
+function candidateLinkKey(link) {
+  const trimmed = String(link ?? "").trim();
+  if (!trimmed) return "";
+  try {
+    return savedProductIdentity(trimmed);
+  } catch {
+    return trimmed;
+  }
+}
+
+function validateCandidateTimestamp(value, label) {
+  const canonical = validateTimestamp(value, label);
+  if (canonicalTimestamp(canonical) === null) {
+    invalid(`${label} must canonicalize to a 4-digit UTC ISO-8601 instant`);
+  }
+  return canonical;
+}
+
 export function identityMatches(db, itemId, identity) {
   const rows = db.prepare("SELECT * FROM candidate_offers WHERE item_id = ? ORDER BY created_at ASC, id ASC").all(itemId);
+  const targetSeller = identity.seller.trim().toLowerCase();
+  const targetLink = candidateLinkKey(identity.link);
+  const targetVariant = variantKey(identity.variant);
   return rows.filter((r) =>
-    String(r.seller ?? "").trim().toLowerCase() === identity.seller.trim().toLowerCase() &&
-    String(r.link ?? "").trim() === identity.link.trim() &&
-    variantKey(r.variant) === variantKey(identity.variant) &&
+    String(r.seller ?? "").trim().toLowerCase() === targetSeller &&
+    candidateLinkKey(r.link) === targetLink &&
+    variantKey(r.variant) === targetVariant &&
     r.condition === identity.condition);
 }
 
@@ -673,7 +747,7 @@ export function candidateAdd(ctx, { positionals, flags }) {
   const item = resolveItemRef(ctx.db, positionals[0]);
   const seller = requiredTrimmed(flags.seller, "seller");
   const link = requiredTrimmed(flags.link, "link");
-  const checkedAt = validateTimestamp(flags["checked-at"], "checked_at");
+  const checkedAt = validateCandidateTimestamp(flags["checked-at"], "checked_at");
   const evidenceFlags = flags.evidence || [];
   if (evidenceFlags.length < 1) invalid("candidate add requires at least one --evidence entry");
   const evidence = evidenceFlags.map(parseEvidenceEntry);
@@ -692,6 +766,8 @@ export function candidateAdd(ctx, { positionals, flags }) {
   const userUnknowns = flags.unknown ? pointTexts(flags.unknown, "unknown") : undefined;
   const warnings = [];
   const result = txn(ctx.db, () => {
+    const currentItem = ctx.db.prepare("SELECT id FROM items WHERE id=?").get(item.id);
+    if (!currentItem) throw new CliError("not_found", `item not found: ${positionals[0]}`, { details: { candidates: [] } });
     const identity = { seller, link, variant: supplied.variant === undefined ? null : supplied.variant, condition };
     const matches = identityMatches(ctx.db, item.id, identity);
     const ts = ctx.now();
@@ -713,7 +789,8 @@ export function candidateAdd(ctx, { positionals, flags }) {
       setPoints(ctx, id, "con", cons ?? []);
       setPoints(ctx, id, "unknown", applyAutoUnknowns(userUnknowns ?? [], fields));
       setEvidence(ctx, id, evidence);
-      return { id, created: true };
+      const row = ctx.db.prepare("SELECT * FROM candidate_offers WHERE id=?").get(id);
+      return { candidate: buildCandidateView(ctx.db, row), created: true };
     }
     const target = matches[0];
     // The previous observation's check time is evidence: if a legacy row
@@ -723,8 +800,11 @@ export function candidateAdd(ctx, { positionals, flags }) {
       invalid(`candidate ${target.id} has no recorded checked_at for its current observation; repair it first with candidate edit --checked-at <instant> (supplying any other missing seller/link/evidence), then re-record`);
     }
     // Retain the previous observation before applying the new one.
+    const prevObsId = target.current_observation_id && !ctx.db.prepare("SELECT 1 FROM candidate_observations WHERE id=?").get(target.current_observation_id)
+      ? target.current_observation_id
+      : ctx.idgen();
     ctx.db.prepare("INSERT INTO candidate_observations(id,candidate_id,price_amount,price_currency,delivery_amount,delivery_currency,checked_at,created_at) VALUES (?,?,?,?,?,?,?,?)")
-      .run(target.current_observation_id ?? ctx.idgen(), target.id, target.price_amount ?? null, target.price_currency ?? null,
+      .run(prevObsId, target.id, target.price_amount ?? null, target.price_currency ?? null,
         target.delivery_amount ?? null, target.delivery_currency ?? null,
         previousCheckedAt, ts);
     // A re-record is a new observation: omitted volatile facts become unknown.
@@ -760,25 +840,29 @@ export function candidateAdd(ctx, { positionals, flags }) {
     if (matches.length > 1) {
       warnings.push({ code: "possible_duplicate", message: "more than one candidate matches this seller, link, variant and condition; the oldest was updated", candidates: matches.slice(1).map((r) => ({ id: r.id })) });
     }
-    return { id: target.id, created: false };
+    const row = ctx.db.prepare("SELECT * FROM candidate_offers WHERE id=?").get(target.id);
+    return { candidate: buildCandidateView(ctx.db, row), created: false };
   });
-  const row = ctx.db.prepare("SELECT * FROM candidate_offers WHERE id=?").get(result.id);
-  const out = { data: { candidate: buildCandidateView(ctx.db, row), created: result.created } };
+  const out = { data: { candidate: result.candidate, created: result.created } };
   if (warnings.length) out.warnings = warnings;
   return out;
 }
 
 export function candidateList(ctx, { positionals, flags }) {
-  const item = resolveItemRef(ctx.db, positionals[0]);
-  let rows = ctx.db.prepare("SELECT * FROM candidate_offers WHERE item_id = ?").all(item.id);
-  if (!flags["include-archived"]) rows = rows.filter((r) => r.archived_at === null || r.archived_at === undefined);
-  rows = sortByCheckedDesc(rows);
-  return { data: { candidates: rows.map((r) => buildCandidateView(ctx.db, r)) } };
+  return readSnapshot(ctx.db, () => {
+    const item = resolveItemRef(ctx.db, positionals[0]);
+    let rows = ctx.db.prepare("SELECT * FROM candidate_offers WHERE item_id = ?").all(item.id);
+    if (!flags["include-archived"]) rows = rows.filter((r) => r.archived_at === null || r.archived_at === undefined);
+    rows = sortByCheckedDesc(rows);
+    return { data: { candidates: rows.map((r) => buildCandidateView(ctx.db, r)) } };
+  });
 }
 
 export function candidateShow(ctx, { positionals }) {
-  const row = resolveCandidateRef(ctx.db, positionals[0]);
-  return { data: { candidate: buildCandidateView(ctx.db, row) } };
+  return readSnapshot(ctx.db, () => {
+    const row = resolveCandidateRef(ctx.db, positionals[0]);
+    return { data: { candidate: buildCandidateView(ctx.db, row) } };
+  });
 }
 
 export function candidateEdit(ctx, { positionals, flags }) {
@@ -797,7 +881,7 @@ export function candidateEdit(ctx, { positionals, flags }) {
   const staticVals = {
     seller: flags.seller !== undefined ? requiredTrimmed(flags.seller, "seller") : undefined,
     link: flags.link !== undefined ? requiredTrimmed(flags.link, "link") : undefined,
-    checked_at: flags["checked-at"] !== undefined ? validateTimestamp(flags["checked-at"], "checked_at") : undefined,
+    checked_at: flags["checked-at"] !== undefined ? validateCandidateTimestamp(flags["checked-at"], "checked_at") : undefined,
     condition: flags.condition !== undefined ? validateEnum(flags.condition, CANDIDATE_CONDITIONS, "condition") : undefined,
     availability: flags.availability !== undefined ? validateEnum(flags.availability, CANDIDATE_AVAILABILITIES, "availability") : undefined,
     title: flags.title !== undefined ? optionalText(flags.title, "title") : undefined,
@@ -811,7 +895,7 @@ export function candidateEdit(ctx, { positionals, flags }) {
   const cons = flags.con ? pointTexts(flags.con, "con") : undefined;
   const userUnknowns = flags.unknown ? pointTexts(flags.unknown, "unknown") : undefined;
   let modelOrVariantChanged = false;
-  txn(ctx.db, () => {
+  const candidate = txn(ctx.db, () => {
     const current = ctx.db.prepare("SELECT * FROM candidate_offers WHERE id=?").get(existing.id);
     if (!current) throw new CliError("not_found", `candidate not found: ${positionals[0]}`);
     const mergePair = (amountFlag, currencyFlag, clearFlag, curAmount, curCurrency, label) => {
@@ -869,40 +953,46 @@ export function candidateEdit(ctx, { positionals, flags }) {
     else baseUnknowns = pointsFor(ctx.db, current.id).unknowns;
     setPoints(ctx, current.id, "unknown", applyAutoUnknowns(baseUnknowns, merged));
     if (modelOrVariantChanged) recomputeChosenCandidate(ctx.db, current.item_id);
+    const row = ctx.db.prepare("SELECT * FROM candidate_offers WHERE id=?").get(current.id);
+    return buildCandidateView(ctx.db, row);
   });
-  const row = ctx.db.prepare("SELECT * FROM candidate_offers WHERE id=?").get(existing.id);
-  return { data: { candidate: buildCandidateView(ctx.db, row) } };
+  return { data: { candidate } };
 }
 
 export function candidateArchive(ctx, { positionals }) {
-  const row = resolveCandidateRef(ctx.db, positionals[0]);
-  const changed = row.archived_at === null || row.archived_at === undefined;
-  if (changed) {
-    txn(ctx.db, () => {
-      ctx.db.prepare("UPDATE candidate_offers SET archived_at=?, updated_at=? WHERE id=?").run(ctx.now(), ctx.now(), row.id);
-    });
-  }
-  const fresh = ctx.db.prepare("SELECT * FROM candidate_offers WHERE id=?").get(row.id);
-  return { data: { candidate: buildCandidateView(ctx.db, fresh), changed } };
+  return {
+    data: txn(ctx.db, () => {
+      const row = resolveCandidateRef(ctx.db, positionals[0]);
+      const changed = row.archived_at === null || row.archived_at === undefined;
+      if (changed) {
+        const ts = ctx.now();
+        ctx.db.prepare("UPDATE candidate_offers SET archived_at=?, updated_at=? WHERE id=?").run(ts, ts, row.id);
+      }
+      const fresh = ctx.db.prepare("SELECT * FROM candidate_offers WHERE id=?").get(row.id);
+      return { candidate: buildCandidateView(ctx.db, fresh), changed };
+    }),
+  };
 }
 
 export function candidateUnarchive(ctx, { positionals }) {
-  const row = resolveCandidateRef(ctx.db, positionals[0]);
-  const changed = row.archived_at !== null && row.archived_at !== undefined;
-  if (changed) {
-    txn(ctx.db, () => {
-      ctx.db.prepare("UPDATE candidate_offers SET archived_at=NULL, updated_at=? WHERE id=?").run(ctx.now(), row.id);
-    });
-  }
-  const fresh = ctx.db.prepare("SELECT * FROM candidate_offers WHERE id=?").get(row.id);
-  return { data: { candidate: buildCandidateView(ctx.db, fresh), changed } };
+  return {
+    data: txn(ctx.db, () => {
+      const row = resolveCandidateRef(ctx.db, positionals[0]);
+      const changed = row.archived_at !== null && row.archived_at !== undefined;
+      if (changed) {
+        ctx.db.prepare("UPDATE candidate_offers SET archived_at=NULL, updated_at=? WHERE id=?").run(ctx.now(), row.id);
+      }
+      const fresh = ctx.db.prepare("SELECT * FROM candidate_offers WHERE id=?").get(row.id);
+      return { candidate: buildCandidateView(ctx.db, fresh), changed };
+    }),
+  };
 }
 
 // --- Decisions ---
 
 export function decisionScopeKey(row) {
   if (row.scope === "product") {
-    return `product:${String(row.model ?? "").trim().toLowerCase()}|${String(row.variant ?? "").trim().toLowerCase()}`;
+    return JSON.stringify(["product", String(row.model ?? "").trim().toLowerCase(), String(row.variant ?? "").trim().toLowerCase()]);
   }
   return `offer:${row.candidate_id}`;
 }
@@ -918,11 +1008,13 @@ export function currentDecisionsFor(db, itemId) {
 }
 
 export function productDecisionMatches(decision, candidate) {
-  if (candidate.model === null || candidate.model === undefined) return false;
-  if (String(candidate.model).trim().toLowerCase() !== String(decision.model ?? "").trim().toLowerCase()) return false;
-  if (decision.variant !== null && decision.variant !== undefined && String(decision.variant).trim() !== "") {
-    if (candidate.variant === null || candidate.variant === undefined) return false;
-    if (String(candidate.variant).trim().toLowerCase() !== String(decision.variant).trim().toLowerCase()) return false;
+  const candModel = String(candidate.model ?? "").trim().toLowerCase();
+  const decModel = String(decision.model ?? "").trim().toLowerCase();
+  if (!candModel || !decModel || candModel !== decModel) return false;
+  const decVariant = String(decision.variant ?? "").trim().toLowerCase();
+  if (decVariant !== "") {
+    const candVariant = String(candidate.variant ?? "").trim().toLowerCase();
+    if (!candVariant || candVariant !== decVariant) return false;
   }
   return true;
 }
@@ -986,11 +1078,15 @@ export function decisionAdd(ctx, { positionals, flags }) {
   if (!hasCandidate && scopeFlag !== "product") invalid("decision add needs --candidate <candidate-ref> or --scope product --model <text>");
   if (scopeFlag === "product" && (flags.model === undefined || !String(flags.model).trim())) invalid("--scope product requires a non-empty --model");
   if (scopeFlag !== "product" && (flags.model !== undefined || flags.variant !== undefined)) invalid("--model/--variant require --scope product");
+  const productModel = scopeFlag === "product" ? requiredTrimmed(flags.model, "model") : null;
+  const productVariant = scopeFlag === "product" && flags.variant !== undefined ? (optionalText(flags.variant, "variant") ?? "").trim() || null : null;
   const reason = flags.reason !== undefined ? optionalText(flags.reason, "reason") : null;
   if (decision === "rejected" && (!reason || !String(reason).trim())) invalid("a rejected decision requires --reason");
   const scope = hasCandidate ? "offer" : "product";
   const id = ctx.idgen();
-  txn(ctx.db, () => {
+  const view = txn(ctx.db, () => {
+    const currentItem = ctx.db.prepare("SELECT id FROM items WHERE id=?").get(item.id);
+    if (!currentItem) throw new CliError("not_found", `item not found: ${positionals[0]}`, { details: { candidates: [] } });
     let candidateId = null;
     let model = null;
     let variant = null;
@@ -1001,6 +1097,9 @@ export function decisionAdd(ctx, { positionals, flags }) {
       model = candidate.model ?? null;
       variant = candidate.variant ?? null;
       if (decision === "accepted") {
+        if (candidate.archived_at !== null && candidate.archived_at !== undefined) {
+          invalid("cannot accept an archived candidate; unarchive it first");
+        }
         const current = currentDecisionsFor(ctx.db, item.id);
         const standing = matchingProductRejections(candidate, current);
         if (standing.length) {
@@ -1008,8 +1107,8 @@ export function decisionAdd(ctx, { positionals, flags }) {
         }
       }
     } else {
-      model = String(flags.model).trim();
-      variant = flags.variant !== undefined ? (optionalText(flags.variant, "variant") ?? "").trim() || null : null;
+      model = productModel;
+      variant = productVariant;
     }
     ctx.db.prepare("INSERT INTO decisions(id,item_id,candidate_id,scope,model,variant,decision,reason,created_at) VALUES (?,?,?,?,?,?,?,?,?)")
       .run(id, item.id, candidateId, scope, model, variant, decision, reason, ctx.now());
@@ -1018,22 +1117,29 @@ export function decisionAdd(ctx, { positionals, flags }) {
       // No updated_at bump (see recomputeChosenCandidate).
       ctx.db.prepare("UPDATE items SET shortlisted=1 WHERE id=?").run(item.id);
     }
+    const rows = allDecisionsFor(ctx.db, item.id);
+    const current = currentDecisionsFor(ctx.db, item.id);
+    const row = rows.find((r) => r.id === id);
+    return buildDecisionView(row, current);
   });
-  const rows = allDecisionsFor(ctx.db, item.id);
-  const current = currentDecisionsFor(ctx.db, item.id);
-  const row = rows.find((r) => r.id === id);
-  return { data: { decision: buildDecisionView(row, current) } };
+  return { data: { decision: view } };
 }
 
 export function decisionList(ctx, { positionals, flags }) {
-  const item = resolveItemRef(ctx.db, positionals[0]);
-  let candidateId = null;
-  if (flags.candidate !== undefined) candidateId = resolveCandidateRef(ctx.db, flags.candidate).id;
-  const current = currentDecisionsFor(ctx.db, item.id);
-  let rows = allDecisionsFor(ctx.db, item.id);
-  if (candidateId) rows = rows.filter((r) => r.scope === "offer" && r.candidate_id === candidateId);
-  rows.sort((a, b) => (a.created_at === b.created_at ? b._rowid - a._rowid : (a.created_at < b.created_at ? 1 : -1)));
-  return { data: { decisions: rows.map((r) => buildDecisionView(r, current)) } };
+  return readSnapshot(ctx.db, () => {
+    const item = resolveItemRef(ctx.db, positionals[0]);
+    let candidateId = null;
+    if (flags.candidate !== undefined) {
+      const cand = resolveCandidateRef(ctx.db, flags.candidate);
+      if (cand.item_id !== item.id) invalid("candidate belongs to a different item");
+      candidateId = cand.id;
+    }
+    const current = currentDecisionsFor(ctx.db, item.id);
+    let rows = allDecisionsFor(ctx.db, item.id);
+    if (candidateId) rows = rows.filter((r) => r.scope === "offer" && r.candidate_id === candidateId);
+    rows.sort((a, b) => (a.created_at === b.created_at ? b._rowid - a._rowid : (a.created_at < b.created_at ? 1 : -1)));
+    return { data: { decisions: rows.map((r) => buildDecisionView(r, current)) } };
+  });
 }
 
 
@@ -1091,7 +1197,7 @@ function evaluateCandidates(db, itemRow, nowIso) {
       warnings.push({ code: "delivery_unknown", message: "delivery cost is not confirmed; ranked on price only" });
     }
     if (budget) {
-      const evaluable = view.delivered_total ?? view.price;
+      const evaluable = view.delivered_total ?? view.price ?? view.delivery;
       if (view.price !== null && view.price.currency !== budget.currency) {
         warnings.push({ code: "budget_currency_differs", message: `price currency ${view.price.currency} differs from budget currency ${budget.currency}` });
       } else if (evaluable && evaluable.currency === budget.currency && compareMoney(evaluable.amount, budget.amount) > 0) {
@@ -1119,15 +1225,21 @@ function evaluateCandidates(db, itemRow, nowIso) {
         }
       }
     }
-    const searchable = [view.title, view.model, view.variant, view.seller, view.notes, ...view.pros, ...view.cons, ...view.unknowns]
+    const positiveSearchable = [view.title, view.model, view.variant, view.seller, view.notes, ...view.pros]
+      .filter((v) => v !== null && v !== undefined).join("\n").toLowerCase();
+    const confirmedSearchable = [view.title, view.model, view.variant, view.seller, view.notes, ...view.pros, ...view.cons]
       .filter((v) => v !== null && v !== undefined).join("\n").toLowerCase();
     for (const entry of itemView.requirements.avoid) {
-      if (searchable.includes(String(entry).toLowerCase())) {
+      const needle = String(entry ?? "").trim().toLowerCase();
+      if (!needle) continue;
+      if (confirmedSearchable.includes(needle)) {
         violations.push({ code: "avoid_match", message: `candidate text matches avoid requirement "${entry}"` });
       }
     }
     for (const entry of itemView.requirements.must) {
-      if (!searchable.includes(String(entry).toLowerCase())) {
+      const needle = String(entry ?? "").trim().toLowerCase();
+      if (!needle) continue;
+      if (!positiveSearchable.includes(needle)) {
         warnings.push({ code: "must_unconfirmed", message: `must-have "${entry}" is not confirmed by candidate text` });
       }
     }
@@ -1219,7 +1331,9 @@ export function itemResume(ctx, { positionals }) {
     let chosenCandidate = null;
     if (itemRow.chosen_candidate_id) {
       const row = ctx.db.prepare("SELECT * FROM candidate_offers WHERE id=?").get(itemRow.chosen_candidate_id);
-      if (row && !effectiveRejection(row, current).rejected) chosenCandidate = buildCandidateView(ctx.db, row);
+      if (row && (row.archived_at === null || row.archived_at === undefined) && !effectiveRejection(row, current).rejected) {
+        chosenCandidate = buildCandidateView(ctx.db, row);
+      }
     }
     const liveCandidates = evaluated
       .filter((e) => !e.rejection.rejected)
@@ -1230,10 +1344,12 @@ export function itemResume(ctx, { positionals }) {
         return a.row.id < b.row.id ? -1 : a.row.id > b.row.id ? 1 : 0;
       })
       .map((e) => ({ ...e.view, stale: e.stale }));
+    const itemUpdatedAt = canonicalTimestamp(itemRow.updated_at) ?? itemRow.updated_at;
     const rejected = [];
     for (const d of current.values()) {
       if (d.decision !== "rejected") continue;
-      const needs_rereview = itemRow.updated_at > d.created_at;
+      const decidedAt = canonicalTimestamp(d.created_at) ?? d.created_at;
+      const needs_rereview = itemUpdatedAt > decidedAt;
       if (d.scope === "offer") {
         const row = ctx.db.prepare("SELECT * FROM candidate_offers WHERE id=?").get(d.candidate_id);
         if (!row) continue;
@@ -1384,6 +1500,12 @@ export function purchaseList(ctx,{positionals,flags}) {
 }
 export function purchaseUpdate(ctx,{positionals,flags}) {
   if (!Object.keys(flags).length) invalid('purchase update requires supplied change fields');
+  if (flags['clear-delivery'] && ['delivery-minor','delivery-option-id','delivery-option-label','delivery-date'].some(k=>flags[k]!==undefined)) {
+    invalid('--clear-delivery cannot be combined with delivery flags');
+  }
+  if (flags['clear-address'] && ['address-id','address-label'].some(k=>flags[k]!==undefined)) {
+    invalid('--clear-address cannot be combined with address flags');
+  }
   return purchaseWrite(ctx,positionals[0],a=>{
     requirePurchaseTransition(a,'updated');
     const patch={updated_at:ctx.now()};
@@ -1422,7 +1544,8 @@ export function purchaseNote(ctx,{positionals,flags}) {
   return purchaseWrite(ctx,positionals[0],a=>{
     const note=purchaseText(flags.note,'note');
     if (flags['user-requested'] && !flags['checked-at']) invalid('recheck requires checked_at');
-    recordAttemptEvent(ctx,a,flags['checked-at']?'recheck':'note',{note,checked_at:flags['checked-at']??null,provider_status:flags['provider-status']??null,error_category:flags['error-category']??null,user_requested:flags['user-requested']?1:0});
+    const checkedAt=flags['checked-at']===undefined?null:purchaseTimestamp(flags['checked-at'],'checked_at');
+    recordAttemptEvent(ctx,a,checkedAt?'recheck':'note',{note,checked_at:checkedAt,provider_status:flags['provider-status']??null,error_category:flags['error-category']??null,user_requested:flags['user-requested']?1:0});
   });
 }
 function closePurchase(ctx,args,state) {
@@ -1436,6 +1559,8 @@ function closePurchase(ctx,args,state) {
       if (!allowed.includes(category)) purchaseTransitionError(a,'synchronous complete-call refusal evidence is required; otherwise mark unresolved');
       if (!args.flags['provider-error-code']) invalid('provider-error-code is required for synchronous refusal');
       Object.assign(extra,{error_category:category,provider_error_code:purchaseText(args.flags['provider-error-code'],'provider_error_code')});
+    } else if (args.flags['evidence-category']!==undefined || args.flags['provider-error-code']!==undefined) {
+      invalid('--evidence-category and --provider-error-code apply only to synchronous completion_attempted refusals');
     }
     finishAttempt(ctx,a,state,purchaseText(args.flags.reason,'reason'),extra);
   });
@@ -1513,12 +1638,12 @@ export function purchaseConfirm(ctx,{positionals,flags}) {
     if (a.state==='unresolved' && source!=='get') purchaseTransitionError(a,'unresolved confirmation requires a requested checkout get');
     if (source==='get') {
       const evidence=ctx.db.prepare("SELECT * FROM purchase_attempt_events WHERE attempt_id=? AND kind='recheck' AND user_requested=1 ORDER BY recorded_at DESC,rowid DESC LIMIT 1").get(a.id);
-      if (!flags['user-requested']||!evidence||evidence.provider_status!=='completed'||evidence.checked_at<a.completion_attempted_at) purchaseTransitionError(a,'record the user-requested completed checkout re-check first');
+      if (!flags['user-requested']||!evidence||evidence.provider_status!=='completed'||evidence.error_category||evidence.checked_at<a.completion_attempted_at) purchaseTransitionError(a,'record the user-requested completed checkout re-check first');
     }
     const order=purchaseRef(flags['order-id'],'order_id');
     const total=flags['paid-total-minor']===undefined?null:purchaseMinor(flags['paid-total-minor'],'paid_total_minor');
     const currency=flags.currency===undefined?null:purchaseCurrency(flags.currency);
-    if (total!==null&&currency===null) invalid('currency is required with paid total');
+    if ((total===null)!==(currency===null)) invalid('paid total and currency must be given together');
     const lines=purchaseLines(ctx.db,a.id),ts=ctx.now();
     for (const l of lines) {
       insertPurchaseRow(ctx.db,'order_references',{id:ctx.idgen(),item_id:l.item_id,provider:'shop',order_ref:order,status:'confirmed',placed_at:ts,notes:null,created_at:ts,updated_at:ts,attempt_id:a.id,checkout_id:a.checkout_id,shop:a.shop,paid_total_minor:total,currency,permalink_url:flags['permalink-url']??null,confirmation_source:source});

@@ -1,6 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { runSqliteChild } from './helpers.mjs';
+import path from 'node:path';
+import { spawn } from 'node:child_process';
+import { REPO, runSqliteChild } from './helpers.mjs';
 import { NOW, session, ready, approve, begin } from './support/purchase-session.mjs';
 
 test('reserve an accepted candidate before attaching an exact checkout; one open slot per item',()=>{
@@ -308,4 +310,100 @@ test('CLI prepare uses exact JPY exponents and refuses unrepresentable KWD atomi
       assert.equal(s.ok(['purchase','list','Coat']).attempts.length,0);
     } else {assert.equal(r.status,0,r.stdout);assert.equal(r.json.data.attempt.lines[0].price_minor,123);}
   }
+});
+
+test('purchase update/confirm/close reject contradictory flags, unknown currencies, orphan currency and error-bearing rechecks',()=>{
+  const s=session(),a=ready(s);
+  const before=s.ok(['purchase','show',a.id]);
+  for(const args of [
+    ['purchase','update',a.id,'--delivery-minor','500','--clear-delivery'],
+    ['purchase','update',a.id,'--address-id','home','--clear-address'],
+    ['purchase','update',a.id,'--currency','ZZZ','--total-minor','2000'],
+    ['purchase','fail',a.id,'--reason','Stop','--evidence-category','complete_declined','--provider-error-code','token=SECRET'],
+    ['purchase','expire',a.id,'--reason','Stop','--evidence-category','complete_expired','--provider-error-code','expired'],
+  ]) {
+    const r=s.call(args);
+    assert.equal(r.status,2,`${args.join(' ')} -> ${r.stdout}`);
+    assert.ok(!r.stdout.includes('SECRET'));
+    assert.deepEqual(s.ok(['purchase','show',a.id]),before);
+  }
+  const approved=approve(s,a);
+  // Exact 15-minute ±1ms boundary and non-UTC offset clock.
+  assert.equal(begin(s,approved,'2026-11-14T11:59:59.999Z').status,5);
+  assert.equal(begin(s,approved,'2026-11-14T14:15:00.000+02:00').status,5); // == 12:15:00.000Z
+  assert.equal(begin(s,approved,'2026-11-14T12:15:00.001Z').status,5);
+  assert.equal(begin(s,approved,'2026-11-14T14:14:59.999+02:00').status,0); // == 12:14:59.999Z
+
+  // Orphan currency without paid-total-minor and unknown currency ZZZ fail closed on confirm.
+  assert.equal(s.call(['purchase','confirm',a.id,'--checkout-id',a.checkout_id,'--provider-status','completed','--order-id','o1','--source','complete','--currency','GBP'],'2026-11-14T12:15:00.000Z').status,2);
+  assert.equal(s.call(['purchase','confirm',a.id,'--checkout-id',a.checkout_id,'--provider-status','completed','--order-id','o1','--source','complete','--paid-total-minor','2000','--currency','ZZZ'],'2026-11-14T12:15:00.000Z').status,2);
+
+  // Recheck with error_category cannot confirm an unresolved attempt.
+  s.ok(['purchase','mark-unresolved',a.id,'--reason','Timeout'],'2026-11-14T12:15:00.000Z');
+  s.ok(['purchase','note',a.id,'--note','Failed read','--checked-at','2026-11-14T12:15:00.000Z','--provider-status','completed','--error-category','transport','--user-requested'],'2026-11-14T12:15:01.000Z');
+  assert.equal(s.call(['purchase','confirm',a.id,'--checkout-id',a.checkout_id,'--provider-status','completed','--order-id','o1','--source','get','--user-requested'],'2026-11-14T12:15:02.000Z').status,5);
+});
+
+test('grouped firm_max requires attributable totals and BHD 3dp comparisons work exactly',()=>{
+  // Grouped checkout with firm_max refuses approval when attributable_total_minor is missing.
+  const s=session(),one=s.seed('Coat',['--budget-amount','25','--budget-currency','GBP','--budget-kind','firm_max']),two=s.seed('Hat');
+  const g=s.prepare('Coat',one.candidate,['--line',JSON.stringify({item_ref:'Hat',candidate_ref:two.candidate.id,product_id:'p2',variant_id:'v2',quantity:1,checked_at:NOW,price_minor:2000,currency:'GBP',selected_options:[]})]);
+  s.ok(['purchase','update',g.id,'--checkout-id','g-budget','--provider-status','ready_for_complete','--total-minor','4000','--address-id','home','--private-terms-digest','a'.repeat(64),...g.lines.flatMap((l,i)=>['--line-update',JSON.stringify({id:l.id,shop_line_id:`gl-${i}`,checkout_unit_minor:2000,checkout_line_minor:2000})])]);
+  assert.throws(()=>approve(s,{...g,checkout_id:'g-budget'}),/allocating totals/);
+  s.ok(['purchase','update',g.id,'--line-update',JSON.stringify({id:g.lines[0].id,attributable_total_minor:2501})]);
+  assert.throws(()=>approve(s,{...g,checkout_id:'g-budget'}),/firm maximum/);
+  s.ok(['purchase','update',g.id,'--line-update',JSON.stringify({id:g.lines[0].id,attributable_total_minor:2500})]);
+  assert.equal(approve(s,{...g,checkout_id:'g-budget'}).state,'approved');
+
+  // BHD 3-decimal exponent exact firm_max check and order materialization.
+  const sb=session();
+  sb.ok(['item','add','Perfume','--budget-amount','10.00','--budget-currency','BHD','--budget-kind','firm_max']);
+  const cb=sb.ok(['candidate','add','Perfume','--seller','fixture.example','--link','https://fixture.example/p','--availability','in_stock','--price-amount','10.00','--price-currency','BHD','--checked-at',NOW,'--evidence','catalog']).candidate;
+  sb.ok(['decision','add','Perfume','--candidate',cb.id,'--decision','accepted']);
+  const ab=sb.ok(['purchase','prepare','Perfume','--candidate',cb.id,'--shop','fixture.example','--product-id','p1','--variant-id','v1','--checked-at',NOW,'--price-minor','10000','--currency','BHD','--country','BH']).attempt;
+  sb.ok(['purchase','update',ab.id,'--checkout-id','chk-bhd','--provider-status','ready_for_complete','--total-minor','10001','--price-minor','10000','--address-id','home','--private-terms-digest','a'.repeat(64),'--line-update',JSON.stringify({id:ab.lines[0].id,shop_line_id:'lb-1',checkout_unit_minor:10000,checkout_line_minor:10000})]);
+  assert.throws(()=>approve(sb,{...ab,checkout_id:'chk-bhd'}),/firm maximum/);
+  sb.ok(['purchase','update',ab.id,'--total-minor','9999']);
+  const appB=approve(sb,{...ab,checkout_id:'chk-bhd'});
+  assert.equal(begin(sb,appB).status,0);
+  sb.ok(['purchase','confirm',ab.id,'--checkout-id','chk-bhd','--provider-status','completed','--order-id','ord-bhd','--source','complete','--paid-total-minor','9999','--currency','BHD']);
+  assert.deepEqual(sb.ok(['order','show','ord-bhd']).order.amount_paid,{amount:'9.999',currency:'BHD'});
+});
+
+test('parallel processes enforce single open slot, single completion attempt and exportable history under contention',async()=>{
+  const bin=path.join(REPO,'bin/wants.mjs');
+  const runAsync=(db,args)=>new Promise(resolve=>{
+    const child=spawn(process.execPath,[bin,'--db',db,...args],{env:{...process.env,OPENCLAW_SHOPPING_NOW:NOW}});
+    let stdout='',stderr='';
+    child.stdout.on('data',d=>{stdout+=d;});
+    child.stderr.on('data',d=>{stderr+=d;});
+    child.on('close',status=>{let json=null;try{json=JSON.parse(stdout);}catch{}resolve({status,stdout,stderr,json});});
+  });
+
+  // 12 parallel overlapping grouped prepares -> at most 1 succeeds.
+  const s1=session(),a=s1.seed('A'),b=s1.seed('B'),c=s1.seed('C');
+  const prepRes=await Promise.all(Array.from({length:12},(_,i)=>i%2===0
+    ?runAsync(s1.db,['purchase','prepare','A','--candidate',a.candidate.id,'--shop','fixture.example','--product-id','pA','--variant-id','vA','--checked-at',NOW,'--price-minor','2000','--currency','GBP','--country','GB','--line',JSON.stringify({item_ref:'B',candidate_ref:b.candidate.id,product_id:'pB',variant_id:'vB',quantity:1,checked_at:NOW,price_minor:2000,currency:'GBP',selected_options:[]})])
+    :runAsync(s1.db,['purchase','prepare','B','--candidate',b.candidate.id,'--shop','fixture.example','--product-id','pB','--variant-id','vB','--checked-at',NOW,'--price-minor','2000','--currency','GBP','--country','GB','--line',JSON.stringify({item_ref:'C',candidate_ref:c.candidate.id,product_id:'pC',variant_id:'vC',quantity:1,checked_at:NOW,price_minor:2000,currency:'GBP',selected_options:[]})])));
+  assert.equal(prepRes.filter(r=>r.status===0).length,1);
+  assert.equal(prepRes.filter(r=>r.json?.error?.code==='internal'||r.stderr!=='').length,0);
+  s1.ok(['export']);
+
+  // 12 parallel begin-completion on the same approved attempt -> exactly 1 succeeds.
+  const s2=session(),att=approve(s2,ready(s2));
+  const begRes=await Promise.all(Array.from({length:12},()=>runAsync(s2.db,['purchase','begin-completion',att.id,'--checkout-id',att.checkout_id,'--provider-status','ready_for_complete','--terms-digest',att.approval.terms_digest])));
+  assert.equal(begRes.filter(r=>r.status===0).length,1);
+  assert.equal(begRes.filter(r=>r.json?.error?.code==='internal'||r.stderr!=='').length,0);
+  assert.equal(s2.ok(['purchase','show',att.id]).attempt.events.filter(e=>e.kind==='begin_completion').length,1);
+  s2.ok(['export']);
+
+  // 12 parallel update vs approve vs begin-completion -> exportable and zero internal errors.
+  const s3=session(),att3=approve(s3,ready(s3));
+  const mixRes=await Promise.all(Array.from({length:12},(_,i)=>i%3===0
+    ?runAsync(s3.db,['purchase','update',att3.id,'--total-minor',String(2000+i)])
+    :i%3===1
+      ?runAsync(s3.db,['purchase','approve',att3.id,'--utterance',`Buy ${i}`,'--instrument-description','Selected card'])
+      :runAsync(s3.db,['purchase','begin-completion',att3.id,'--checkout-id',att3.checkout_id,'--provider-status','ready_for_complete','--terms-digest',att3.approval.terms_digest])));
+  assert.equal(mixRes.filter(r=>r.json?.error?.code==='internal'||r.stderr!=='').length,0);
+  s3.ok(['export']);
 });

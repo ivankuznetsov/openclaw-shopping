@@ -2,14 +2,24 @@
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
-import { listName, shareTitle } from "../src/shopping-list.mjs";
-import { hasLocalToderoAccount, localToderoState, snapshotRequestId } from "../src/todero-state.mjs";
-import { localToSyncFields, planSync, remoteToSyncFields, syncableLink, syncableNotes, syncableTitle, syncableVariant } from "../src/todero-sync.mjs";
+import { listName } from "../src/shopping-list.mjs";
+import {
+  clearPendingDeviceFlow,
+  hasLocalToderoAccount,
+  localToderoState,
+  readPendingDeviceFlow,
+  snapshotRequestId,
+  ToderoAuthError,
+  writePendingDeviceFlow,
+  writePluginOauthCredentials,
+} from "../src/todero-state.mjs";
+import { localToSyncFields, planSync, remoteToSyncFields, syncableLink, syncableNotes, syncableVariant } from "../src/todero-sync.mjs";
 
 class ShopperError extends Error {
-  constructor(message, extra = null) {
+  constructor(message, extra = null, jsonBody = null) {
     super(message);
     this.extra = extra;
+    this.jsonBody = jsonBody;
   }
 }
 
@@ -23,15 +33,150 @@ class RpcError extends Error {
 }
 
 class RemoteToolError extends Error {
-  constructor(code, message) {
+  constructor(code, message, structuredContent = null) {
     super(message || "Tool failed");
     this.code = code || "tool_error";
+    this.structuredContent = structuredContent;
   }
 }
 
 const WANTS_CLI = fileURLToPath(new URL("../bin/wants.mjs", import.meta.url));
+const PRINTABLE_TOKEN = /^[\x21-\x7e]+$/;
+const EMAIL_REGEXP = /^[a-zA-Z0-9.!#$%&'*+/=?^_`{|}~-]{1,64}@[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*$/;
+const MAX_OAUTH_RESPONSE_BYTES = 64 * 1024;
+const MAX_MCP_RESPONSE_BYTES = 4 * 1024 * 1024;
+const MAX_EXPIRES_IN_SECONDS = 10 * 365 * 24 * 60 * 60;
+const MAX_POLL_INTERVAL_MS = 60_000;
+const MAX_LOGIN_TIMEOUT_SECONDS = 3600;
+const KNOWN_TODERO_LIST_TYPES = new Set(["wishlist", "shopping", "places", "to_do"]);
+const TERMINAL_PURCHASE_STATES = new Set(["confirmed", "failed", "abandoned", "expired"]);
 const USAGE =
-  'Usage: todero-list.mjs wishlist|shopping | lists [wishlist|shopping] | pull|sync wishlist|shopping [--list-id <id>] [--share] | add wishlist|shopping "<title>" [--link <url>] [--variant <text>] [--notes <text>] [--list-id <id>] | edit wishlist|shopping <item-ref> [--title <text>] [--link <url>|--clear-link] [--variant <text>|--clear-variant] [--notes <text>|--clear-notes] [--done|--todo] [--list-id <id>] | remove wishlist|shopping <item-ref> [--delete] [--list-id <id>] | open wishlist|shopping|<list-id> | unlink wishlist|shopping';
+  'Usage: todero-list.mjs check-email <email> | login [--scopes "read write share"] [--no-wait] [--complete] [--client-id <id>] | wishlist|shopping [--email <email>|--anonymous] | lists [wishlist|shopping] [--email <email>] | pull|sync wishlist|shopping [--list-id <id>] [--share] [--email <email>|--anonymous] | add wishlist|shopping "<title>" [--link <url>] [--variant <text>] [--notes <text>] [--list-id <id>] [--email <email>|--anonymous] | edit wishlist|shopping <item-ref> [--title <text>] [--link <url>|--clear-link] [--variant <text>|--clear-variant] [--notes <text>|--clear-notes] [--done|--todo] [--list-id <id>] | remove wishlist|shopping <item-ref> [--delete] [--list-id <id>] | open wishlist|shopping|<list-id> [--email <email>] | unlink wishlist|shopping';
+
+function loginRequiredError(message, details = {}) {
+  const errorObj = { code: "login_required", message };
+  for (const [k, v] of Object.entries(details)) {
+    if (v !== undefined && v !== null) errorObj[k] = v;
+  }
+  return new ShopperError(message, null, { ok: false, error: errorObj });
+}
+
+function oauthFlowError(status, code, message, extra = {}) {
+  const body = { ok: false, status, error: { code, message } };
+  for (const [k, v] of Object.entries(extra)) {
+    if (v !== undefined && v !== null) body[k] = v;
+  }
+  return new ShopperError(message, null, body);
+}
+
+function normalizeEmail(raw) {
+  if (typeof raw !== "string") throw new ShopperError("A valid email address is required.");
+  const email = raw.trim();
+  if (!email || email.length > 254 || /[\s\x00-\x1f\x7f]/.test(email) || !EMAIL_REGEXP.test(email)) {
+    throw new ShopperError("A valid email address is required.");
+  }
+  return email;
+}
+
+function resolveEmailOption(values) {
+  if (values.anonymous && values.email !== undefined) {
+    throw new ShopperError("Cannot combine --email and --anonymous.");
+  }
+  if (values.anonymous) return { email: null, anonymous: true };
+  if (values.email !== undefined) {
+    return { email: normalizeEmail(values.email), anonymous: false };
+  }
+  const raw = process.env.OPENCLAW_SHOPPING_TODERO_EMAIL;
+  if (raw === undefined || raw === "") return { email: null, anonymous: false };
+  return { email: normalizeEmail(raw), anonymous: false };
+}
+
+function parseOptionalListId(values) {
+  return values["list-id"] !== undefined ? parsePositiveInt(values["list-id"], "list ID") : null;
+}
+
+function assertAllowedFlags(values, allowed) {
+  const allowedSet = new Set(allowed);
+  for (const [key, value] of Object.entries(values)) {
+    const provided = typeof value === "boolean" ? value === true : value !== undefined;
+    if (provided && !allowedSet.has(key)) {
+      throw new ShopperError(USAGE);
+    }
+  }
+}
+
+function containsSecret(text, secret) {
+  if (typeof text !== "string" || typeof secret !== "string" || !secret) return false;
+  if (text.includes(secret)) return true;
+  const encoded = encodeURIComponent(secret);
+  if (encoded !== secret && text.includes(encoded)) return true;
+  try {
+    if (decodeURIComponent(text).includes(secret)) return true;
+  } catch {
+    // Ignore malformed percent-encoding.
+  }
+  return false;
+}
+
+function validateSameOriginUrl(raw, endpoint, { disallowQuery = false, disallowHash = false } = {}) {
+  if (typeof raw !== "string" || !raw) throw new Error("Invalid URL");
+  let url;
+  try { url = new URL(raw); } catch { throw new Error("Invalid URL"); }
+  const localHttp = url.protocol === "http:" && ["127.0.0.1", "[::1]"].includes(url.hostname);
+  if ((url.protocol !== "https:" && !localHttp) || url.origin !== endpoint.origin || url.username || url.password) {
+    throw new Error("Unexpected URL origin");
+  }
+  if ((disallowQuery && (url.search || raw.includes("?"))) || (disallowHash && (url.hash || raw.includes("#")))) {
+    throw new Error("Unexpected URL components");
+  }
+  return url.href;
+}
+
+async function cancelResponseBody(response) {
+  try {
+    await response?.body?.cancel();
+  } catch {
+    // Ignore cancellation errors.
+  }
+}
+
+async function readJsonResponse(response, maxBytes) {
+  const contentLengthHeader = response.headers?.get?.("content-length");
+  if (contentLengthHeader !== null && contentLengthHeader !== undefined) {
+    const declared = Number(contentLengthHeader);
+    if (Number.isFinite(declared) && declared > maxBytes) {
+      await cancelResponseBody(response);
+      throw new Error("Todero response exceeds size limit");
+    }
+  }
+  let text;
+  if (response.body && typeof response.body.getReader === "function") {
+    const reader = response.body.getReader();
+    const chunks = [];
+    let total = 0;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        const buf = Buffer.from(value.buffer, value.byteOffset, value.byteLength);
+        total += buf.length;
+        if (total > maxBytes) {
+          await reader.cancel();
+          throw new Error("Todero response exceeds size limit");
+        }
+        chunks.push(buf);
+      }
+    } finally {
+      try { reader.releaseLock(); } catch {}
+    }
+    text = Buffer.concat(chunks, total).toString("utf8");
+  } else {
+    const ab = await response.arrayBuffer();
+    if (ab.byteLength > maxBytes) throw new Error("Todero response exceeds size limit");
+    text = Buffer.from(ab).toString("utf8");
+  }
+  return JSON.parse(text);
+}
 
 function isKind(value) {
   return value === "wishlist" || value === "shopping";
@@ -47,13 +192,25 @@ function parsePositiveInt(value, label) {
 }
 
 function mcpEndpoint() {
+  const raw = process.env.OPENCLAW_SHOPPING_TODERO_MCP_URL ?? "https://todero.app/mcp";
   let url;
-  try { url = new URL(process.env.OPENCLAW_SHOPPING_TODERO_MCP_URL ?? "https://todero.app/mcp"); } catch {}
+  try { url = new URL(raw); } catch {}
   const localHttp = url?.protocol === "http:" && ["127.0.0.1", "[::1]"].includes(url.hostname);
-  if (!url || (url.protocol !== "https:" && !localHttp) || url.username || url.password || url.search || url.hash) {
+  if (!url || (url.protocol !== "https:" && !localHttp) || url.username || url.password || url.search || url.hash || raw.includes("?") || raw.includes("#")) {
     throw new ShopperError("The configured Todero endpoint must use HTTPS or local loopback HTTP.");
   }
   return url;
+}
+
+function checkConnectedOrThrow(endpoint) {
+  try {
+    return hasLocalToderoAccount(endpoint, { strict: true });
+  } catch (error) {
+    if (error?.message === "Invalid OAuth token") {
+      throw new ShopperError("The configured Todero OAuth access token is invalid.");
+    }
+    throw new ShopperError("Could not securely access your local Todero connection.");
+  }
 }
 
 function runWants(args, { allowNotFound = false } = {}) {
@@ -78,7 +235,8 @@ function selectedTitles(kind) {
   const titles = items.map(item => {
     const { fields, omittedTitle } = localToSyncFields(item, kind);
     if (omittedTitle) throw new ShopperError("Item titles cannot include payment card numbers or secret tokens.");
-    const title = fields.title ?? shareTitle(item.title);
+    const title = fields.title;
+    if (!title) throw new ShopperError("Todero accepts up to 100 items with titles of 1 to 500 characters.");
     if (fields.link && !title.includes(fields.link)) {
       const withLink = `${title} ${fields.link}`;
       if (withLink.length <= 500) return withLink;
@@ -141,7 +299,7 @@ function editLocalItem(localId, patch, kind) {
 
 async function withLock(state, kind, fn) {
   try {
-    return await state.withSyncLock(kind, fn);
+    return await state.withSyncLock(kind, fn, { timeoutMs: 30000 });
   } catch (error) {
     if (error?.code === "sync_busy") {
       throw new ShopperError("Another Todero sync is already in progress. Try again in a moment.");
@@ -174,7 +332,7 @@ function safePulledItem(item) {
   };
 }
 
-async function mcpClient(endpoint, bearer) {
+async function mcpClient(endpoint, bearer, { discoverTools = true, initialize = true } = {}) {
   let id = 0;
   let version = "2025-06-18";
   async function post(method, params, notification = false) {
@@ -184,8 +342,10 @@ async function mcpClient(endpoint, bearer) {
     const headers = {
       "content-type": "application/json",
       accept: "application/json, text/event-stream",
-      authorization: "Bearer " + bearer,
     };
+    if (typeof bearer === "string" && bearer.length > 0) {
+      headers.authorization = "Bearer " + bearer;
+    }
     if (method !== "initialize") headers["MCP-Protocol-Version"] = version;
     const response = await fetch(endpoint, {
       method: "POST",
@@ -195,40 +355,56 @@ async function mcpClient(endpoint, bearer) {
       signal: AbortSignal.timeout(20000),
     });
     if (response.status === 401 || response.status === 403) {
+      await cancelResponseBody(response);
       throw new ShopperError("Todero declined access. Check the connected account’s permissions.");
     }
-    if (response.status === 429) throw new ShopperError("Todero is busy. Try again later.");
-    if (!response.ok) throw new Error("Todero request failed");
-    if (notification) return;
-    const rpc = await response.json();
-    if (rpc.jsonrpc !== "2.0" || rpc.id !== request.id) throw new Error("Invalid MCP reply");
+    if (response.status === 429) {
+      await cancelResponseBody(response);
+      throw new ShopperError("Todero is busy. Try again later.");
+    }
+    if (!response.ok) {
+      await cancelResponseBody(response);
+      throw new Error("Todero request failed");
+    }
+    if (notification) {
+      await cancelResponseBody(response);
+      return;
+    }
+    const rpc = await readJsonResponse(response, MAX_MCP_RESPONSE_BYTES);
+    if (!rpc || typeof rpc !== "object" || Array.isArray(rpc) || rpc.jsonrpc !== "2.0" || rpc.id !== request.id) {
+      throw new Error("Invalid MCP reply");
+    }
     if (rpc.error) throw new RpcError(rpc.error.code, "Invalid MCP reply");
     if (!rpc.result) throw new Error("Invalid MCP reply");
     return rpc.result;
   }
 
-  const hello = await post("initialize", {
-    protocolVersion: version,
-    capabilities: {},
-    clientInfo: { name: "openclaw-shopping", version: "1" },
-  });
-  if (!["2025-03-26", "2025-06-18", "2025-11-25"].includes(hello.protocolVersion) || !hello.capabilities?.tools) {
-    throw new Error("No compatible tools");
+  if (initialize) {
+    const hello = await post("initialize", {
+      protocolVersion: version,
+      capabilities: {},
+      clientInfo: { name: "openclaw-shopping", version: "1" },
+    });
+    if (!["2025-03-26", "2025-06-18", "2025-11-25"].includes(hello.protocolVersion) || !hello.capabilities?.tools) {
+      throw new Error("No compatible tools");
+    }
+    version = hello.protocolVersion;
+    await post("notifications/initialized", null, true);
   }
-  version = hello.protocolVersion;
-  await post("notifications/initialized", null, true);
 
   let tools = new Set();
-  try {
-    const listed = await post("tools/list", {});
-    if (Array.isArray(listed?.tools)) {
-      tools = new Set(listed.tools.map(t => t?.name).filter(n => typeof n === "string"));
-    }
-  } catch (error) {
-    if (error instanceof RpcError && error.rpcCode === -32601) {
-      tools = new Set();
-    } else {
-      throw error;
+  if (discoverTools) {
+    try {
+      const listed = await post("tools/list", {});
+      if (Array.isArray(listed?.tools)) {
+        tools = new Set(listed.tools.map(t => t?.name).filter(n => typeof n === "string"));
+      }
+    } catch (error) {
+      if (error instanceof RpcError && error.rpcCode === -32601) {
+        tools = new Set();
+      } else {
+        throw error;
+      }
     }
   }
 
@@ -243,7 +419,7 @@ async function mcpClient(endpoint, bearer) {
         if (args.kind === "shopping") throw new ShopperError("That shopping list is no longer available as a private copy. Check it in Todero.");
         throw new ShopperError("That list is no longer available. Check it in Todero.");
       }
-      throw new RemoteToolError(code, "Tool failed");
+      throw new RemoteToolError(code, "Tool failed", result.structuredContent ?? null);
     }
     return result.structuredContent ?? JSON.parse(result.content.find(item => item.type === "text").text);
   }
@@ -251,23 +427,434 @@ async function mcpClient(endpoint, bearer) {
   return { call, tools, syncCapable };
 }
 
+async function refreshOauthToken({ tokenEndpoint, clientId, refreshToken, endpoint }) {
+  const url = validateSameOriginUrl(tokenEndpoint, endpoint, { disallowQuery: true, disallowHash: true });
+  const response = await fetch(url, {
+    method: "POST",
+    headers: {
+      "content-type": "application/x-www-form-urlencoded",
+      accept: "application/json",
+    },
+    body: new URLSearchParams({
+      grant_type: "refresh_token",
+      refresh_token: refreshToken,
+      client_id: clientId,
+    }).toString(),
+    redirect: "error",
+    signal: AbortSignal.timeout(20000),
+  });
+  if (response.status === 429) {
+    await cancelResponseBody(response);
+    throw new ShopperError("Todero is busy. Try again later.");
+  }
+  let data = null;
+  try {
+    const parsed = await readJsonResponse(response, MAX_OAUTH_RESPONSE_BYTES);
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) data = parsed;
+  } catch {}
+  if (!response.ok) {
+    const oauthErr = typeof data?.error === "string" ? data.error : null;
+    if (
+      oauthErr === "invalid_grant" ||
+      oauthErr === "invalid_token" ||
+      oauthErr === "invalid_client" ||
+      oauthErr === "unauthorized_client" ||
+      response.status === 401
+    ) {
+      throw new ToderoAuthError(
+        "login_required",
+        "Your Todero session has expired. Run `todero login` or `todero-list.mjs login` to reconnect your account.",
+      );
+    }
+    throw new Error("Todero token refresh failed");
+  }
+  if (!data || typeof data.access_token !== "string" || !PRINTABLE_TOKEN.test(data.access_token)) {
+    throw new Error("Invalid OAuth token refresh response");
+  }
+  if (data.refresh_token !== undefined && data.refresh_token !== null && (typeof data.refresh_token !== "string" || !PRINTABLE_TOKEN.test(data.refresh_token))) {
+    throw new Error("Invalid OAuth token refresh response");
+  }
+  return {
+    access_token: data.access_token,
+    refresh_token: data.refresh_token ?? null,
+    expires_in: data.expires_in ?? null,
+    expires_at: data.expires_at ?? null,
+    token_type: typeof data.token_type === "string" ? data.token_type : null,
+    scope: typeof data.scope === "string" ? data.scope : null,
+  };
+}
+
+async function resolveStateOrThrow(endpoint, allowCreation, fallbackMessage) {
+  try {
+    return await localToderoState(endpoint, allowCreation, { refreshToken: refreshOauthToken });
+  } catch (error) {
+    if (error instanceof ToderoAuthError) {
+      throw loginRequiredError(error.message);
+    }
+    if (error instanceof ShopperError) throw error;
+    if (error?.message === "Invalid OAuth token") {
+      throw new ShopperError("The configured Todero OAuth access token is invalid.");
+    }
+    throw new ShopperError(fallbackMessage);
+  }
+}
+
+async function discoverOauthMetadata(endpoint, { clientIdOverride } = {}) {
+  if (clientIdOverride !== undefined && (typeof clientIdOverride !== "string" || !PRINTABLE_TOKEN.test(clientIdOverride))) {
+    throw new ShopperError("Could not determine the Todero OAuth client ID. Pass --client-id or set TODERO_CLIENT_ID.");
+  }
+  const envClientId = process.env.TODERO_CLIENT_ID;
+  if (clientIdOverride === undefined && envClientId !== undefined && envClientId !== "" && !PRINTABLE_TOKEN.test(envClientId)) {
+    throw new ShopperError("Could not determine the Todero OAuth client ID. Pass --client-id or set TODERO_CLIENT_ID.");
+  }
+  const metadataUrl = new URL("/.well-known/oauth-authorization-server", endpoint.origin);
+  const response = await fetch(metadataUrl, {
+    method: "GET",
+    headers: { accept: "application/json" },
+    redirect: "error",
+    signal: AbortSignal.timeout(20000),
+  });
+  if (response.status === 429) {
+    await cancelResponseBody(response);
+    throw new ShopperError("Todero is busy. Try again later.");
+  }
+  if (!response.ok) {
+    await cancelResponseBody(response);
+    throw new ShopperError("Could not discover Todero OAuth configuration.");
+  }
+  const metadata = await readJsonResponse(response, MAX_OAUTH_RESPONSE_BYTES);
+  if (!metadata || typeof metadata !== "object" || Array.isArray(metadata)) throw new Error("Invalid OAuth metadata");
+  if (metadata.issuer !== undefined) {
+    validateSameOriginUrl(metadata.issuer, endpoint, { disallowQuery: true, disallowHash: true });
+  }
+  const deviceAuthorizationEndpoint = validateSameOriginUrl(metadata.device_authorization_endpoint, endpoint, { disallowQuery: true, disallowHash: true });
+  const tokenEndpoint = validateSameOriginUrl(metadata.token_endpoint, endpoint, { disallowQuery: true, disallowHash: true });
+  const clientId = clientIdOverride !== undefined
+    ? clientIdOverride
+    : (envClientId || metadata.todero_cli_client_id);
+  if (typeof clientId !== "string" || !PRINTABLE_TOKEN.test(clientId)) {
+    throw new ShopperError("Could not determine the Todero OAuth client ID. Pass --client-id or set TODERO_CLIENT_ID.");
+  }
+  return {
+    device_authorization_endpoint: deviceAuthorizationEndpoint,
+    token_endpoint: tokenEndpoint,
+    client_id: clientId,
+  };
+}
+
+async function startDeviceFlow(endpoint, { scopes = "read write share", clientId } = {}) {
+  const meta = await discoverOauthMetadata(endpoint, { clientIdOverride: clientId });
+  const response = await fetch(meta.device_authorization_endpoint, {
+    method: "POST",
+    headers: {
+      "content-type": "application/x-www-form-urlencoded",
+      accept: "application/json",
+    },
+    body: new URLSearchParams({
+      client_id: meta.client_id,
+      scope: scopes,
+    }).toString(),
+    redirect: "error",
+    signal: AbortSignal.timeout(20000),
+  });
+  if (response.status === 429) {
+    await cancelResponseBody(response);
+    throw new ShopperError("Todero is busy. Try again later.");
+  }
+  if (!response.ok) {
+    await cancelResponseBody(response);
+    throw new ShopperError("Could not start Todero sign-in.");
+  }
+  const data = await readJsonResponse(response, MAX_OAUTH_RESPONSE_BYTES);
+  if (!data || typeof data !== "object" || Array.isArray(data)) throw new Error("Invalid device authorization reply");
+  if (typeof data.device_code !== "string" || !PRINTABLE_TOKEN.test(data.device_code)) {
+    throw new Error("Invalid device code");
+  }
+  if (typeof data.user_code !== "string" || !data.user_code.trim() || /[\x00-\x1f\x7f]/.test(data.user_code) || containsSecret(data.user_code, data.device_code)) {
+    throw new Error("Invalid user code");
+  }
+  const verificationUri = validateSameOriginUrl(data.verification_uri, endpoint);
+  if (containsSecret(verificationUri, data.device_code)) throw new Error("Invalid verification link");
+  let verificationUriComplete = null;
+  if (data.verification_uri_complete !== undefined && data.verification_uri_complete !== null && data.verification_uri_complete !== "") {
+    verificationUriComplete = validateSameOriginUrl(data.verification_uri_complete, endpoint);
+    if (containsSecret(verificationUriComplete, data.device_code)) throw new Error("Invalid verification link");
+  }
+  const expiresIn = typeof data.expires_in === "number" && Number.isFinite(data.expires_in) && data.expires_in > 0
+    ? Math.min(data.expires_in, MAX_EXPIRES_IN_SECONDS)
+    : 600;
+  const interval = typeof data.interval === "number" && Number.isFinite(data.interval) && data.interval >= 0
+    ? Math.min(data.interval, 60)
+    : 5;
+  const expiresAt = new Date(Date.now() + expiresIn * 1000).toISOString();
+
+  writePendingDeviceFlow(endpoint, {
+    device_code: data.device_code,
+    client_id: meta.client_id,
+    token_endpoint: meta.token_endpoint,
+    scope: scopes,
+    verification_uri: verificationUri,
+    verification_uri_complete: verificationUriComplete,
+    user_code: data.user_code,
+    interval,
+    expires_at: expiresAt,
+  });
+
+  return {
+    device_code: data.device_code,
+    client_id: meta.client_id,
+    token_endpoint: meta.token_endpoint,
+    scope: scopes,
+    verification_uri: verificationUri,
+    verification_uri_complete: verificationUriComplete,
+    user_code: data.user_code,
+    expires_in: expiresIn,
+    interval,
+    expires_at: expiresAt,
+  };
+}
+
+async function pollDeviceTokenOnce(endpoint, pending) {
+  const tokenEndpoint = validateSameOriginUrl(pending.token_endpoint, endpoint, { disallowQuery: true, disallowHash: true });
+  const response = await fetch(tokenEndpoint, {
+    method: "POST",
+    headers: {
+      "content-type": "application/x-www-form-urlencoded",
+      accept: "application/json",
+    },
+    body: new URLSearchParams({
+      grant_type: "urn:ietf:params:oauth:grant-type:device_code",
+      device_code: pending.device_code,
+      client_id: pending.client_id,
+    }).toString(),
+    redirect: "error",
+    signal: AbortSignal.timeout(20000),
+  });
+  let data = null;
+  try {
+    const parsed = await readJsonResponse(response, MAX_OAUTH_RESPONSE_BYTES);
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) data = parsed;
+  } catch {}
+  if (response.ok) {
+    if (!data || typeof data.access_token !== "string" || !PRINTABLE_TOKEN.test(data.access_token)) {
+      throw new Error("Invalid OAuth token response");
+    }
+    if (data.refresh_token !== undefined && data.refresh_token !== null && (typeof data.refresh_token !== "string" || !PRINTABLE_TOKEN.test(data.refresh_token))) {
+      throw new Error("Invalid OAuth token response");
+    }
+    return { status: "authorized", token: data };
+  }
+  if (response.status === 429) return { status: "slow_down" };
+  const errCode = typeof data?.error === "string" ? data.error : null;
+  if (errCode === "authorization_pending") return { status: "authorization_pending" };
+  if (errCode === "slow_down") return { status: "slow_down" };
+  if (errCode === "expired_token") return { status: "expired_token" };
+  if (errCode === "access_denied") return { status: "access_denied" };
+  if (errCode === "invalid_grant") return { status: "invalid_grant" };
+  throw new ShopperError("Todero declined the sign-in request.");
+}
+
+async function finishDeviceLogin(endpoint, pending, tokenData) {
+  let expiresAt = null;
+  if (tokenData.expires_in !== undefined && tokenData.expires_in !== null && tokenData.expires_in !== "") {
+    let seconds = NaN;
+    if (typeof tokenData.expires_in === "number") {
+      seconds = tokenData.expires_in;
+    } else if (typeof tokenData.expires_in === "string" && /^-?\d+(?:\.\d+)?$/.test(tokenData.expires_in.trim())) {
+      seconds = Number(tokenData.expires_in.trim());
+    }
+    if (!Number.isFinite(seconds)) throw new Error("Invalid OAuth token response");
+    const clamped = Math.min(Math.max(0, seconds), MAX_EXPIRES_IN_SECONDS);
+    expiresAt = new Date(Date.now() + clamped * 1000).toISOString();
+  } else if (typeof tokenData.expires_at === "string" || typeof tokenData.expires_at === "number") {
+    expiresAt = tokenData.expires_at;
+  }
+  writePluginOauthCredentials(endpoint, {
+    token_endpoint: pending.token_endpoint,
+    client_id: pending.client_id,
+    access_token: tokenData.access_token,
+    refresh_token: tokenData.refresh_token ?? null,
+    token_type: typeof tokenData.token_type === "string" ? tokenData.token_type : "Bearer",
+    scope: typeof tokenData.scope === "string" ? tokenData.scope : (pending.scope ?? null),
+    expires_at: expiresAt,
+  });
+  clearPendingDeviceFlow(endpoint);
+
+  const client = await mcpClient(endpoint, tokenData.access_token, { discoverTools: false });
+  const account = await client.call("account_info", {});
+  const accountId = account?.account_id;
+  if (!Number.isSafeInteger(accountId) || accountId <= 0) throw new Error("Invalid account receipt");
+  return {
+    ok: true,
+    status: "connected",
+    account_id: accountId,
+    message: "Connected to your Todero account.",
+  };
+}
+
+async function pollUntilAuthorized(endpoint, pending, { maxWaitMs, singlePoll = false } = {}) {
+  const parsedExp = pending.expires_at ? Date.parse(pending.expires_at) : NaN;
+  const expiresAtMs = Number.isFinite(parsedExp) ? parsedExp : null;
+  if (expiresAtMs !== null && Date.now() >= expiresAtMs) {
+    clearPendingDeviceFlow(endpoint);
+    throw oauthFlowError(
+      "expired_token",
+      "expired_token",
+      "The Todero sign-in code expired. Run `todero-list.mjs login` to start a new sign-in.",
+    );
+  }
+  let intervalMs = Math.min(MAX_POLL_INTERVAL_MS, Math.max(10, Math.round((pending.interval ?? 5) * 1000)));
+  const deadline = singlePoll
+    ? 0
+    : Math.min(
+      expiresAtMs ?? Infinity,
+      maxWaitMs !== undefined ? Date.now() + maxWaitMs : (expiresAtMs ?? Date.now() + 600_000),
+    );
+
+  while (true) {
+    const polled = await pollDeviceTokenOnce(endpoint, pending);
+    if (polled.status === "authorized") {
+      return finishDeviceLogin(endpoint, pending, polled.token);
+    }
+    if (polled.status === "expired_token") {
+      clearPendingDeviceFlow(endpoint);
+      throw oauthFlowError(
+        "expired_token",
+        "expired_token",
+        "The Todero sign-in code expired. Run `todero-list.mjs login` to start a new sign-in.",
+      );
+    }
+    if (polled.status === "invalid_grant") {
+      clearPendingDeviceFlow(endpoint);
+      throw oauthFlowError(
+        "invalid_grant",
+        "invalid_grant",
+        "The Todero sign-in code is no longer valid. Run `todero-list.mjs login` to start a new sign-in.",
+      );
+    }
+    if (polled.status === "access_denied") {
+      clearPendingDeviceFlow(endpoint);
+      throw oauthFlowError(
+        "access_denied",
+        "access_denied",
+        "Todero sign-in was declined.",
+      );
+    }
+    if (polled.status === "slow_down") {
+      intervalMs = Math.min(MAX_POLL_INTERVAL_MS, intervalMs + (intervalMs >= 1000 ? 5000 : 100));
+    }
+    if (expiresAtMs !== null && Date.now() >= expiresAtMs) {
+      clearPendingDeviceFlow(endpoint);
+      throw oauthFlowError(
+        "expired_token",
+        "expired_token",
+        "The Todero sign-in code expired. Run `todero-list.mjs login` to start a new sign-in.",
+      );
+    }
+    if (singlePoll || Date.now() + intervalMs > deadline) {
+      throw oauthFlowError(
+        "authorization_pending",
+        "authorization_pending",
+        "Sign-in is still pending approval. Open the verification link, approve access, then run `todero-list.mjs login --complete` again.",
+        {
+          verification_uri: pending.verification_uri,
+          verification_uri_complete: pending.verification_uri_complete,
+          user_code: pending.user_code,
+        },
+      );
+    }
+    await new Promise(resolve => setTimeout(resolve, intervalMs));
+  }
+}
+
+async function checkAccountByEmail(endpoint, email, { allowUnsupported = false } = {}) {
+  const client = await mcpClient(endpoint, null, { discoverTools: false, initialize: false });
+  let res;
+  try {
+    res = await client.call("check_account", { email });
+  } catch (error) {
+    const isUnsupported =
+      (error instanceof RpcError && (error.rpcCode === -32601 || error.rpcCode === -32602)) ||
+      (error instanceof RemoteToolError && ["unknown_tool", "method_not_found", "not_found"].includes(error.code));
+    if (isUnsupported) {
+      if (allowUnsupported) return { unsupported: true, registered: false };
+      throw new ShopperError("This Todero server does not support email account checks.");
+    }
+    throw error;
+  }
+  if (!res || typeof res.registered !== "boolean") {
+    throw new Error("Invalid check_account receipt");
+  }
+  let verificationUri = null;
+  if (typeof res.verification_uri === "string" && res.verification_uri) {
+    verificationUri = validateSameOriginUrl(res.verification_uri, endpoint);
+  }
+  const authMethods = Array.isArray(res.auth_methods)
+    ? res.auth_methods.filter(m => typeof m === "string" && m.length > 0)
+    : null;
+  return {
+    unsupported: false,
+    registered: res.registered,
+    auth_methods: authMethods,
+    verification_uri: verificationUri,
+  };
+}
+
+async function failLoginRequiredForEmail(endpoint, email, fallbackVerificationUri = null) {
+  let flow = null;
+  if (endpoint) {
+    try {
+      flow = await startDeviceFlow(endpoint, { scopes: "read write share" });
+    } catch {
+      // Still fail closed with login_required; never fall through to creating an anonymous account.
+    }
+  }
+  const details = {};
+  if (email) details.email = email;
+  if (flow) {
+    details.verification_uri = flow.verification_uri;
+    if (flow.verification_uri_complete) details.verification_uri_complete = flow.verification_uri_complete;
+    details.user_code = flow.user_code;
+    details.expires_in = flow.expires_in;
+  } else if (fallbackVerificationUri) {
+    details.verification_uri = fallbackVerificationUri;
+  }
+  throw loginRequiredError(
+    "This email already has a Todero account. Sign in to connect your existing account instead of creating an anonymous list.",
+    details,
+  );
+}
+
+async function runEmailGateIfUnconnected(endpoint, { email = null, anonymous = false } = {}) {
+  if (checkConnectedOrThrow(endpoint) || anonymous || !email) {
+    return { email: null };
+  }
+  const checked = await checkAccountByEmail(endpoint, email, { allowUnsupported: true });
+  if (checked.registered) {
+    await failLoginRequiredForEmail(endpoint, email, checked.verification_uri);
+  }
+  return { email };
+}
+
 function resultLink(record, kind, endpoint, state, owner) {
   const raw = owner ? record.owner_url : record.share_url;
-  if (typeof raw !== "string" || raw.includes(state.bearer)) throw new Error("Invalid result link");
+  if (typeof raw !== "string" || containsSecret(raw, state.bearer)) throw new Error("Invalid result link");
   const url = new URL(raw);
-  if (url.origin !== endpoint.origin || url.username || url.password) throw new Error("Unexpected result origin");
+  if (url.origin !== endpoint.origin || url.username || url.password || containsSecret(url.href, state.bearer)) {
+    throw new Error("Unexpected result origin");
+  }
   if (owner) {
-    const agentLink = url.pathname === "/mcp/open" && !url.search && /^#[\w-]{43}$/.test(url.hash);
-    const userLink = url.pathname === "/tasks" && !url.hash && url.search === "?list_id=" + record.list_id;
+    const agentLink = url.pathname === "/mcp/open" && !url.search && !raw.includes("?") && /^#[\w-]{43}$/.test(url.hash);
+    const userLink = url.pathname === "/tasks" && !url.hash && !raw.includes("#") && url.search === "?list_id=" + record.list_id;
     if (!(state.agentAccount ? agentLink : userLink)) throw new Error("Invalid private list link");
-  } else if (kind !== "wishlist" || url.search || url.hash || !/^\/lists\/shared\/[\w-]+$/.test(url.pathname)) {
+  } else if (kind !== "wishlist" || url.search || url.hash || raw.includes("?") || raw.includes("#") || !/^\/lists\/shared\/[\w-]+$/.test(url.pathname)) {
     throw new Error("Invalid wishlist share link");
   }
   return url.href;
 }
 
 function validateRemoteListMeta(list, expectedKind = null, expectedListId = null) {
-  if (!list || !Number.isSafeInteger(list.list_id) || list.list_id <= 0 || !isKind(list.list_type)) {
+  if (!list || !Number.isSafeInteger(list.list_id) || list.list_id <= 0 || typeof list.list_type !== "string" || !KNOWN_TODERO_LIST_TYPES.has(list.list_type)) {
     throw new Error("Invalid list receipt");
   }
   if (expectedListId !== null && expectedListId !== undefined && list.list_id !== expectedListId) {
@@ -275,6 +862,9 @@ function validateRemoteListMeta(list, expectedKind = null, expectedListId = null
   }
   if (expectedKind && list.list_type !== expectedKind) {
     throw new ShopperError(`That Todero list is a ${list.list_type} list, not a ${expectedKind} list.`);
+  }
+  if (!isKind(list.list_type)) {
+    throw new ShopperError(`That Todero list is a ${list.list_type} list. Only wishlists and shopping lists are supported.`);
   }
   return list;
 }
@@ -296,8 +886,58 @@ function validateRemoteItem(item) {
   return item;
 }
 
-async function resolveAccount(client, state, allowCreate) {
-  const account = await client.call(state.agentAccount && allowCreate ? "create_account" : "account_info", {});
+async function resolveAccount(client, state, allowCreate, { endpoint = null, email = null } = {}) {
+  if (!(state.agentAccount && allowCreate)) {
+    const account = await client.call("account_info", {});
+    const accountId = account?.account_id;
+    if (!Number.isSafeInteger(accountId) || accountId <= 0) throw new Error("Invalid account receipt");
+    return accountId;
+  }
+
+  const handleAccountExists = async error => {
+    state.discardLocalKey();
+    let fallbackUri = null;
+    const rawUri = error?.structuredContent?.verification_uri;
+    if (endpoint && typeof rawUri === "string" && rawUri) {
+      try { fallbackUri = validateSameOriginUrl(rawUri, endpoint); } catch {}
+    }
+    await failLoginRequiredForEmail(endpoint, email, fallbackUri);
+  };
+
+  let account;
+  if (email) {
+    try {
+      account = await client.call("create_account", { email });
+    } catch (error) {
+      if (error instanceof RemoteToolError && error.code === "account_exists") {
+        await handleAccountExists(error);
+      }
+      const rejectedEmailArg =
+        (error instanceof RpcError && error.rpcCode === -32602) ||
+        (error instanceof RemoteToolError && ["invalid_params", "invalid_arguments", "invalid_request"].includes(error.code) && error.structuredContent?.registered !== true);
+      if (rejectedEmailArg) {
+        try {
+          account = await client.call("create_account", {});
+        } catch (fallbackError) {
+          if (fallbackError instanceof RemoteToolError && fallbackError.code === "account_exists") {
+            await handleAccountExists(fallbackError);
+          }
+          throw fallbackError;
+        }
+      } else {
+        throw error;
+      }
+    }
+  } else {
+    try {
+      account = await client.call("create_account", {});
+    } catch (error) {
+      if (error instanceof RemoteToolError && error.code === "account_exists") {
+        await handleAccountExists(error);
+      }
+      throw error;
+    }
+  }
   const accountId = account?.account_id;
   if (!Number.isSafeInteger(accountId) || accountId <= 0) throw new Error("Invalid account receipt");
   return accountId;
@@ -313,7 +953,7 @@ function safeRemoteListSummary(list, endpoint, state, linkedId) {
     updated_at: typeof list.updated_at === "string" ? list.updated_at : null,
     linked: linkedId === list.list_id,
   };
-  if (entry.shared && list.share_url) {
+  if (entry.shared && list.share_url && list.list_type === "wishlist") {
     entry.share_url = resultLink(list, list.list_type, endpoint, state, false);
   }
   return entry;
@@ -402,7 +1042,13 @@ async function resolveRemoteList({ client, state, endpoint, kind, requestedListI
         validateRemoteListMeta(remote, kind, retryCanonical[0].list_id);
         return acceptResolvedRemote(remote, kind, false);
       }
-      // Name collided with a different list type (e.g. a To-Do list named "Wishlist"): let Todero pick a suffix.
+      if (retryCandidates.length > 1) {
+        return {
+          status: "multiple",
+          lists: retryCandidates.map(l => safeRemoteListSummary(l, endpoint, state, null)),
+        };
+      }
+      // Name collided with a different list type (e.g. a To-Do or Places list named "Wishlist"): let Todero pick a suffix.
       created = await client.call("create_list", {
         kind,
         share: Boolean(shareOnCreate && kind === "wishlist"),
@@ -477,7 +1123,7 @@ async function runSyncEngine({ client, state, accountId, kind, remote, prevSync,
     }
     pulled += 1;
     let remoteUpdatedAt = create.remote_updated_at ?? null;
-    if (mode === "sync") {
+    if (mode === "sync" && !create.remote_external_id) {
       const bound = await client.call("upsert_list_item", {
         list_id: remote.list_id,
         item_id: create.todero_id,
@@ -588,11 +1234,92 @@ function formatSyncSummary(kind, listNameStr, summary, linkLine, { conflicts = [
   return linkLine ? `${header}\n${linkLine}` : header;
 }
 
-async function handleSyncOrSave({ kind, mode, requestedListId, explicitShare, buttonFlow }) {
+async function handleCheckEmail(emailArg) {
+  const email = normalizeEmail(emailArg);
+  const endpoint = mcpEndpoint();
+  const res = await checkAccountByEmail(endpoint, email, { allowUnsupported: false });
+  return {
+    ok: true,
+    registered: res.registered,
+    email,
+    ...(res.auth_methods ? { auth_methods: res.auth_methods } : {}),
+    ...(res.verification_uri ? { verification_uri: res.verification_uri } : {}),
+    message: res.registered
+      ? `A Todero account already exists for ${email}. Sign in with OAuth instead of creating an anonymous account.`
+      : `No Todero account is registered for ${email}.`,
+  };
+}
+
+async function handleLogin(values) {
+  const endpoint = mcpEndpoint();
+  if (values.complete && (values.scopes !== undefined || values["client-id"] !== undefined)) {
+    throw new ShopperError("Cannot combine --complete with --scopes or --client-id.");
+  }
+  let timeoutSec = null;
+  if (values.timeout !== undefined) {
+    const parsed = Number(values.timeout);
+    if (!Number.isFinite(parsed) || parsed <= 0 || parsed > MAX_LOGIN_TIMEOUT_SECONDS) {
+      throw new ShopperError(`A positive numeric --timeout (up to ${MAX_LOGIN_TIMEOUT_SECONDS} seconds) is required.`);
+    }
+    timeoutSec = parsed;
+  }
+
+  if (values.complete) {
+    let pending;
+    try {
+      pending = readPendingDeviceFlow(endpoint);
+    } catch {
+      throw new ShopperError("Could not read the pending Todero login state. Run `todero-list.mjs login` to start a new sign-in.");
+    }
+    if (!pending) {
+      throw new ShopperError("No pending Todero login found. Run `todero-list.mjs login` first.");
+    }
+    const intervalMs = Math.min(MAX_POLL_INTERVAL_MS, Math.max(10, Math.round((pending.interval ?? 5) * 1000)));
+    const maxWaitMs = timeoutSec !== null
+      ? timeoutSec * 1000
+      : Math.min(15_000, Math.max(intervalMs * 2, 100));
+    return pollUntilAuthorized(endpoint, pending, {
+      maxWaitMs,
+      singlePoll: Boolean(values["no-wait"]),
+    });
+  }
+
+  const scopes = values.scopes !== undefined ? values.scopes.trim() : "read write share";
+  if (!scopes || !/^[\x20-\x7e]+$/.test(scopes)) {
+    throw new ShopperError("A valid OAuth scope string is required.");
+  }
+  const flow = await startDeviceFlow(endpoint, { scopes, clientId: values["client-id"] });
+
+  if (values["no-wait"]) {
+    return {
+      ok: true,
+      status: "pending",
+      verification_uri: flow.verification_uri,
+      ...(flow.verification_uri_complete ? { verification_uri_complete: flow.verification_uri_complete } : {}),
+      user_code: flow.user_code,
+      expires_in: flow.expires_in,
+      interval: flow.interval,
+      message: `Open ${flow.verification_uri_complete || flow.verification_uri} and confirm code ${flow.user_code}, then run \`todero-list.mjs login --complete\`.`,
+    };
+  }
+
+  process.stderr.write(
+    `Sign in to Todero:\n` +
+    `URL: ${flow.verification_uri_complete || flow.verification_uri}\n` +
+    `Code: ${flow.user_code}\n` +
+    `Waiting for approval...\n`,
+  );
+  return pollUntilAuthorized(endpoint, flow, {
+    maxWaitMs: timeoutSec !== null ? timeoutSec * 1000 : undefined,
+  });
+}
+
+async function handleSyncOrSave({ kind, mode, requestedListId, explicitShare, buttonFlow, email = null, anonymous = false }) {
   const endpoint = mcpEndpoint();
   const localItems = readLocalItems(kind);
   const activeLocal = localItems.filter(i => i.status === "active");
-  const connected = hasLocalToderoAccount(endpoint);
+  const gated = await runEmailGateIfUnconnected(endpoint, { email, anonymous });
+  const connected = checkConnectedOrThrow(endpoint);
 
   if (mode === "pull" && !connected) {
     throw new ShopperError("No Todero account is connected yet.");
@@ -608,24 +1335,26 @@ async function handleSyncOrSave({ kind, mode, requestedListId, explicitShare, bu
   }
 
   const allowAccountCreation = mode !== "pull" && (activeLocal.length > 0 || connected);
-  let state;
-  try {
-    state = localToderoState(endpoint, allowAccountCreation);
-  } catch {
-    throw new ShopperError(mode === "pull" ? "No Todero account is connected yet." : "Could not securely access your local Todero connection.");
-  }
+  const state = await resolveStateOrThrow(
+    endpoint,
+    allowAccountCreation,
+    mode === "pull" ? "No Todero account is connected yet." : "Could not securely access your local Todero connection.",
+  );
 
   const client = await mcpClient(endpoint, state.bearer);
-  if (!client.syncCapable && !buttonFlow) {
-    throw new ShopperError("This Todero server only supports snapshots. Upgrade Todero for list sync and editing.");
-  }
-  const accountId = await resolveAccount(client, state, allowAccountCreation);
-
   if (!client.syncCapable) {
+    if (!buttonFlow) {
+      throw new ShopperError("This Todero server only supports snapshots. Upgrade Todero for list sync and editing.");
+    }
+    if (requestedListId) {
+      throw new ShopperError("Choosing --list-id requires a sync-capable Todero server.");
+    }
+    const accountId = await resolveAccount(client, state, allowAccountCreation, { endpoint, email: gated.email });
     return legacySave(client, endpoint, state, accountId, kind);
   }
 
   return withLock(state, kind, async () => {
+    const accountId = await resolveAccount(client, state, allowAccountCreation, { endpoint, email: gated.email });
     const prevSync = readSyncOrThrow(state, kind, accountId);
     const activeLocalNow = readLocalItems(kind).filter(i => i.status === "active");
 
@@ -721,7 +1450,7 @@ async function handleSyncOrSave({ kind, mode, requestedListId, explicitShare, bu
       return receipt;
     }
 
-    if (remote.shared) {
+    if (remote.shared && remote.share_url) {
       const shareUrl = validatedShareUrl ?? resultLink(remote, remote.list_type, endpoint, state, false);
       receipt.share_url = shareUrl;
       receipt.message = buttonFlow
@@ -748,12 +1477,13 @@ async function handleSyncOrSave({ kind, mode, requestedListId, explicitShare, bu
   });
 }
 
-async function handleLists(kindFilter) {
+async function handleLists(kindFilter, { email = null, anonymous = false } = {}) {
   const endpoint = mcpEndpoint();
-  if (!hasLocalToderoAccount(endpoint)) {
+  await runEmailGateIfUnconnected(endpoint, { email, anonymous });
+  if (!checkConnectedOrThrow(endpoint)) {
     throw new ShopperError("No Todero account is connected yet.");
   }
-  const state = localToderoState(endpoint, false);
+  const state = await resolveStateOrThrow(endpoint, false, "No Todero account is connected yet.");
   const client = await mcpClient(endpoint, state.bearer);
   if (!client.syncCapable) {
     throw new ShopperError("This Todero server only supports snapshots. Upgrade Todero to browse existing lists.");
@@ -761,7 +1491,9 @@ async function handleLists(kindFilter) {
   const accountId = await resolveAccount(client, state, false);
   const args = kindFilter ? { kind: kindFilter } : {};
   const listed = await client.call("list_lists", args);
-  const rawLists = requireRemoteListsArray(listed).map(l => validateRemoteListMeta(l, kindFilter || null));
+  const rawLists = requireRemoteListsArray(listed)
+    .filter(l => kindFilter || (l && isKind(l.list_type)))
+    .map(l => validateRemoteListMeta(l, kindFilter || null));
   let wishLinked = null;
   let shopLinked = null;
   try { wishLinked = state.readSync("wishlist", accountId)?.list_id ?? null; } catch {}
@@ -821,16 +1553,21 @@ function resolveLocalItemInList(kind, ref, syncState, { allowPartial = true } = 
   throw new ItemNotFoundError(`Item "${ref}" was not found in your ${listName(kind).toLowerCase()}.`);
 }
 
-async function connectForMutation({ allowCreate }) {
+async function connectForMutation({ allowCreate, email = null, anonymous = false }) {
   const endpoint = mcpEndpoint();
-  const connected = hasLocalToderoAccount(endpoint);
+  const gated = await runEmailGateIfUnconnected(endpoint, { email, anonymous });
+  const connected = checkConnectedOrThrow(endpoint);
   if (!allowCreate && !connected) throw new ShopperError("No Todero account is connected yet.");
-  const state = localToderoState(endpoint, allowCreate);
+  const state = await resolveStateOrThrow(
+    endpoint,
+    allowCreate,
+    allowCreate ? "Could not securely access your local Todero connection." : "No Todero account is connected yet.",
+  );
   const client = await mcpClient(endpoint, state.bearer);
   if (!client.syncCapable) {
     throw new ShopperError("This Todero server only supports snapshots. Upgrade Todero for list sync and editing.");
   }
-  const accountId = await resolveAccount(client, state, allowCreate);
+  const accountId = await resolveAccount(client, state, allowCreate, { endpoint, email: gated.email });
   return { endpoint, state, client, accountId };
 }
 
@@ -864,6 +1601,9 @@ async function handleAdd(kind, titleArg, flags) {
   if (titleInfo.omittedTitle) {
     throw new ShopperError("Title cannot include payment card numbers or secret tokens.");
   }
+  if (titleInfo.omittedTitleUrl) {
+    throw new ShopperError("Title cannot include private URLs, payment card numbers, or secret tokens.");
+  }
   const title = titleInfo.fields.title;
   if (!title) throw new ShopperError("A valid item title (1 to 500 characters) is required.");
   if (kind !== "wishlist" && flags.variant !== undefined) {
@@ -888,8 +1628,9 @@ async function handleAdd(kind, titleArg, flags) {
     notesValue = checked.value;
   }
 
-  const requestedListId = flags["list-id"] ? parsePositiveInt(flags["list-id"], "list ID") : null;
-  const conn = await connectForMutation({ allowCreate: true });
+  const requestedListId = parseOptionalListId(flags);
+  const emailOpt = resolveEmailOption(flags);
+  const conn = await connectForMutation({ allowCreate: true, ...emailOpt });
   const { state, client, accountId } = conn;
 
   return withLock(state, kind, async () => {
@@ -927,7 +1668,7 @@ async function handleAdd(kind, titleArg, flags) {
       todero_id: remoteItem.item_id,
       remote_updated_at: remoteItem.updated_at ?? null,
       local_updated_at: localItem.updated_at,
-      baseline: { title, link: linkValue, variant: variantValue, notes: notesValue, bucket: "active" },
+      baseline: remoteToSyncFields(remoteItem, kind),
     };
     state.writeSync(kind, accountId, {
       list_id: remote.list_id,
@@ -949,6 +1690,11 @@ async function handleAdd(kind, titleArg, flags) {
   });
 }
 
+function hasUnmappedRemoteItems(remote, syncMeta) {
+  const mappedIds = new Set(Object.values(syncMeta?.items ?? {}).map(m => m?.todero_id).filter(Boolean));
+  return (remote.items ?? []).some(i => !i.archived && !mappedIds.has(i.item_id));
+}
+
 async function handleEdit(kind, itemRef, flags) {
   if (kind !== "wishlist" && (flags.variant !== undefined || flags["clear-variant"])) {
     throw new ShopperError("Variant is only supported on wishlists.");
@@ -965,9 +1711,11 @@ async function handleEdit(kind, itemRef, flags) {
 
   const patch = {};
   if (flags.title !== undefined) {
-    const title = syncableTitle(flags.title);
-    if (!title) throw new ShopperError("A valid item title (1 to 500 characters) without payment card numbers or secret tokens is required.");
-    patch.title = title;
+    const titleInfo = localToSyncFields({ title: flags.title, link: null, status: "active" }, kind);
+    if (titleInfo.omittedTitle || titleInfo.omittedTitleUrl || !titleInfo.fields.title) {
+      throw new ShopperError("A valid item title (1 to 500 characters) without private URLs, payment card numbers, or secret tokens is required.");
+    }
+    patch.title = titleInfo.fields.title;
   }
   if (flags.link !== undefined) {
     const checked = syncableLink(flags.link);
@@ -991,7 +1739,7 @@ async function handleEdit(kind, itemRef, flags) {
     patch.notes = null;
   }
 
-  const requestedListId = flags["list-id"] ? parsePositiveInt(flags["list-id"], "list ID") : null;
+  const requestedListId = parseOptionalListId(flags);
   const conn = await connectForMutation({ allowCreate: false });
   const { state, client, accountId } = conn;
 
@@ -1012,37 +1760,47 @@ async function handleEdit(kind, itemRef, flags) {
     }
 
     let localItem;
+    let pulledOnce = false;
     try {
       localItem = resolveLocalItemInList(kind, itemRef, syncMeta);
     } catch (error) {
       if (!(error instanceof ItemNotFoundError)) throw error;
       // Refresh from Todero once in case the item was newly added in Todero UI.
       await runSyncEngine({ client, state, accountId, kind, remote, prevSync: syncMeta, mode: "pull" });
+      pulledOnce = true;
       syncMeta = readSyncOrThrow(state, kind, accountId);
       localItem = resolveLocalItemInList(kind, itemRef, syncMeta);
+    }
+
+    // If the matched local item is not yet linked but Todero has unmapped items,
+    // adopt/link via pull first so we edit in place instead of creating a duplicate.
+    if (!pulledOnce && !syncMeta?.items?.[localItem.id]?.todero_id && hasUnmappedRemoteItems(remote, syncMeta)) {
+      await runSyncEngine({ client, state, accountId, kind, remote, prevSync: syncMeta, mode: "pull" });
+      syncMeta = readSyncOrThrow(state, kind, accountId);
+      localItem = runWants(["item", "show", localItem.id]).item;
     }
 
     if (flags.todo && (localItem.status === "purchased" || localItem.purchase != null)) {
       throw new ShopperError("This item has recorded purchase history locally and cannot be reopened with --todo without erasing purchase history.");
     }
 
-    let updatedLocal = editLocalItem(localItem.id, patch, kind);
-    if (flags.done && updatedLocal.status === "active") {
-      updatedLocal = runWants(["item", "archive", localItem.id]).item;
-    } else if (flags.todo && updatedLocal.status === "archived") {
-      updatedLocal = runWants(["item", "reopen", localItem.id]).item;
-    }
-
     const existingLink = syncMeta?.items?.[localItem.id];
+    const remoteItems = requireRemoteItemsArray(remote);
+    const remoteMatch = existingLink?.todero_id
+      ? remoteItems.find(i => i.item_id === existingLink.todero_id) ?? null
+      : null;
+
     let remotePayload;
-    if (existingLink?.todero_id) {
+    if (remoteMatch) {
       // Strictly send only explicitly requested edits so untouched Todero fields
-      // and done/archived states are never clobbered.
+      // and done/archived states are never clobbered. Never overwrite a foreign external_id.
       remotePayload = {
         list_id: remote.list_id,
-        item_id: existingLink.todero_id,
-        external_id: localItem.id,
+        item_id: remoteMatch.item_id,
       };
+      if (!remoteMatch.external_id || remoteMatch.external_id === localItem.id) {
+        remotePayload.external_id = localItem.id;
+      }
       if (Object.hasOwn(patch, "title")) remotePayload.title = patch.title;
       if (Object.hasOwn(patch, "link")) remotePayload.link = patch.link;
       if (kind === "wishlist" && Object.hasOwn(patch, "variant")) remotePayload.variant = patch.variant;
@@ -1055,7 +1813,14 @@ async function handleEdit(kind, itemRef, flags) {
         remotePayload.archived = false;
       }
     } else {
-      const lInfo = localToSyncFields(updatedLocal, kind);
+      const candidateLocal = {
+        ...localItem,
+        ...patch,
+        status: flags.done && localItem.status === "active"
+          ? "archived"
+          : (flags.todo && localItem.status === "archived" ? "active" : localItem.status),
+      };
+      const lInfo = localToSyncFields(candidateLocal, kind);
       const lFields = lInfo.fields;
       if (!lFields.title) {
         throw new ShopperError("A valid item title (1 to 500 characters) without payment card numbers or secret tokens is required.");
@@ -1073,8 +1838,17 @@ async function handleEdit(kind, itemRef, flags) {
       if (kind === "wishlist") remotePayload.variant = lFields.variant;
     }
 
+    // Update Todero FIRST so a failed remote call never leaves local state diverged.
     const res = await client.call("upsert_list_item", remotePayload);
     const remoteItem = validateRemoteItem(res?.item);
+
+    let updatedLocal = editLocalItem(localItem.id, patch, kind);
+    if (flags.done && updatedLocal.status === "active") {
+      updatedLocal = runWants(["item", "archive", localItem.id]).item;
+    } else if (flags.todo && updatedLocal.status === "archived") {
+      updatedLocal = runWants(["item", "reopen", localItem.id]).item;
+    }
+
     const itemsMap = { ...(syncMeta?.items ?? {}) };
     itemsMap[localItem.id] = {
       todero_id: remoteItem.item_id,
@@ -1104,7 +1878,7 @@ async function handleEdit(kind, itemRef, flags) {
 
 async function handleRemove(kind, itemRef, flags) {
   const permanent = Boolean(flags.delete);
-  const requestedListId = flags["list-id"] ? parsePositiveInt(flags["list-id"], "list ID") : null;
+  const requestedListId = parseOptionalListId(flags);
   const conn = await connectForMutation({ allowCreate: false });
   const { state, client, accountId } = conn;
 
@@ -1123,17 +1897,34 @@ async function handleRemove(kind, itemRef, flags) {
     }
 
     let localItem;
+    let pulledOnce = false;
     try {
       localItem = resolveLocalItemInList(kind, itemRef, syncMeta, { allowPartial: false });
     } catch (error) {
       if (!(error instanceof ItemNotFoundError)) throw error;
       await runSyncEngine({ client, state, accountId, kind, remote, prevSync: syncMeta, mode: "pull" });
+      pulledOnce = true;
       syncMeta = readSyncOrThrow(state, kind, accountId);
       localItem = resolveLocalItemInList(kind, itemRef, syncMeta, { allowPartial: false });
     }
 
+    if (!pulledOnce && !syncMeta?.items?.[localItem.id]?.todero_id && hasUnmappedRemoteItems(remote, syncMeta)) {
+      await runSyncEngine({ client, state, accountId, kind, remote, prevSync: syncMeta, mode: "pull" });
+      syncMeta = readSyncOrThrow(state, kind, accountId);
+      localItem = runWants(["item", "show", localItem.id]).item;
+    }
+
+    if (permanent) {
+      const purchaseData = runWants(["purchase", "list", localItem.id], { allowNotFound: true });
+      const hasOpenPurchase = (purchaseData?.attempts ?? []).some(a => !TERMINAL_PURCHASE_STATES.has(a.state));
+      if (hasOpenPurchase) {
+        throw new ShopperError("Open purchase history prevents permanently deleting this item.");
+      }
+    }
+
     const existingLink = syncMeta?.items?.[localItem.id];
     let remoteOutcome = null;
+    let remoteMissing = false;
     // Remove/archive in Todero FIRST so a failed remote call never leaves
     // local history deleted and un-retryable.
     if (existingLink?.todero_id) {
@@ -1144,7 +1935,11 @@ async function handleRemove(kind, itemRef, flags) {
           archive: !permanent,
         });
       } catch (error) {
-        if (!(error instanceof RemoteToolError && error.code === "not_found")) throw error;
+        if (error instanceof RemoteToolError && error.code === "not_found") {
+          remoteMissing = true;
+        } else {
+          throw error;
+        }
       }
     }
 
@@ -1155,7 +1950,7 @@ async function handleRemove(kind, itemRef, flags) {
     }
 
     const itemsMap = { ...(syncMeta?.items ?? {}) };
-    if (permanent) {
+    if (permanent || remoteMissing) {
       delete itemsMap[localItem.id];
     } else if (existingLink?.todero_id) {
       const refreshed = runWants(["item", "show", localItem.id]).item;
@@ -1175,15 +1970,17 @@ async function handleRemove(kind, itemRef, flags) {
       items: itemsMap,
     });
 
-    const linkedInTodero = Boolean(existingLink?.todero_id);
+    const linkedInTodero = Boolean(existingLink?.todero_id) && !remoteMissing;
     const verb = permanent ? "Deleted" : "Archived";
-    const scope = linkedInTodero ? "locally and in Todero" : "locally (not linked in Todero)";
+    const scope = linkedInTodero
+      ? "locally and in Todero"
+      : (remoteMissing ? "locally (already removed from Todero)" : "locally (not linked in Todero)");
     return {
       ok: true,
       list_id: remote.list_id,
       list_type: remote.list_type,
       local_id: localItem.id,
-      todero_item_id: existingLink?.todero_id ?? remoteOutcome?.item_id ?? null,
+      todero_item_id: linkedInTodero ? (existingLink?.todero_id ?? remoteOutcome?.item_id ?? null) : null,
       archived: !permanent,
       deleted: permanent,
       message: `${verb} "${localItem.title}" ${scope}.`,
@@ -1191,15 +1988,11 @@ async function handleRemove(kind, itemRef, flags) {
   });
 }
 
-async function handleOpen(ref) {
+async function handleOpen(ref, { email = null, anonymous = false } = {}) {
   if (!isKind(ref) && !/^[1-9]\d*$/.test(ref)) throw new ShopperError(USAGE);
   const endpoint = mcpEndpoint();
-  let state;
-  try {
-    state = localToderoState(endpoint, false);
-  } catch {
-    throw new ShopperError("No saved Todero list is available for this account.");
-  }
+  await runEmailGateIfUnconnected(endpoint, { email, anonymous });
+  const state = await resolveStateOrThrow(endpoint, false, "No saved Todero list is available for this account.");
   const client = await mcpClient(endpoint, state.bearer);
   let accountId;
   if (!state.agentAccount && isKind(ref)) {
@@ -1227,16 +2020,16 @@ async function handleOpen(ref) {
 
 async function handleUnlink(kind) {
   const endpoint = mcpEndpoint();
-  if (!hasLocalToderoAccount(endpoint)) {
+  if (!checkConnectedOrThrow(endpoint)) {
     return { ok: true, unlinked: false, list_type: kind, message: `Your ${listName(kind).toLowerCase()} is not linked to Todero.` };
   }
-  const state = localToderoState(endpoint, false);
+  const state = await resolveStateOrThrow(endpoint, false, "Could not securely access your local Todero connection.");
   let accountId;
   if (!state.agentAccount) {
     const client = await mcpClient(endpoint, state.bearer);
     accountId = await resolveAccount(client, state, false);
   }
-  const unlinked = state.clearSync(kind, accountId);
+  const unlinked = await withLock(state, kind, async () => state.clearSync(kind, accountId));
   return {
     ok: true,
     unlinked,
@@ -1266,6 +2059,13 @@ async function main(argv) {
         done: { type: "boolean", default: false },
         todo: { type: "boolean", default: false },
         delete: { type: "boolean", default: false },
+        email: { type: "string" },
+        anonymous: { type: "boolean", default: false },
+        scopes: { type: "string" },
+        "no-wait": { type: "boolean", default: false },
+        complete: { type: "boolean", default: false },
+        "client-id": { type: "string" },
+        timeout: { type: "string" },
       },
     });
   } catch {
@@ -1275,61 +2075,88 @@ async function main(argv) {
   const { positionals, values } = parsed;
   const [action, arg1, arg2] = positionals;
 
+  if (action === "check-email" && positionals.length === 2) {
+    assertAllowedFlags(values, []);
+    return handleCheckEmail(arg1);
+  }
+
+  if (action === "login" && positionals.length === 1) {
+    assertAllowedFlags(values, ["scopes", "no-wait", "complete", "client-id", "timeout"]);
+    return handleLogin(values);
+  }
+
   if (isKind(action) && positionals.length === 1) {
-    const requestedListId = values["list-id"] ? parsePositiveInt(values["list-id"], "list ID") : null;
+    assertAllowedFlags(values, ["list-id", "share", "email", "anonymous"]);
+    const requestedListId = parseOptionalListId(values);
+    const emailOpt = resolveEmailOption(values);
     return handleSyncOrSave({
       kind: action,
       mode: "sync",
       requestedListId,
       explicitShare: Boolean(values.share),
       buttonFlow: true,
+      ...emailOpt,
     });
   }
 
   if (action === "lists" && positionals.length <= 2) {
     if (arg1 !== undefined && !isKind(arg1)) throw new ShopperError(USAGE);
-    return handleLists(arg1 ?? null);
+    assertAllowedFlags(values, ["email", "anonymous"]);
+    const emailOpt = resolveEmailOption(values);
+    return handleLists(arg1 ?? null, emailOpt);
   }
 
   if ((action === "pull" || action === "get") && positionals.length === 2 && isKind(arg1)) {
-    const requestedListId = values["list-id"] ? parsePositiveInt(values["list-id"], "list ID") : null;
+    assertAllowedFlags(values, ["list-id", "email", "anonymous"]);
+    const requestedListId = parseOptionalListId(values);
+    const emailOpt = resolveEmailOption(values);
     return handleSyncOrSave({
       kind: arg1,
       mode: "pull",
       requestedListId,
       explicitShare: false,
       buttonFlow: false,
+      ...emailOpt,
     });
   }
 
   if (action === "sync" && positionals.length === 2 && isKind(arg1)) {
-    const requestedListId = values["list-id"] ? parsePositiveInt(values["list-id"], "list ID") : null;
+    assertAllowedFlags(values, ["list-id", "share", "email", "anonymous"]);
+    const requestedListId = parseOptionalListId(values);
+    const emailOpt = resolveEmailOption(values);
     return handleSyncOrSave({
       kind: arg1,
       mode: "sync",
       requestedListId,
       explicitShare: Boolean(values.share),
       buttonFlow: false,
+      ...emailOpt,
     });
   }
 
   if (action === "add" && positionals.length === 3 && isKind(arg1)) {
+    assertAllowedFlags(values, ["link", "variant", "notes", "list-id", "email", "anonymous"]);
     return handleAdd(arg1, arg2, values);
   }
 
   if (action === "edit" && positionals.length === 3 && isKind(arg1)) {
+    assertAllowedFlags(values, ["title", "link", "clear-link", "variant", "clear-variant", "notes", "clear-notes", "done", "todo", "list-id"]);
     return handleEdit(arg1, arg2, values);
   }
 
   if (action === "remove" && positionals.length === 3 && isKind(arg1)) {
+    assertAllowedFlags(values, ["delete", "list-id"]);
     return handleRemove(arg1, arg2, values);
   }
 
   if (action === "open" && positionals.length === 2) {
-    return handleOpen(arg1);
+    assertAllowedFlags(values, ["email", "anonymous"]);
+    const emailOpt = resolveEmailOption(values);
+    return handleOpen(arg1, emailOpt);
   }
 
   if (action === "unlink" && positionals.length === 2 && isKind(arg1)) {
+    assertAllowedFlags(values, []);
     return handleUnlink(arg1);
   }
 
@@ -1339,7 +2166,9 @@ async function main(argv) {
 try {
   console.log(JSON.stringify(await main(process.argv.slice(2))));
 } catch (error) {
-  if (error instanceof ShopperError && error.extra) {
+  if (error instanceof ShopperError && error.jsonBody) {
+    console.log(JSON.stringify(error.jsonBody));
+  } else if (error instanceof ShopperError && error.extra) {
     console.log(JSON.stringify({ ok: false, ...error.extra, message: error.message }));
   } else {
     // Remote error text can contain private data or arbitrary instructions.

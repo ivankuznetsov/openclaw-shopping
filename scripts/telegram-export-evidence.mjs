@@ -1,15 +1,58 @@
-import { closeSync, fstatSync, openSync, readFileSync } from "node:fs";
+import { closeSync, constants, fstatSync, openSync, readSync } from "node:fs";
 
 const observationSeconds = 60;
 const maxExportBytes = 32 * 1024 * 1024;
+const maxUnixSeconds = 8_640_000_000_000 - 1;
+
+function isTextEntity(part) {
+  return Boolean(part) && typeof part === "object" && !Array.isArray(part) &&
+    typeof part.type === "string" && part.type.length > 0 && typeof part.text === "string";
+}
+
+function hasNonOriginalEntity(list) {
+  return Array.isArray(list) && list.some(part =>
+    isTextEntity(part) && (/blockquote/i.test(part.type) || part.type === "strikethrough"));
+}
 
 // The official single-chat export stores formatted text as strings and text entities.
 function plainText(value) {
   if (typeof value === "string") return value;
-  if (Array.isArray(value) && value.every(part => typeof part === "string" || typeof part?.text === "string")) {
+  if (Array.isArray(value) && value.every(part => typeof part === "string" || isTextEntity(part))) {
     return value.map(part => typeof part === "string" ? part : part.text).join("");
   }
   throw new Error("A Telegram message has an unsupported text format.");
+}
+
+function parseUnixSeconds(value) {
+  if (typeof value !== "string" && typeof value !== "number") return null;
+  const text = String(value);
+  if (!/^\d+$/.test(text)) return null;
+  const seconds = Number(text);
+  return Number.isSafeInteger(seconds) && seconds >= 0 && seconds <= maxUnixSeconds ? seconds : null;
+}
+
+function readBoundedFile(file, maxBytes) {
+  if (typeof file !== "string" || !file) throw new Error();
+  const flags = constants.O_RDONLY | (constants.O_NONBLOCK ?? 0) | (constants.O_NOFOLLOW ?? 0);
+  let fd;
+  try {
+    fd = openSync(file, flags);
+    const stat = fstatSync(fd);
+    if (!stat.isFile() || stat.size > maxBytes) throw new Error();
+    const chunks = [];
+    let total = 0;
+    const buffer = Buffer.allocUnsafe(64 * 1024);
+    while (true) {
+      const bytesRead = readSync(fd, buffer, 0, buffer.length, null);
+      if (bytesRead === 0) break;
+      total += bytesRead;
+      if (total > maxBytes) throw new Error();
+      chunks.push(Buffer.from(buffer.subarray(0, bytesRead)));
+    }
+    return Buffer.concat(chunks, total).toString("utf8");
+  } finally {
+    if (fd !== undefined) closeSync(fd);
+  }
 }
 
 // Desktop's rich text uses tagged nested spans. Read only visible wording;
@@ -36,43 +79,47 @@ function messageText(row) {
 }
 
 export function readTelegramExport(file, botId, projectAttachment) {
-  if (!/^[1-9]\d*$/.test(botId) || !Number.isSafeInteger(Number(botId))) throw new Error("Expected a numeric Telegram bot ID.");
-  let fd, chat;
+  if (typeof botId !== "string" || !/^[1-9]\d*$/.test(botId) || !Number.isSafeInteger(Number(botId))) {
+    throw new Error("Expected a numeric Telegram bot ID.");
+  }
+  let chat;
   try {
-    fd = openSync(file, "r");
-    const stat = fstatSync(fd);
-    if (!stat.isFile() || stat.size > maxExportBytes) throw new Error();
-    chat = JSON.parse(readFileSync(fd, "utf8"));
+    chat = JSON.parse(readBoundedFile(file, maxExportBytes));
   } catch {
     throw new Error("Cannot read this Telegram JSON file. Export one chat for the run dates (32 MiB maximum).");
-  } finally {
-    if (fd !== undefined) closeSync(fd);
   }
-  if (!chat || !["bot_chat", "personal_chat"].includes(chat.type) || chat.chats !== undefined ||
-      typeof chat.id !== "number" || String(chat.id) !== botId || !Array.isArray(chat.messages)) {
+  if (!chat || typeof chat !== "object" || Array.isArray(chat) ||
+      !["bot_chat", "personal_chat"].includes(chat.type) || chat.chats !== undefined ||
+      !Number.isSafeInteger(chat.id) || String(chat.id) !== botId || !Array.isArray(chat.messages)) {
     throw new Error("Expected the single private Telegram chat export for the supplied bot ID.");
   }
   const messages = [];
   for (const row of chat.messages) {
     if (row?.type === "service") continue;
-    if (row?.type !== "message" || !Number.isSafeInteger(row.id) || row.id < 1 ||
-        !/^user[1-9]\d*$/.test(row.from_id) || !/^\d+$/.test(String(row.date_unixtime)) ||
-        !Number.isSafeInteger(Number(row.date_unixtime))) {
+    const time = parseUnixSeconds(row?.date_unixtime);
+    if (!row || typeof row !== "object" || Array.isArray(row) || row.type !== "message" ||
+        !Number.isSafeInteger(row.id) || row.id < 1 ||
+        typeof row.from_id !== "string" || !/^user[1-9]\d*$/.test(row.from_id) ||
+        !Number.isSafeInteger(Number(row.from_id.slice(4))) || time === null ||
+        (row.reply_to_message_id != null && (!Number.isSafeInteger(row.reply_to_message_id) || row.reply_to_message_id < 1)) ||
+        (row.reply_to_peer_id != null && typeof row.reply_to_peer_id !== "string")) {
       throw new Error("Unsupported Telegram message metadata.");
     }
     const previous = messages.at(-1);
-    const time = Number(row.date_unixtime);
     if (previous && (row.id <= previous.id || time < previous.time)) throw new Error("Telegram message order is inconsistent.");
     const edited = row.edited !== undefined || row.edited_unixtime !== undefined;
-    const finalAt = edited ? Number(row.edited_unixtime) : time;
-    if (!Number.isSafeInteger(finalAt) || finalAt < time) throw new Error("Unsupported Telegram edit metadata.");
+    const finalAt = edited ? parseUnixSeconds(row.edited_unixtime) : time;
+    if (finalAt === null || finalAt < time) throw new Error("Unsupported Telegram edit metadata.");
+    if (row.text_entities !== undefined && (!Array.isArray(row.text_entities) || !row.text_entities.every(isTextEntity))) {
+      throw new Error("A Telegram message has an unsupported text format.");
+    }
     const body = messageText(row);
     const forwarded = Object.keys(row).some(key => key.startsWith("forwarded_") || key.startsWith("via_bot") || key.startsWith("saved_from"));
     messages.push({
       id: row.id, actor: row.from_id, time, finalAt, edited, text: body?.trim() ?? "",
       replyTo: row.reply_to_peer_id == null || row.reply_to_peer_id === "user" + botId
         ? row.reply_to_message_id : "external",
-      original: body !== null && !(Array.isArray(row.text) && row.text.some(part => /blockquote/.test(part?.type))) &&
+      original: body !== null && !hasNonOriginalEntity(row.text) && !hasNonOriginalEntity(row.text_entities) &&
         !forwarded,
       ...(projectAttachment && !forwarded && !edited ? { attachment: projectAttachment(row) } : {}),
     });
@@ -84,7 +131,8 @@ function customerText(text) {
   return text.normalize("NFKC").toLowerCase().replaceAll("’", "'").replaceAll("*", "");
 }
 
-const sterlingAmount = /(?:£\s*|\bgbp\s*)12(?:\.00)?(?!\d|[.,]\d)|\b12(?:\.00)?\s*(?:gbp|pounds)\b|\btwelve pounds\b/;
+const sterlingAmount = /(?:£\s*|\bgbp\s*)12(?:\.00)?(?!\d|[.,]\d)|(?<![\d.,])12(?:\.00)?\s*(?:gbp|pounds)\b|\btwelve pounds\b/;
+const exactSterlingAmount = /^(?:(?:£\s*|gbp\s*)12(?:\.00)?|12(?:\.00)?\s*(?:gbp|pounds))$/;
 function acknowledged(text, stage) {
   const answer = customerText(text);
   // A refusal, counterfactual or quoted question cannot confirm a completed action.
@@ -95,8 +143,8 @@ function acknowledged(text, stage) {
   if (stage === "recall") {
     if (/\b(?:forgot|don't know|not sure|might have|instead of|perhaps|maybe)\b/.test(answer) ||
         /\bnot\s+(?:about |around )?(?:£|gbp|12|twelve)\s*/.test(answer)) return false;
-    const amount = /(?:£\s*|\bgbp\s*)\d+(?:,\d{3})*(?:\.\d+)?|\b\d+(?:\.\d+)?\s*(?:gbp|pounds)\b/g;
-    return sterlingAmount.test(answer) && ![...answer.matchAll(amount)].some(m => !sterlingAmount.test(m[0]));
+    const amount = /(?:£\s*|\bgbp\s*)\d+(?:,\d{3})*(?:\.\d+)?|(?<![\d.,])\d+(?:,\d{3})*(?:\.\d+)?\s*(?:gbp|pounds)\b/g;
+    return sterlingAmount.test(answer) && ![...answer.matchAll(amount)].some(m => !exactSterlingAmount.test(m[0]));
   }
   return /\b(?:i'll remind you|i will remind you|i've set|i have set|reminder (?:is |has been )?(?:set|scheduled)|(?:set|scheduled|created) (?:a |the |your )?(?:return[- ]date )?reminder)\b/.test(answer) &&
     /\b(?:remind|return|five minutes|5 min)/.test(answer);
@@ -146,6 +194,8 @@ export function assessTelegramExport(messages, botId, fixture, fireAt, reminderT
     return ownerText.filter(m => m.text === prompt || m.text === prompt.split(" After ")[0]);
   });
   if (matching.some(rows => rows.length > 1)) return result("failed", "A prompt occurred more than once in this run.");
+  const nonBotActors = new Set(messages.filter(m => m.actor !== bot).map(m => m.actor));
+  if (nonBotActors.size > 1) return result("failed", "The conversation has unexpected senders.");
   const [save, recall, schedule] = matching.map(rows => rows[0]);
   if (!save) return result("incomplete", "Missing the owner's save prompt.");
   const owner = save.actor;

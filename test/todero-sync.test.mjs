@@ -788,3 +788,209 @@ test("O-20: no external_id ping-pong across multiple stores and updated_at wins 
   assert.equal(postUnlink.remoteUpserts[0].payload.variant, "Newer Variant");
   assert.equal(postUnlink.remoteUpserts[0].payload.notes, "Newer local note");
 });
+
+test("QA03-S09-01: outbound privacy blocks glued/dotted/Amex/Diners PANs, CVVs, IBANs, JWTs, API keys, emails, addresses, and dangerous embedded URLs without false positives", () => {
+  // Payment cards (glued expiry/CVV, Amex 4-6-5, Diners 4-6-4, dotted, NBSP), IBAN, CVV, JWT, tokens, email, street address:
+  for (const sensitive of [
+    "4111111111111111 12/28",
+    "4111 1111 1111 1111 123",
+    "41111111111111111228",
+    "3782 822463 10005",
+    "3782 822463 10005 1234",
+    "3056 930902 5904",
+    "4111.1111.1111.1111",
+    "4111\u00a01111\u00a01111\u00a01111",
+    "CVV: 987",
+    "cvc=456",
+    "security code: 1234",
+    "password: supersecret",
+    "api_key=abcdef12345678",
+    "token=abc12345",
+    "-----BEGIN RSA PRIVATE KEY-----",
+    "Bearer abcdef+/123456==",
+    "Basic dXNlcjpwYXNz",
+    "sk-proj-abcdefghijklmnop1234",
+    "AKIAIOSFODNN7EXAMPLE",
+    "AIzaSyD-1234567890abcdefghijklmnopqrstu",
+    "xoxb-1234567890-abcdefghij",
+    "github_pat_1234567890abcdefghijkl",
+    "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U",
+    "GB29 NWBK 6016 1331 9268 19",
+    "DE89370400440532013000",
+    "alice@example.com",
+    "Ship to 221B Baker Street",
+    "123 Main St, Apt 4B",
+    "London SW1A 2AA",
+    "P.O. Box 42",
+  ]) {
+    assert.deepEqual(syncableNotes(sensitive), { value: null, omitted: true }, `expected notes omitted for: ${sensitive}`);
+    assert.deepEqual(syncableVariant(sensitive, "wishlist"), { value: null, unsupported: false, omitted: true }, `expected variant omitted for: ${sensitive}`);
+    assert.equal(syncableTitle(sensitive), null, `expected title omitted for: ${sensitive}`);
+  }
+
+  // Zero false positives on ordinary shopping metadata, EAN/ISBN numbers, and handles:
+  for (const clean of [
+    "Dot grid, orange cover",
+    "2 cartons barista oat milk",
+    "58mm walnut flat base",
+    "Rhodia No. 16 A5 pad",
+    "3 way HDMI splitter",
+    "ISBN 9780134685991 edition",
+    "Buy @cultpens if on sale",
+    "Model 42 matte black",
+  ]) {
+    assert.equal(syncableNotes(clean).omitted, false, `unexpected false positive in notes for: ${clean}`);
+    assert.equal(syncableVariant(clean, "wishlist").omitted, false, `unexpected false positive in variant for: ${clean}`);
+    assert.equal(syncableTitle(clean), clean, `unexpected false positive in title for: ${clean}`);
+  }
+
+  // Embedded non-http schemes, bare IPv4/localhost, and schemeless host:port URLs are scrubbed:
+  assert.deepEqual(
+    syncableNotes("Check javascript:alert(1) and data:text/html,hi and 127.0.0.1/admin and localhost:3000/x and shop.example.com:8443/checkout/1"),
+    { value: "Check [link omitted] and [link omitted] and [link omitted] and [link omitted] and [link omitted]", omitted: true },
+  );
+  // Balanced wrapping quotes/brackets around public URLs are preserved cleanly without corrupting the URL:
+  assert.deepEqual(
+    syncableNotes("See <https://shop.example.com/products/rhodia-a6>"),
+    { value: "See <https://shop.example.com/products/rhodia-a6>", omitted: false },
+  );
+});
+
+test("QA03-S09-03 & QA03-S09-07: SSRF IPv4/IPv6/port/encoded-path/query-key screening, RFC-3986 path encoding, C1 controls, truncation trim, and canonical URL normalization", () => {
+  for (const blocked of [
+    "https://shop.example.com:8443/item",
+    "https://shop.localdomain/item",
+    "https://shop.example.com../item",
+    "https://shop..example.com/item",
+    "https://[64:ff9b::127.0.0.1]/item",
+    "https://[64:ff9b:1::1]/item",
+    "https://[::ffff:0:127.0.0.1]/item",
+    "https://[fec0::1]/item",
+    "https://[2002:7f00:1::]/item",
+    "https://[2001::1]/item",
+    "https://[2001:db8::1]/item",
+    "https://[100::1]/item",
+    "https://192.0.0.1/item",
+    "https://192.0.2.1/item",
+    "https://192.88.99.1/item",
+    "https://198.18.0.1/item",
+    "https://198.51.100.1/item",
+    "https://203.0.113.1/item",
+    "https://shop.example.com/%63heckout/secret",
+    "https://shop.example.com/%2563heckout/secret",
+    "https://shop.example.com/item?sk_live_abcdefghijklmno",
+    "https://shop.example.com/item?4111111111111111",
+    "https://shop.example.com/item?session_id=abc",
+    "https://shop.example.com/item?client_secret=abc",
+    "https://shop.example.com/item?x-amz-signature=abc",
+    "https://shop.example.com/item?custom_token=abc",
+    "https://shop.example.com/item?email=alice@example.com",
+    "https://shop.example.com/" + "é".repeat(1000),
+    "https://shop.example.com/item\u0085x",
+  ]) {
+    assert.deepEqual(syncableLink(blocked), { value: null, omitted: true }, `expected omitted for ${blocked}`);
+  }
+
+  // Default :443 passes; RFC-3986 unsafe path/hash chars are percent-encoded so live Todero accepts them:
+  assert.deepEqual(syncableLink("https://shop.example.com:443/products/mug|blue"), {
+    value: "https://shop.example.com/products/mug%7Cblue",
+    omitted: false,
+  });
+  assert.deepEqual(syncableLink("https://shop.example.com/products/kit[2]#sec{1}"), {
+    value: "https://shop.example.com/products/kit%5B2%5D#sec%7B1%7D",
+    omitted: false,
+  });
+
+  // C1 control characters are stripped from title, variant, and notes:
+  assert.equal(syncableTitle("Rhodia\u0085A6\u009fPad"), "Rhodia A6 Pad");
+  assert.equal(syncableVariant("Black\u0085Dotted", "wishlist").value, "Black Dotted");
+  assert.equal(syncableNotes("Line1\u0085Line2").value, "Line1Line2");
+
+  // Truncation trims trailing whitespace so live Todero .strip never causes an infinite sync diff loop:
+  const v = syncableVariant("a".repeat(499) + " extra", "wishlist");
+  assert.equal(v.value.length, 499);
+  assert.equal(v.value.endsWith(" "), false);
+  const n = syncableNotes("a".repeat(1999) + "\nextra");
+  assert.equal(n.value.length, 1999);
+  assert.equal(n.value.endsWith("\n"), false);
+
+  // Canonical URL normalizes unreserved percent-encoding, hex case, and extended tracking params:
+  assert.equal(
+    canonicalMatchUrl("https://shop.example.com/products/rhodia%2da6?gad_source=1&_gl=abc&epik=xyz"),
+    canonicalMatchUrl("https://shop.example.com/products/rhodia-a6"),
+  );
+  assert.equal(
+    canonicalMatchUrl("https://shop.example.com/caf%c3%a9"),
+    canonicalMatchUrl("https://shop.example.com/caf%C3%A9"),
+  );
+});
+
+test("QA03-S09-02 & QA03-S09-05: planSync avoids foreign external_id rebind, Step 2+3 collision, purchase baseline flip, title:null push, and title/link privacy conflation", () => {
+  // 1. Multi-store foreign external_id: never emit bind upsert or conflicting external_id even on first-time adoption!
+  const multiAdopt = planSync({
+    kind: "wishlist",
+    localItems: [{ id: "STORE_A_1", title: "Watch", link: "https://shop.example.com/watch", variant: null, notes: "Added note", status: "active", updated_at: "2026-12-05T10:00:00Z" }],
+    remoteItems: [{ item_id: 500, external_id: "STORE_B_9", title: "Watch", link: "https://shop.example.com/watch", variant: null, notes: null, status: "todo", archived: false, updated_at: "2026-12-04T10:00:00Z" }],
+    syncState: null,
+  });
+  assert.equal(multiAdopt.remoteUpserts.length, 1);
+  assert.equal(Object.hasOwn(multiAdopt.remoteUpserts[0].payload, "external_id"), false);
+  assert.equal(multiAdopt.remoteUpserts[0].payload.notes, "Added note");
+
+  const multiPullCreate = planSync({
+    kind: "wishlist",
+    localItems: [],
+    remoteItems: [{ item_id: 501, external_id: "STORE_B_10", title: "Lamp", link: null, variant: null, notes: null, status: "todo", archived: false, updated_at: "2026-12-04T10:00:00Z" }],
+    syncState: null,
+  });
+  assert.equal(multiPullCreate.localCreates[0].remote_external_id, "STORE_B_10");
+
+  // 2. Step 2 + Step 3 collision: Step 2 re-matched L1 to item_id 200 via external_id while stale prevEntries pointed to 100 -> must NOT archive L1!
+  const step23 = planSync({
+    kind: "wishlist",
+    localItems: [{ id: "L1", title: "Book", link: null, variant: null, notes: null, status: "active", updated_at: "2026-12-05T10:00:00Z" }],
+    remoteItems: [{ item_id: 200, external_id: "L1", title: "Book", link: null, variant: null, notes: null, status: "todo", archived: false, updated_at: "2026-12-05T10:00:00Z" }],
+    syncState: { version: 1, list_id: 1, items: { L1: { todero_id: 100, baseline: { title: "Book", link: null, variant: null, notes: null, bucket: "active" } } } },
+  });
+  assert.equal(step23.localUpdates.length, 0);
+  assert.equal(step23.unchanged.length, 1);
+  assert.equal(step23.unchanged[0].todero_id, 200);
+
+  // 3. purchase_recorded_locally keeps baseline.bucket="done" so Sync 2 does NOT silently flip remote back to done!
+  const localPurchased = [{ id: "LP1", title: "Headphones", link: null, variant: null, notes: null, status: "purchased", purchase: { date: "2026-12-01" }, updated_at: "2026-12-01T10:00:00Z" }];
+  const remoteReopened = [{ item_id: 801, external_id: "LP1", title: "Headphones", link: null, variant: null, notes: null, status: "todo", archived: false, updated_at: "2026-12-05T10:00:00Z" }];
+  const p1 = planSync({
+    kind: "wishlist", localItems: localPurchased, remoteItems: remoteReopened,
+    syncState: { version: 1, list_id: 1, items: { LP1: { todero_id: 801, baseline: { title: "Headphones", link: null, variant: null, notes: null, bucket: "done" } } } },
+  });
+  assert.equal(p1.remoteUpserts.length, 0);
+  assert.equal(p1.conflicts[0].reason, "purchase_recorded_locally");
+  assert.equal(p1.unchanged[0].baseline.bucket, "done");
+  const p2 = planSync({
+    kind: "wishlist", localItems: localPurchased, remoteItems: remoteReopened,
+    syncState: { version: 1, list_id: 1, items: { LP1: { todero_id: 801, baseline: p1.unchanged[0].baseline } } },
+  });
+  assert.equal(p2.remoteUpserts.length, 0);
+  assert.equal(p2.conflicts[0].reason, "purchase_recorded_locally");
+
+  // 4. Synced item edited locally to >500 UTF-16 code units never sends title: null and emits invalid_title_skipped warning:
+  const longEdit = planSync({
+    kind: "wishlist",
+    localItems: [{ id: "L3", title: "🎁".repeat(260), link: null, variant: null, notes: null, status: "active", updated_at: "2026-12-05T12:00:00Z" }],
+    remoteItems: [{ item_id: 301, external_id: "L3", title: "Gift", link: null, variant: null, notes: null, status: "todo", archived: false, updated_at: "2026-12-05T10:00:00Z" }],
+    syncState: { version: 1, list_id: 1, items: { L3: { todero_id: 301, baseline: { title: "Gift", link: null, variant: null, notes: null, bucket: "active" } } } },
+  });
+  assert.equal(longEdit.remoteUpserts.length, 0);
+  assert.ok(longEdit.warnings.some(w => w.code === "invalid_title_skipped" && w.local_id === "L3"));
+
+  // 5. Private URL in local.title does NOT block valid local.link edit AND remote title change does NOT overwrite raw local.title!
+  const titleLinkSep = planSync({
+    kind: "wishlist",
+    localItems: [{ id: "L4", title: "Gift https://shop.example.com/checkout/secret", link: "https://shop.example.com/v2", variant: null, notes: null, status: "active", updated_at: "2026-12-05T12:00:00Z" }],
+    remoteItems: [{ item_id: 401, external_id: "L4", title: "Birthday Gift", link: "https://shop.example.com/v1", variant: null, notes: null, status: "todo", archived: false, updated_at: "2026-12-05T10:00:00Z" }],
+    syncState: { version: 1, list_id: 1, items: { L4: { todero_id: 401, baseline: { title: "Gift [link omitted]", link: "https://shop.example.com/v1", variant: null, notes: null, bucket: "active" } } } },
+  });
+  assert.equal(titleLinkSep.localUpdates.length, 0); // Neither clobbers raw private title nor reverts valid v2 link!
+  assert.equal(titleLinkSep.remoteUpserts.length, 1);
+  assert.equal(titleLinkSep.remoteUpserts[0].payload.link, "https://shop.example.com/v2");
+});

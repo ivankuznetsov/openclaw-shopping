@@ -22,12 +22,12 @@ export class CliError extends Error {
   constructor(code, message, extra = {}) {
     super(message);
     this.code = code;
-    this.exitCode = EXIT_CODES[code] ?? 1;
+    this.exitCode = Object.hasOwn(EXIT_CODES, code) ? EXIT_CODES[code] : 1;
     if (extra.details !== undefined) this.details = extra.details;
     if (extra.extra) Object.assign(this, extra.extra);
   }
 }
 
 export function exitFor(code) {
-  return EXIT_CODES[code] ?? 1;
+  return Object.hasOwn(EXIT_CODES, code) ? EXIT_CODES[code] : 1;
 }

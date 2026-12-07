@@ -39,9 +39,13 @@ test("negative control: the matcher fires on a synthetic banned phrase", () => {
 test("no global-superlative phrases in skill docs or CLI source strings", () => {
   const files = [
     path.join(REPO, "SKILL.md"),
+    path.join(REPO, "README.md"),
+    path.join(REPO, "openclaw.plugin.json"),
+    path.join(REPO, ".codex-plugin", "plugin.json"),
     ...walk(path.join(REPO, "references")),
     ...walk(path.join(REPO, "src")).filter((f) => f.endsWith(".mjs")),
     ...walk(path.join(REPO, "bin")).filter((f) => f.endsWith(".mjs")),
+    ...walk(path.join(REPO, "scripts")).filter((f) => f.endsWith(".mjs")),
   ];
   assert.ok(files.length > 10);
   for (const f of files) {
@@ -74,7 +78,7 @@ test("compare, resume, and help output carry sources_checked and no banned phras
 // The exact sanctioned process-spawn match set: every line in src/ or bin/
 // matching the spawn pattern must be one of these lines, verbatim. Any
 // additional call — even inside src/sqlite.mjs — fails the guard.
-const SPAWN_PATTERN = /child_process|execFile|spawn/i;
+const SPAWN_PATTERN = /child_process|execFile|execSync|\bfork\(|spawn/i;
 const SPAWN_ALLOWLIST = [
   'src/sqlite.mjs:import { spawnSync as realSpawnSync } from "node:child_process";',
   "src/sqlite.mjs:const spawnSyncImpl = opts.spawnSyncImpl || realSpawnSync;",

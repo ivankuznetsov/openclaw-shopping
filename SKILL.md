@@ -55,8 +55,8 @@ Generate each card with `node "{baseDir}/scripts/recommendation-card.mjs"`, then
 send the result as a native message with its presentation intact. On a private Telegram thread use the helper’s `--telegram-private <current-chat-id> --account <current-account>` option for one native send. After successful delivery return `NO_REPLY`. A photo with
 inline prose links omits the controls. When a private shopper taps a button,
 the inbound text begins with `callback_data: shopping` or `shopping`. Decode
-the value with the helper's `tap` command and follow the list or cart procedure
-in that same reference. After an **Add to wishlist** or **Add to shopping list** tap, pipe the successful `wants card save`
+the value with `node "{baseDir}/bin/shopping-card.mjs" tap "<value>"` and follow
+the list or cart procedure in that same reference. After an **Add to wishlist** or **Add to shopping list** tap, pipe the successful `wants card save`
 result directly into `node "{baseDir}/scripts/shopping-list.mjs" saved` with the
 current private Telegram route flags. This sends the short confirmation and
 **View wishlist** or **View shopping list** button. Finish with `NO_REPLY`.
@@ -76,9 +76,9 @@ does not need product research.
 **Todero is optional.** A nonempty list view offers one additional button. In
 the store owner's private chat, **Share to Todero** (`shopping todero wish`) or
 “Make a Todero link for my wishlist” runs
-`node "{baseDir}/scripts/todero-list.mjs" wishlist`. **Save to Todero**
+`node "{baseDir}/scripts/todero-list.mjs" wishlist [--email <email>|--anonymous]`. **Save to Todero**
 (`shopping todero list`) or “Save my shopping list to Todero” runs the same
-script with `shopping`. On a sync-capable Todero server both connect to an
+script with `shopping [--email <email>|--anonymous]`. On a sync-capable Todero server both connect to an
 existing wishlist or shopping list if one exists (preferring a unique canonical
 `Wishlist` or `Shopping list` when multiple lists of that type exist, or
 creating one only when none exist) and perform an additive, deduplicated merge
@@ -92,8 +92,24 @@ pre-existing private Todero wishlist that OpenClaw did not create, it returns
 that list public, then run
 `node "{baseDir}/scripts/todero-list.mjs" sync wishlist --list-id <id> --share`.
 On a snapshot-only server they fall back to creating a snapshot that still
-carries safe public HTTPS product links. On the first explicit Todero save or
-sync the connector can create a free account when no OAuth token is configured.
+carries safe public HTTPS product links. Todero authentication automatically
+reuses existing OAuth credentials in priority order (`OPENCLAW_SHOPPING_TODERO_ACCESS_TOKEN`,
+shared Todero CLI credentials at `~/.config/todero/credentials.json` with
+automatic refresh, then plugin-stored OAuth tokens). **Before syncing, saving,
+or sharing to Todero for the first time (when no Todero login exists yet), check
+whether the shopper's email is already known or ask for their email** and run
+`node "{baseDir}/scripts/todero-list.mjs" check-email <email>` (or pass
+`--email <email>` on the Todero command). If `check-email` reports
+`registered: true` or any Todero command returns `error.code === "login_required"`,
+**never silently create an anonymous Todero account**: send the shopper the
+returned `verification_uri_complete` (or `verification_uri`) and `user_code` in
+their private chat (or start one with
+`node "{baseDir}/scripts/todero-list.mjs" login --no-wait`), wait for them to
+approve sign-in, then run
+`node "{baseDir}/scripts/todero-list.mjs" login --complete` and retry the list
+action. Only create a free anonymous Todero account when `check-email` confirms
+the email is not registered (passing `--email <email>`), or when the shopper
+explicitly asks to start a new free anonymous account (`--anonymous`).
 Sync transfers only wishlist-safe fields (`title`, safe public HTTPS `link`
 with tracking parameters stripped, `variant` on wishlists, and `notes`) and
 excludes budgets, candidate research, rejected alternatives, price watches,
@@ -101,20 +117,29 @@ checkout/order links, and order details. Return the helper’s success message a
 its intended link once to the owner in this chat. If it fails, report the
 failure and keep the local list available.
 
-For existing Todero lists, syncing, and editing in place (private owner chat
-only):
+For existing Todero lists, account login, syncing, and editing in place (private
+owner chat only):
+- “Check if my email already has a Todero account”: run
+  `node "{baseDir}/scripts/todero-list.mjs" check-email <email>`.
+- “Sign in / connect my existing Todero account”: run
+  `node "{baseDir}/scripts/todero-list.mjs" login --no-wait`, send the shopper
+  the verification link and `user_code`, and once they approve run
+  `node "{baseDir}/scripts/todero-list.mjs" login --complete` (omit `--no-wait`
+  in an interactive terminal to wait for approval directly).
 - “List my Todero wishlists / shopping lists”: run
-  `node "{baseDir}/scripts/todero-list.mjs" lists [wishlist|shopping]`.
+  `node "{baseDir}/scripts/todero-list.mjs" lists [wishlist|shopping] [--email <email>]`.
+  This returns only wishlists and shopping lists, ignoring non-shopping list
+  types (such as `places` or general to-do lists).
 - “Get / import my existing wishlist from Todero”: run
-  `node "{baseDir}/scripts/todero-list.mjs" pull wishlist [--list-id <id>]` (or
-  `shopping`). If multiple lists of that type exist in Todero, ask the user
+  `node "{baseDir}/scripts/todero-list.mjs" pull wishlist [--list-id <id>] [--email <email>]`
+  (or `shopping`). If multiple lists of that type exist in Todero, ask the user
   which one to link and pass `--list-id <id>`.
 - “Sync my wishlist with Todero”: run
-  `node "{baseDir}/scripts/todero-list.mjs" sync wishlist [--list-id <id>] [--share]`
+  `node "{baseDir}/scripts/todero-list.mjs" sync wishlist [--list-id <id>] [--share] [--email <email>|--anonymous]`
   (or `shopping`; `--share` is only for wishlists, and always ask the shopper
   to confirm before passing `--share` on an existing private wishlist).
 - “Add an item to my Todero wishlist or shopping list”: run
-  `node "{baseDir}/scripts/todero-list.mjs" add wishlist|shopping "<title>" [--link <url>] [--variant <text>] [--notes <text>] [--list-id <id>]`
+  `node "{baseDir}/scripts/todero-list.mjs" add wishlist|shopping "<title>" [--link <url>] [--variant <text>] [--notes <text>] [--list-id <id>] [--email <email>|--anonymous]`
   (`--variant` is only for wishlists; creating a new wishlist via `add` keeps
   it private unless the shopper explicitly shares it later).
 - “Edit an item on my Todero wishlist or shopping list”: run
@@ -133,7 +158,8 @@ only):
   stops sync locally without deleting local items or deleting/unsharing the
   Todero list.
 - “Open my wishlist in Todero so I can manage it”: run the helper with
-  `open wishlist` (or `open shopping` for the shopping list). A private owner
+  `open wishlist` (or `open shopping`, or `open <list-id>`, with optional
+  `--email <email>`). A private owner
   link can sign the shopper into their account. Show it only in their direct
   conversation. Use the public wishlist link for forwarding. Ordinary saves,
   views, and **Share** continue to work locally. Keep Todero actions out of

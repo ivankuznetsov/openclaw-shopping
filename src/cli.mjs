@@ -9,7 +9,7 @@ import { canonicalizeDbPath, resolveDbPath } from "./paths.mjs";
 import { CURRENT_SCHEMA_VERSION } from "./schema.mjs";
 import { ensureSqliteOrReexec, UNAVAILABLE_MESSAGE } from "./sqlite.mjs";
 import { openStore } from "./store.mjs";
-import { deleteAll, exportStore, importStore } from "./transfer.mjs";
+import { deleteAll, exportStore, importStore, readImportText, writeExportFile } from "./transfer.mjs";
 import * as orders from "./orders.mjs";
 import * as watches from "./watches.mjs";
 
@@ -196,7 +196,7 @@ function specForArgv(argv) {
 // (e.g. `--notes --db`) is that flag's literal value, not the global flag.
 function extractGlobalDb(argv) {
   const spec = specForArgv(argv);
-  const valueFlags = {};
+  const valueFlags = Object.create(null);
   if (spec) Object.assign(valueFlags, spec.flags);
   else for (const c of COMMANDS) Object.assign(valueFlags, c.flags);
   const out = [];
@@ -206,7 +206,12 @@ function extractGlobalDb(argv) {
   let afterDoubleDash = false;
   const takeDb = (value) => {
     if (seenDb) throw new CliError("invalid_input", "--db may only be given once");
-    if (value === "") throw new CliError("invalid_input", "--db requires a non-empty value");
+    if (typeof value !== "string" || value.trim() === "") {
+      throw new CliError("invalid_input", "--db requires a non-empty value");
+    }
+    if (value.includes("\0")) {
+      throw new CliError("invalid_input", "--db must not contain NUL bytes");
+    }
     db = value;
     seenDb = true;
   };
@@ -234,7 +239,8 @@ function extractGlobalDb(argv) {
     } else {
       out.push(a);
       if (a.startsWith("--") && !a.includes("=")) {
-        const type = valueFlags[a.slice(2)];
+        const flagName = a.slice(2);
+        const type = Object.hasOwn(valueFlags, flagName) ? valueFlags[flagName] : undefined;
         if (type === V || type === M) expectValue = true;
       }
     }
@@ -243,7 +249,7 @@ function extractGlobalDb(argv) {
 }
 
 function parseFlags(spec, args) {
-  const flags = {};
+  const flags = Object.create(null);
   const positionals = [];
   let afterDoubleDash = false;
   for (let i = 0; i < args.length; i++) {
@@ -254,8 +260,8 @@ function parseFlags(spec, args) {
     if (a.startsWith("--")) {
       const eq = a.indexOf("=");
       const name = eq === -1 ? a.slice(2) : a.slice(2, eq);
+      if (!Object.hasOwn(spec.flags, name)) throw new CliError("invalid_input", `unknown flag --${name}`);
       const type = spec.flags[name];
-      if (type === undefined) throw new CliError("invalid_input", `unknown flag --${name}`);
       if (type === B) {
         if (eq !== -1) throw new CliError("invalid_input", `flag --${name} takes no value`);
         flags[name] = true;
@@ -322,14 +328,12 @@ function helpCommand(args) {
 }
 
 function exportCommand(ctx, { flags }) {
+  if (flags.out !== undefined && (flags.out.trim() === "" || flags.out.includes("\0"))) {
+    throw new CliError("invalid_input", "--out requires a non-empty path without NUL bytes");
+  }
   const doc = exportStore(ctx);
   if (flags.out !== undefined) {
-    try {
-      fs.writeFileSync(flags.out, `${JSON.stringify(doc, null, 2)}\n`, { flag: "wx", mode: 0o600 });
-    } catch (e) {
-      if (e.code === "EEXIST") throw new CliError("output_exists", `output file already exists: ${flags.out}`);
-      throw new CliError("io_error", `cannot write export to ${flags.out}: ${e.message}`);
-    }
+    writeExportFile(flags.out, doc);
     const counts = { lists: doc.data.lists.length, items: doc.data.items.length };
     for (const t of ["candidate_offers", "decisions", "watches", "watch_check_runs", "watch_observations", "watch_notifications", "watch_notification_offers", "order_references", "todero_mappings"]) counts[t] = (doc.data[t] || []).length;
     Object.assign(counts,purchaseCollectionCounts(doc.data));
@@ -341,13 +345,10 @@ function exportCommand(ctx, { flags }) {
 
 function importCommand(ctx, { positionals }) {
   const source = positionals[0];
-  let text;
-  try {
-    text = source === "-" ? fs.readFileSync(0, "utf8") : fs.readFileSync(source, "utf8");
-  } catch (e) {
-    if (e.code === "ENOENT") throw new CliError("not_found", `import file not found: ${source}`);
-    throw new CliError("io_error", `cannot read import file ${source}: ${e.message}`);
+  if (typeof source !== "string" || source.trim() === "" || source.includes("\0")) {
+    throw new CliError("invalid_input", "import path must be non-empty and without NUL bytes");
   }
+  const text = readImportText(source);
   let doc;
   try {
     doc = JSON.parse(text);

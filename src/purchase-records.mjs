@@ -1,6 +1,7 @@
 // Typed purchase records shared by command writes and transfer validation.
 import { createHash } from 'node:crypto';
 import { isUlid } from './ids.mjs';
+import { currencyExponent } from './money.mjs';
 import { invalid, canonicalTimestamp, validateCurrency, validateEnum } from './validate.mjs';
 
 export const PURCHASE_STATES = ['prepared','approved','completion_attempted','unresolved','confirmed','failed','abandoned','expired'];
@@ -22,7 +23,7 @@ export const PURCHASE_TRANSITIONS = {
   recheck: Object.fromEntries(PURCHASE_STATES.map(s=>[s,s])),
 };
 export function validPurchaseTransition(kind,prior,next) {
-  return Object.hasOwn(PURCHASE_TRANSITIONS[kind]??{},prior) && PURCHASE_TRANSITIONS[kind][prior]===next;
+  return Object.hasOwn(PURCHASE_TRANSITIONS,kind) && Object.hasOwn(PURCHASE_TRANSITIONS[kind],prior) && PURCHASE_TRANSITIONS[kind][prior]===next;
 }
 export const TERMINAL_PURCHASE_STATES = ['confirmed','failed','abandoned','expired'];
 export const PURCHASE_TABLES = ['purchase_attempts','purchase_attempt_lines','purchase_approvals','purchase_attempt_events','order_references'];
@@ -43,27 +44,73 @@ function cardNetwork(s) {
   const n = s.length, p = k => Number(s.slice(0,k));
   return (s[0] === '4' && [13,16,19].includes(n)) ||
     (n === 16 && ((p(2)>=51 && p(2)<=55) || (p(4)>=2221 && p(4)<=2720))) ||
-    (n === 15 && /^(34|37)/.test(s)) ||
+    (n === 15 && (p(2)===34 || p(2)===37)) ||
     ([16,19].includes(n) && (p(4)===6011 || p(2)===65 || (p(3)>=644 && p(3)<=649) || (p(6)>=622126 && p(6)<=622925))) ||
+    ([16,17,18,19].includes(n) && p(2)===62) ||
+    ([16,17,18,19].includes(n) && (p(2)===50 || [5018,5020,5038,5612,5893,6304,6759,6761,6762,6763].includes(p(4)))) ||
     ([16,17,18,19].includes(n) && p(4)>=3528 && p(4)<=3589) ||
-    (n === 14 && ((p(3)>=300 && p(3)<=305) || p(2)===36 || [38,39].includes(p(2))));
+    (n === 14 && ((p(3)>=300 && p(3)<=305) || p(2)===36 || p(2)===38 || p(2)===39));
 }
+function validIban(raw) {
+  const s = raw.replace(/[ \u00a0-]+/g, '').toUpperCase();
+  if (s.length < 15 || s.length > 34 || !/^[A-Z]{2}\d{2}[A-Z0-9]{11,30}$/.test(s)) return false;
+  if ((s.match(/\d/g) || []).length < 8) return false;
+  const rearranged = s.slice(4) + s.slice(0, 4);
+  let rem = 0;
+  for (const ch of rearranged) {
+    const code = ch.charCodeAt(0);
+    if (code >= 48 && code <= 57) rem = (rem * 10 + (code - 48)) % 97;
+    else rem = (rem * 100 + (code - 55)) % 97;
+  }
+  return rem === 1;
+}
+const CREDENTIAL_RE = /(?:\bbearer\s+\S|\bauthorization\s*:\s*\S|\bbasic\s+[A-Za-z0-9+/]{8,}={0,2}\b|\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b|\b(?:token|password|secret|credential|api[_ -]?key|pan)\s*[:=]|\b(?:cvv2?|cvc2?|csc|security[ _-]?code)\s*(?:[:=]\s*\S|\d{3,4}\b)|-----BEGIN .*PRIVATE KEY)/i;
+const EMAIL_RE = /\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b/i;
+const STREET_ADDRESS_RE = /\b\d{1,5}[A-Za-z]?\s+(?:(?:\d+(?:st|nd|rd|th)|[A-Za-z][A-Za-z.'-]*)\s+){1,5}(?:Street|Avenue|Boulevard|Lane|Drive|Road|Crescent|Gardens|Terrace|Parkway|Mews|St\.|Rd\.|Ave\.|Blvd\.|Ln\.|Dr\.|(?:St|Rd|Ave|Blvd|Ln|Dr)(?=$|[,;]))/i;
+const UK_POSTCODE_SPACED_RE = /\b(?:GIR\s+0AA|[A-PR-UWYZ](?:\d{1,2}|[A-HK-Y]\d{1,2}|\d[A-HJKPSTUW]|[A-HK-Y]\d[ABEHMNPRV-Y])\s+\d[ABD-HJLNP-UW-Z]{2})\b/i;
+const UK_POSTCODE_ANY_RE = /\b(?:GIR\s*0AA|[A-PR-UWYZ](?:\d{1,2}|[A-HK-Y]\d{1,2}|\d[A-HJKPSTUW]|[A-HK-Y]\d[ABEHMNPRV-Y])\s*\d[ABD-HJLNP-UW-Z]{2})\b/i;
+const US_STATE_ZIP_RE = /\b(?:AL|AK|AZ|AR|CA|CO|CT|DE|FL|GA|HI|ID|IL|IN|IA|KS|KY|LA|ME|MD|MA|MI|MN|MS|MO|MT|NE|NV|NH|NJ|NM|NY|NC|ND|OH|OK|OR|PA|RI|SC|SD|TN|TX|UT|VT|VA|WA|WV|WI|WY|DC)\s+\d{5}(?:-\d{4})?\b/;
 export function purchaseText(v, field = 'text', max = 1000) {
   purchaseRef(v,field,max);
   // Check every plausible prefix before expiry/CVV digits can mask a PAN.
-  // Group boundaries stay significant: never join arbitrary order references.
-  const contiguous = v.match(/(?<![\d-])\d{13,}(?!\d)/g) || [];
-  const grouped = v.match(/(?<![\d-])\d{4}(?:[ -]\d{1,4})+(?!\d)/g) || [];
+  // Digit-separator boundaries stay significant: never join arbitrary order references.
+  const contiguous = v.match(/(?<!\d)(?<!\d[-._])\d{13,}(?!\d)/g) || [];
+  const grouped = v.match(/(?<!\d)(?<!\d[-._])\d{4,8}(?:(?:[ \u00a0]+|[-._])\d{1,12})+(?!\d)/g) || [];
   const pan = s => cardNetwork(s) && luhn(s);
   const hasPan = contiguous.some(r => {
     for (let n=13;n<=Math.min(19,r.length);n++) if (pan(r.slice(0,n))) return true;
     return false;
   }) || grouped.some(r => {
     let prefix='';
-    for (const group of r.split(/[ -]/)) { prefix+=group; if (pan(prefix)) return true; }
+    for (const group of r.split(/[ \u00a0]+|[-._]/)) {
+      const next = prefix + group;
+      if (pan(next)) return true;
+      if (prefix.length >= 8 && next.length > 13) {
+        for (let n=Math.max(13,prefix.length+1);n<=Math.min(19,next.length);n++) if (pan(next.slice(0,n))) return true;
+      }
+      prefix = next;
+      if (prefix.length >= 19) break;
+    }
     return false;
   });
-  if (hasPan || /(?:\bbearer\s+|\b(?:token|password|secret|credential|api[_ -]?key|cvv|cvc|pan)\s*[:=]|-----BEGIN .*PRIVATE KEY)/i.test(v)) invalid(`${field} contains disallowed credential data`);
+  const ibans = v.match(/(?<![A-Za-z0-9])[A-Za-z]{2}\d{2}(?:[A-Za-z0-9]{11,30}|(?:[ \u00a0-][A-Za-z0-9]{2,4}){3,9})(?![A-Za-z0-9])/g) || [];
+  const hasIban = ibans.some(validIban);
+  if (hasPan || hasIban || CREDENTIAL_RE.test(v)) invalid(`${field} contains disallowed credential data`);
+  if (EMAIL_RE.test(v) || STREET_ADDRESS_RE.test(v) || UK_POSTCODE_SPACED_RE.test(v) || US_STATE_ZIP_RE.test(v)) invalid(`${field} contains disallowed private address or contact data`);
+  return v;
+}
+function purchaseAddressLabel(v, field = 'address_label') {
+  purchaseText(v, field, 120);
+  if (UK_POSTCODE_ANY_RE.test(v) || /\b\d{5}-\d{4}\b/.test(v) || /(?:^|[\s,(])(?:\+\d[\d\s()-]{6,}|\d{3}[-.\s]\d{3}[-.\s]\d{4})\b/.test(v)) {
+    invalid(`${field} contains disallowed private address or contact data`);
+  }
+  return v;
+}
+function purchaseInstrumentDisplay(v, field = 'instrument') {
+  purchaseText(v, field, 200);
+  if (/\b(?:exp(?:iry|ires|iration)?\s*[:=]?\s*)?(?:0[1-9]|1[0-2])\s*\/\s*(?:\d{2}|\d{4})\b/i.test(v)) {
+    invalid(`${field} contains disallowed credential data`);
+  }
   return v;
 }
 export function purchaseMinor(v, field = 'amount_minor') {
@@ -84,14 +131,23 @@ export function purchaseDigest(v, field = 'terms_digest') {
   if (typeof v !== 'string' || !/^[a-f0-9]{64}$/.test(v)) invalid(`${field} must be a SHA-256 hex digest`); return v;
 }
 export function purchaseUrl(v,field='url') {
-  purchaseRef(v,field,8192); let u; try { u=new URL(v); } catch { invalid(`${field} must be an HTTP(S) URL`); }
+  purchaseRef(v,field,8192);
+  if (v.trim() !== v) invalid(`${field} must be an HTTP(S) URL`);
+  let u; try { u=new URL(v); } catch { invalid(`${field} must be an HTTP(S) URL`); }
   if (!['https:','http:'].includes(u.protocol) || u.username || u.password) invalid(`${field} must be an HTTP(S) URL`); return v;
 }
 export function purchaseShop(v, field='shop') {
-  purchaseRef(v,field,253); if (!/^[a-zA-Z0-9](?:[a-zA-Z0-9.-]*[a-zA-Z0-9])?\.[a-zA-Z0-9-]+$/.test(v)) invalid(`${field} must be the seller domain`); return v;
+  purchaseRef(v,field,253);
+  const labels = v.split('.');
+  if (labels.length < 2 || labels.some(l => l.length < 1 || l.length > 63 || !/^[a-zA-Z0-9](?:[a-zA-Z0-9-]*[a-zA-Z0-9])?$/.test(l))) {
+    invalid(`${field} must be the seller domain`);
+  }
+  return v;
 }
 export function purchaseCurrency(v, field='currency') {
-  if (typeof v !== 'string' || validateCurrency(v,field)!==v) invalid(`${field} must be an uppercase ISO3 code`); return v;
+  if (typeof v !== 'string' || validateCurrency(v,field)!==v) invalid(`${field} must be an uppercase ISO3 code`);
+  currencyExponent(v);
+  return v;
 }
 export function allowFields(v, keys, field) {
   if (!v || typeof v !== 'object' || Array.isArray(v)) invalid(`${field} must be an object`);
@@ -113,7 +169,7 @@ export const PURCHASE_FIELDS = {
     id, state:en(PURCHASE_STATES), shop:purchaseShop, checkout_id:purchaseRef, continue_url:purchaseUrl,
     price_minor:purchaseMinor, delivery_minor:purchaseMinor, total_minor:purchaseMinor, currency:purchaseCurrency,
     address_country:(v,f)=>{if(typeof v!=='string'||! /^[A-Z]{2}$/.test(v)) invalid(`${f} must be ISO2`);return v;},
-    provider_status:purchaseText, mode:en(['agent','handoff']), address_id:purchaseRef, address_label:purchaseText,
+    provider_status:purchaseText, mode:en(['agent','handoff']), address_id:purchaseRef, address_label:purchaseAddressLabel,
     delivery_option_id:purchaseRef, delivery_option_label:purchaseText, delivery_date:purchaseText,
     private_terms_digest:purchaseDigest, create_idempotency_key:purchaseUuid, update_idempotency_key:purchaseUuid, completion_idempotency_key:purchaseUuid,
     was_unresolved:bool, reason:purchaseText, completion_attempted_at:purchaseTimestamp, confirmed_at:purchaseTimestamp,
@@ -128,8 +184,8 @@ export const PURCHASE_FIELDS = {
   },
   purchase_approvals: {
     id, attempt_id:id, checkout_id:purchaseRef, terms_digest:purchaseDigest, utterance:purchaseText,
-    instrument_brand:purchaseText, instrument_last_digits:(v,f)=>{if(typeof v!=='string'||!/^\d{2,4}$/.test(v)) invalid(`${f} must be 2–4 returned digits`);return v;},
-    instrument_description:purchaseText, acknowledge_currency_mismatch:bool, approved_at:purchaseTimestamp,
+    instrument_brand:purchaseInstrumentDisplay, instrument_last_digits:(v,f)=>{if(typeof v!=='string'||!/^\d{2,4}$/.test(v)) invalid(`${f} must be 2–4 returned digits`);return v;},
+    instrument_description:purchaseInstrumentDisplay, acknowledge_currency_mismatch:bool, approved_at:purchaseTimestamp,
     voided_at:purchaseTimestamp, void_reason:purchaseText,
   },
   purchase_attempt_events: {
@@ -148,7 +204,7 @@ export const PURCHASE_FIELDS = {
 export const PURCHASE_COLUMNS = Object.fromEntries(Object.entries(PURCHASE_FIELDS).map(([t,f])=>[t,Object.keys(f)]));
 const REQUIRED = {
   purchase_attempts:['id','state','shop','mode','address_country','currency','create_idempotency_key','was_unresolved','created_at','updated_at'],
-  purchase_attempt_lines:['id','attempt_id','item_id','candidate_id','product_id','variant_id','selected_options','quantity','checked_at','price_minor','currency','open','created_at'],
+  purchase_attempt_lines:['id','attempt_id','item_id','candidate_id','product_id','variant_id','selected_options','quantity','observation_id','checked_at','price_minor','currency','open','created_at'],
   purchase_approvals:['id','attempt_id','checkout_id','terms_digest','utterance','acknowledge_currency_mismatch','approved_at'],
   purchase_attempt_events:['id','attempt_id','kind','new_state','recorded_at','user_requested','accept_duplicate_risk'],
   order_references:['id','created_at','updated_at'],
@@ -164,6 +220,7 @@ export function validatePurchaseRow(table,row) {
     } else row[f]=validator(row[f],`${table}.${f}`);
   }
   for (const f of ['price_minor','delivery_minor','total_minor','paid_total_minor']) if (row[f]!=null && row.currency==null) invalid(`${table}.currency is required with money`);
+  if (table==='order_references' && row.currency!=null && row.paid_total_minor==null) invalid('order_references.paid_total_minor is required with currency');
   if (table==='purchase_attempts' && ((row.update_idempotency_key!=null && row.update_idempotency_key===row.create_idempotency_key) || (row.completion_idempotency_key!=null && [row.create_idempotency_key,row.update_idempotency_key].includes(row.completion_idempotency_key)))) invalid('idempotency keys must identify distinct operations');
   if (table==='purchase_approvals' && !(row.instrument_description || (row.instrument_brand && row.instrument_last_digits))) invalid('instrument display is required');
   return row;
@@ -176,7 +233,7 @@ export function insertPurchaseRow(db,table,row) {
 export function purchaseTermsDigest(attempt,lines,instrument) {
   const tuple=[attempt.checkout_id,attempt.shop,
     [...lines].sort((a,b)=>(a.id<b.id?-1:a.id>b.id?1:0)).map(l=>[l.id,l.item_id,l.candidate_id,l.product_id,l.variant_id,l.shop_line_id??null,
-      [...l.selected_options].sort((a,b)=>(a.name<b.name?-1:a.name>b.name?1:a.label<b.label?-1:a.label>b.label?1:0)).map(o=>[o.name,o.label]),l.condition??null,l.quantity,l.price_minor,l.currency,l.checkout_unit_minor??null,l.checkout_line_minor??null,l.attributable_total_minor??null]),
+      [...(l.selected_options??[])].sort((a,b)=>(a.name<b.name?-1:a.name>b.name?1:a.label<b.label?-1:a.label>b.label?1:0)).map(o=>[o.name,o.label]),l.condition??null,l.quantity,l.price_minor,l.currency,l.checkout_unit_minor??null,l.checkout_line_minor??null,l.attributable_total_minor??null]),
     attempt.price_minor,attempt.delivery_minor,attempt.total_minor,attempt.currency,attempt.address_country,attempt.address_id,
     attempt.delivery_option_id,attempt.delivery_date,attempt.private_terms_digest,
     instrument.instrument_brand??null,instrument.instrument_last_digits??null,instrument.instrument_description??null,Boolean(instrument.acknowledge_currency_mismatch)];
