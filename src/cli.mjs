@@ -274,7 +274,7 @@ function specForArgv(argv) {
 // (e.g. `--notes --db`) is that flag's literal value, not the global flag.
 function extractGlobalDb(argv) {
   const spec = specForArgv(argv);
-  const valueFlags = {};
+  const valueFlags = Object.create(null);
   if (spec) Object.assign(valueFlags, spec.flags);
   else for (const c of COMMANDS) Object.assign(valueFlags, c.flags);
   const out = [];
@@ -284,7 +284,12 @@ function extractGlobalDb(argv) {
   let afterDoubleDash = false;
   const takeDb = (value) => {
     if (seenDb) throw new CliError("invalid_input", "--db may only be given once");
-    if (value === "") throw new CliError("invalid_input", "--db requires a non-empty value");
+    if (typeof value !== "string" || value.trim() === "") {
+      throw new CliError("invalid_input", "--db requires a non-empty value");
+    }
+    if (value.includes("\0")) {
+      throw new CliError("invalid_input", "--db must not contain NUL bytes");
+    }
     db = value;
     seenDb = true;
   };
@@ -312,7 +317,8 @@ function extractGlobalDb(argv) {
     } else {
       out.push(a);
       if (a.startsWith("--") && !a.includes("=")) {
-        const type = valueFlags[a.slice(2)];
+        const flagName = a.slice(2);
+        const type = Object.hasOwn(valueFlags, flagName) ? valueFlags[flagName] : undefined;
         if (type === V || type === M) expectValue = true;
       }
     }
@@ -321,7 +327,7 @@ function extractGlobalDb(argv) {
 }
 
 function parseFlags(spec, args) {
-  const flags = {};
+  const flags = Object.create(null);
   const positionals = [];
   let afterDoubleDash = false;
   for (let i = 0; i < args.length; i++) {
@@ -332,8 +338,8 @@ function parseFlags(spec, args) {
     if (a.startsWith("--")) {
       const eq = a.indexOf("=");
       const name = eq === -1 ? a.slice(2) : a.slice(2, eq);
+      if (!Object.hasOwn(spec.flags, name)) throw new CliError("invalid_input", `unknown flag --${name}`);
       const type = spec.flags[name];
-      if (type === undefined) throw new CliError("invalid_input", `unknown flag --${name}`);
       if (type === B) {
         if (eq !== -1) throw new CliError("invalid_input", `flag --${name} takes no value`);
         flags[name] = true;
@@ -396,6 +402,9 @@ function helpCommand(args) {
 }
 
 function exportCommand(ctx, { flags }) {
+  if (flags.out !== undefined && (flags.out.trim() === "" || flags.out.includes("\0"))) {
+    throw new CliError("invalid_input", "--out requires a non-empty path without NUL bytes");
+  }
   const doc = exportStore(ctx);
   if (flags.out !== undefined) {
     try {
@@ -415,6 +424,9 @@ function exportCommand(ctx, { flags }) {
 
 function importCommand(ctx, { positionals }) {
   const source = positionals[0];
+  if (typeof source !== "string" || source.trim() === "" || source.includes("\0")) {
+    throw new CliError("invalid_input", "import path must be non-empty and without NUL bytes");
+  }
   let text;
   try {
     text = source === "-" ? fs.readFileSync(0, "utf8") : fs.readFileSync(source, "utf8");

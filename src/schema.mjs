@@ -242,8 +242,8 @@ CREATE TABLE candidate_offers_v2 (
       null, null, "unknown", r.checked_at ?? null, r.notes ?? null, null,
       r.created_at, r.updated_at,
     );
-    if (r.source !== null && r.source !== undefined && String(r.source) !== "" && r.link !== null && r.link !== undefined && String(r.link) !== "") {
-      evidenceRows.push({ candidate_id: r.id, label: String(r.source), url: String(r.link), created_at: r.created_at });
+    if (r.source !== null && r.source !== undefined && String(r.source).trim() !== "" && r.link !== null && r.link !== undefined && String(r.link).trim() !== "") {
+      evidenceRows.push({ candidate_id: r.id, label: String(r.source).trim(), url: String(r.link).trim(), created_at: r.created_at });
     }
   }
   db.exec("DROP TABLE candidate_offers");
@@ -419,9 +419,22 @@ CREATE INDEX purchase_events_attempt ON purchase_attempt_events(attempt_id,recor
 `);
 }
 
+function normalizeCurrency(currency) {
+  if (typeof currency !== "string") return null;
+  const trimmed = currency.trim().toUpperCase();
+  return trimmed || null;
+}
+
 function paidMinorToText(minor, currency) {
-  if (minor === null || minor === undefined || !currency) return null;
-  try { return exponentMinorText(minor, currency); } catch { return null; }
+  const norm = normalizeCurrency(currency);
+  if (minor === null || minor === undefined || !norm) return null;
+  try { return exponentMinorText(minor, norm); } catch { return null; }
+}
+
+function trimmedNonEmpty(value) {
+  if (value === null || value === undefined) return null;
+  const s = String(value).trim();
+  return s === "" ? null : s;
 }
 
 // Grouping shared by the v5 backfill: one order per distinct non-null
@@ -435,9 +448,9 @@ export function groupOrderReferences(refs) {
   const groups = [];
   const byKey = new Map();
   for (const r of sorted) {
-    const ref = r.order_ref === null || r.order_ref === undefined || String(r.order_ref) === "" ? null : String(r.order_ref);
+    const ref = trimmedNonEmpty(r.order_ref);
     if (ref === null) { groups.push([r]); continue; }
-    const provider = r.provider === null || r.provider === undefined || String(r.provider) === "" ? "unknown" : String(r.provider);
+    const provider = trimmedNonEmpty(r.provider) ?? "unknown";
     const key = JSON.stringify([provider, ref]);
     if (!byKey.has(key)) { const g = []; byKey.set(key, g); groups.push(g); }
     byKey.get(key).push(r);
@@ -546,20 +559,42 @@ CREATE UNIQUE INDEX order_reminders_one_pending ON order_reminders(order_id) WHE
     VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`);
   for (const group of groupOrderReferences(refs)) {
     const r = group[0];
-    const provider = r.provider === null || r.provider === undefined || String(r.provider) === "" ? "unknown" : String(r.provider);
-    const retailer = r.shop ? String(r.shop) : provider;
+    const provider = trimmedNonEmpty(r.provider) ?? "unknown";
+    const retailer = trimmedNonEmpty(r.shop) ?? provider;
     const status = ORDER_STATUSES.includes(r.status) ? r.status : "placed";
     const orderedAt = canonicalTimestamp(r.placed_at) ?? canonicalTimestamp(r.created_at);
-    const amount = paidMinorToText(r.paid_total_minor, r.currency);
+    const currency = normalizeCurrency(r.currency);
+    const amount = paidMinorToText(r.paid_total_minor, currency);
     const ts = canonicalTimestamp(r.created_at) ?? orderedAt ?? new Date().toISOString();
     insert.run(
       idgen(), r.item_id && itemIds.has(r.item_id) ? r.item_id : null, r.id, "provider",
       provider, retailer, nameCi(retailer),
-      r.order_ref === null || r.order_ref === undefined || String(r.order_ref) === "" ? null : String(r.order_ref),
-      orderedAt, status, amount, amount ? r.currency : null,
+      trimmedNonEmpty(r.order_ref),
+      orderedAt, status, amount, amount ? currency : null,
       status === "delivered" ? orderedAt : null, status === "cancelled" ? orderedAt : null, ts, ts,
     );
   }
+}
+
+const V1_TABLES = [
+  "lists", "items", "item_requirements", "candidate_offers", "decisions",
+  "watches", "order_references", "todero_mappings",
+];
+const V2_TABLES = [...V1_TABLES, "candidate_points", "candidate_evidence", "candidate_observations"];
+const V3_TABLES = [...V2_TABLES, "watch_check_runs", "watch_observations", "watch_notifications", "watch_notification_offers"];
+const V4_TABLES = [...V3_TABLES, "purchase_attempts", "purchase_attempt_lines", "purchase_approvals", "purchase_attempt_events"];
+const V5_TABLES = [...V4_TABLES, "orders", "order_items", "order_links", "order_notifications", "order_reminders"];
+
+export const REQUIRED_TABLES_BY_VERSION = {
+  1: V1_TABLES,
+  2: V2_TABLES,
+  3: V3_TABLES,
+  4: V4_TABLES,
+  5: V5_TABLES,
+};
+
+export function requiredTablesForVersion(version) {
+  return Object.hasOwn(REQUIRED_TABLES_BY_VERSION, version) ? REQUIRED_TABLES_BY_VERSION[version] : null;
 }
 
 export const MIGRATIONS = [
