@@ -288,3 +288,53 @@ test("deadline extension reopening a history order onto recycled tracking is ref
   assert.equal(stillHistory.order.return_deadline, "2026-11-02");
   assert.equal(stillHistory.order.in_history, true);
 });
+
+test("record-check rejects NUL/CRLF URLs, non-string money, year-overflow checked_at, and clears stale estimate text on move", () => {
+  const d = db();
+  const o = addOrder(d);
+  const badDocs = [
+    check({ order_ref: "AUD-1", tracking_link: "https://example.invalid/a\r\nb" }),
+    check({ order_ref: "AUD-1", tracking_link: "https://example.invalid/a\x00b" }),
+    check({ order_ref: "AUD-1", links: [{ kind: "returns", url: "https://example.invalid/r\r\nFake: 1" }] }),
+    check({ order_ref: "AUD-1", amount_amount: [10], amount_currency: ["GBP"] }),
+    check({ order_ref: "AUD-1", amount_amount: 10.5, amount_currency: "GBP" }),
+    check({ order_ref: "AUD-1", status: "shipped" }, { checked_at: "9999-12-31T23:59:59-05:00" }),
+    '{"format":"openclaw-shopping-order-check","format_version":1,"outcome":"ok","source":"shop","__proto__":{"x":1},"order":{"order_ref":"AUD-1"}}',
+  ];
+  for (const doc of badDocs) {
+    const r = runCli(["order", "record-check", o.id, "--input", "-"], { db: d, input: doc, env: { OPENCLAW_SHOPPING_NOW: T0 } });
+    assert.equal(r.json.error?.code, "invalid_input", doc);
+  }
+  ok(["order", "record-check", o.id, "--input-json", check({ order_ref: "AUD-1", delivery_estimate: "2026-11-10", delivery_estimate_text: "8-10 Nov", retailer: "  AudioStore  " })], d, "2026-11-02T10:00:00.000Z");
+  const moved = ok(["order", "record-check", o.id, "--input-json", check({ order_ref: "AUD-1", delivery_estimate: "2026-11-20" })], d, "2026-11-03T10:00:00.000Z").order;
+  assert.equal(moved.retailer, "AudioStore");
+  assert.equal(moved.delivery_estimate, "2026-11-20");
+  assert.equal(moved.delivery_estimate_text, null);
+  assert.equal(run(["export"], d).json.ok, true);
+});
+
+test("edits supersede stale shipped/estimate_moved notices; fail-delivery refuses stale; terminal/stopped checks emit no dead notices", () => {
+  const d = db();
+  const o = addOrder(d);
+  ok(["order", "start-polling", o.id, "--destination", "chat-1"], d);
+  ok(["order", "record-check", o.id, "--scheduled", "--input-json", check({ order_ref: "AUD-1", status: "shipped", delivery_estimate: "2026-11-10" })], d, "2026-11-02T10:00:00.000Z");
+  const queued = ok(["order", "notifications"], d, "2026-11-02T10:00:00.000Z").notifications;
+  assert.deepEqual(queued.map((n) => n.kind).sort(), ["estimate_moved", "shipped"]);
+  ok(["order", "edit", o.id, "--status", "placed", "--delivery-estimate", "2026-11-25"], d, "2026-11-02T11:00:00.000Z");
+  assert.deepEqual(ok(["order", "notifications"], d, "2026-11-02T11:00:00.000Z").notifications, []);
+  for (const n of queued) {
+    assert.equal(run(["order", "confirm-delivery", n.id], d, "2026-11-02T11:00:00.000Z").json.error.code, "invalid_input");
+    assert.equal(run(["order", "fail-delivery", n.id], d, "2026-11-02T11:00:00.000Z").json.error.code, "invalid_input");
+  }
+  // Delivery check with a changed delivery_estimate must not queue an orphaned estimate_moved notice.
+  ok(["order", "record-check", o.id, "--scheduled", "--input-json", check({ order_ref: "AUD-1", status: "delivered", delivery_estimate: "2026-11-18" })], d, "2026-11-04T10:00:00.000Z");
+  const allKinds = ok(["order", "notifications", "--status", "pending", "--order", o.id], d, "2026-11-04T10:00:00.000Z").notifications.map((n) => n.kind);
+  assert.deepEqual(allKinds, ["delivered"]);
+  // A scheduled check that immediately stops polling via estimate_passed must not return an unconfirmable notification.
+  const o2 = ok(["order", "add", "--retailer", "AudioStore", "--provider", "shop", "--order-ref", "AUD-2"], d).order;
+  ok(["order", "start-polling", o2.id, "--destination", "chat-1"], d);
+  const stoppedRes = ok(["order", "record-check", o2.id, "--scheduled", "--input-json", check({ order_ref: "AUD-2", status: "shipped", delivery_estimate: "2026-11-01" })], d, "2026-11-20T10:00:00.000Z");
+  assert.equal(stoppedRes.order.polling.stop_reason, "estimate_passed");
+  assert.equal(stoppedRes.notification, null);
+  assert.deepEqual(ok(["order", "notifications", "--order", o2.id], d, "2026-11-20T10:00:00.000Z").notifications, []);
+});

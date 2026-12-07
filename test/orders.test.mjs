@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
-import { makeTempDir, runCli } from "./helpers.mjs";
+import { BIN, makeTempDir, runCli } from "./helpers.mjs";
 
 const NOW = "2026-11-01T10:00:00.000Z";
 function db() { return path.join(makeTempDir(), "s.sqlite3"); }
@@ -229,4 +230,86 @@ test("store files are owner-only (U0 gate)", { skip: process.platform === "win32
   ok(["order", "add", "--retailer", "S", "--order-ref", "M-1"], d);
   assert.equal(fs.statSync(d).mode & 0o777, 0o600);
   assert.equal(fs.statSync(path.dirname(d)).mode & 0o777, 0o700);
+});
+
+test("order URLs reject CRLF, TAB, and surrounding whitespace; exponent money and calendar dates validated", () => {
+  const d = db();
+  for (const bad of ["https://example.invalid/a\r\nb", "https://example.invalid/a\tb", "  https://example.invalid/a  "]) {
+    assert.equal(run(["order", "add", "--retailer", "S", "--order-ref", "U1", "--tracking-link", bad], d).json.error.code, "invalid_input", bad);
+    assert.equal(run(["order", "add", "--retailer", "S", "--order-ref", "U1", "--link", `returns=${bad}`], d).json.error.code, "invalid_input", bad);
+  }
+  assert.equal(run(["order", "add", "--retailer", "S", "--order-ref", "M1", "--amount", "100.5", "--currency", "JPY"], d).json.error.code, "invalid_input");
+  assert.equal(run(["order", "add", "--retailer", "S", "--order-ref", "M1", "--amount", "-5", "--currency", "GBP"], d).json.error.code, "invalid_input");
+  assert.equal(run(["order", "add", "--retailer", "S", "--order-ref", "M1", "--amount", "1e5", "--currency", "GBP"], d).json.error.code, "invalid_input");
+  assert.equal(run(["order", "add", "--retailer", "S", "--order-ref", "M1", "--amount", "9".repeat(70), "--currency", "GBP"], d).json.error.code, "invalid_input");
+  const bhd = ok(["order", "add", "--retailer", "S", "--order-ref", "M2", "--amount", "1.234", "--currency", "bhd"], d).order;
+  assert.deepEqual(bhd.amount_paid, { amount: "1.234", currency: "BHD" });
+  const jpy = ok(["order", "add", "--retailer", "S", "--order-ref", "M3", "--amount", "500", "--currency", "jpy"], d).order;
+  assert.deepEqual(jpy.amount_paid, { amount: "500.00", currency: "JPY" });
+  assert.equal(run(["order", "add", "--retailer", "S", "--order-ref", "D1", "--return-deadline", "2026-02-29"], d).json.error.code, "invalid_input");
+  assert.equal(run(["order", "add", "--retailer", "S", "--order-ref", "D1", "--delivery-estimate", "2026-02-29"], d).json.error.code, "invalid_input");
+});
+
+test("year-boundary offset timestamps rejected; 9999-12-31 delivery estimate does not trigger estimate_passed", () => {
+  const d = db();
+  assert.equal(run(["order", "add", "--retailer", "S", "--order-ref", "Y1", "--ordered-at", "9999-12-31T23:59:59-05:00"], d).json.error.code, "invalid_input");
+  assert.equal(run(["order", "add", "--retailer", "S", "--order-ref", "Y2", "--ordered-at", "0000-01-01T00:00:00+05:00"], d).json.error.code, "invalid_input");
+  const o = ok(["order", "add", "--retailer", "S", "--order-ref", "Y3", "--delivery-estimate", "9999-12-31"], d).order;
+  ok(["order", "start-polling", o.id, "--destination", "chat-1"], d);
+  const due = ok(["order", "due"], d);
+  assert.deepEqual(due.stopped, []);
+  assert.equal(due.due.length, 1);
+  assert.equal(run(["export"], d).json.ok, true);
+});
+
+test("order edit rejects --clear-items contradiction and blank items, clears stale estimate text, prioritizes cancel over reschedule", () => {
+  const d = db();
+  const o = ok(["order", "add", "--retailer", "Shop", "--order-ref", "ED-1", "--item", "Mug", "--return-deadline", "2026-12-01"], d).order;
+  assert.equal(run(["order", "edit", o.id, "--item", "Cup", "--clear-items"], d).json.error.code, "invalid_input");
+  assert.equal(run(["order", "edit", o.id, "--items-text", "Cup", "--clear-items"], d).json.error.code, "invalid_input");
+  assert.equal(run(["order", "edit", o.id, "--item", "   "], d).json.error.code, "invalid_input");
+  assert.equal(run(["order", "edit", o.id, "--items-text", "   "], d).json.error.code, "invalid_input");
+  ok(["order", "record-check", o.id, "--input-json", JSON.stringify({
+    format: "openclaw-shopping-order-check", format_version: 1, outcome: "ok", source: "shop",
+    order: { order_ref: "ED-1", delivery_estimate: "2026-11-10", delivery_estimate_text: "8-10 Nov" },
+  })], d);
+  const moved = ok(["order", "edit", o.id, "--delivery-estimate", "2026-11-25"], d).order;
+  assert.equal(moved.delivery_estimate, "2026-11-25");
+  assert.equal(moved.delivery_estimate_text, null);
+  ok(["order", "reminder-add", o.id, "--destination", "chat-1"], d);
+  const cancelled = ok(["order", "edit", o.id, "--status", "cancelled", "--return-deadline", "2026-12-20"], d);
+  assert.equal(cancelled.reminder_cancelled, true);
+  assert.equal(cancelled.reminder_rescheduled, false);
+});
+
+test("recycled tracking lookup prefers open order; concurrent order add and remove stay atomic", async () => {
+  const d = db();
+  const hist = ok(["order", "add", "--retailer", "Shop", "--tracking-number", "REC-99", "--status", "cancelled"], d).order;
+  const open = ok(["order", "add", "--retailer", "Shop", "--tracking-number", "REC-99"], d).order;
+  assert.equal(ok(["order", "show", "REC-99"], d).order.id, open.id);
+  assert.notEqual(hist.id, open.id);
+
+  const runAsync = (args) => new Promise((resolve) => {
+    const child = spawn(process.execPath, [BIN, "--db", d, ...args], {
+      env: { ...process.env, OPENCLAW_SHOPPING_NOW: NOW },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    let stdout = "";
+    child.stdout.on("data", (chunk) => { stdout += chunk; });
+    child.on("close", () => { resolve(JSON.parse(stdout)); });
+  });
+
+  const adds = await Promise.all(
+    Array.from({ length: 10 }, (_, i) => runAsync(["order", "add", "--retailer", "RaceShop", "--provider", "shop", "--order-ref", "RACE-1", "--item", `Item-${i}`])),
+  );
+  assert.equal(adds.filter((r) => r.ok).length, 10);
+  assert.equal(adds.filter((r) => r.data.created).length, 1);
+  const racedId = adds[0].data.order.id;
+  assert.equal(ok(["order", "show", racedId], d).order.items.length, 10);
+
+  const removes = await Promise.all(
+    Array.from({ length: 10 }, () => runAsync(["order", "remove", racedId])),
+  );
+  assert.equal(removes.filter((r) => r.ok && r.data.removed).length, 1);
+  assert.equal(removes.filter((r) => !r.ok && r.error.code === "not_found").length, 9);
 });

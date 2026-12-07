@@ -1,14 +1,13 @@
 import { isUlid } from "./ids.mjs";
 import { exponentMinorText, validateExponentMoney } from "./money.mjs";
 import {
-  ORDER_CHECK_OUTCOMES, ORDER_DISPOSITIONS, ORDER_LINK_KINDS, ORDER_LINK_SOURCES,
-  ORDER_NOTIFICATION_KINDS, ORDER_NOTIFICATION_STATUSES, ORDER_POLL_STOP_REASONS,
-  ORDER_SOURCES, ORDER_STATUSES, REMINDER_MODES, REMINDER_STATUSES, isOrderInHistory,
+  MAX_REMINDER_OFFSET_DAYS, ORDER_CHECK_OUTCOMES, ORDER_DISPOSITIONS, ORDER_LINK_KINDS,
+  ORDER_LINK_SOURCES, ORDER_NOTIFICATION_KINDS, ORDER_NOTIFICATION_STATUSES,
+  ORDER_POLL_STOP_REASONS, ORDER_SOURCES, ORDER_STATUSES, REMINDER_MODES, REMINDER_STATUSES,
+  canonicalOrderTimestamp, isOrderInHistory, validateOrderDateExact, validateOrderUrl,
 } from "./order-records.mjs";
 import { purchaseText } from "./purchase-records.mjs";
-import {
-  canonicalTimestamp, invalid, isValidDate, nameCi, validateCurrency, validateHttpUrl,
-} from "./validate.mjs";
+import { invalid, nameCi, validateCurrency } from "./validate.mjs";
 
 export const ORDER_TABLES = ["orders", "order_items", "order_links", "order_notifications", "order_reminders"];
 
@@ -55,15 +54,17 @@ function plain(v) { return v !== null && typeof v === "object" && !Array.isArray
 function arr(v, field) { if (!Array.isArray(v)) invalid(`orders.${field} must be an array`); return v; }
 function ts(row, field, required = false) {
   if (row[field] === null || row[field] === undefined) { if (required) invalid(`orders.${field} is required`); row[field] = null; return; }
-  const c = canonicalTimestamp(row[field]);
+  const c = canonicalOrderTimestamp(row[field]);
   if (!c) invalid(`orders.${field} must be an ISO instant`);
   row[field] = c;
 }
-function optText(row, field, { guard = false, max = 5000 } = {}) {
+function optText(row, field, { guard = false, max = 5000, trimmed = false } = {}) {
   const v = row[field];
   if (v === null || v === undefined) { row[field] = null; return; }
   if (typeof v !== "string") invalid(`orders.${field} must be a string or null`);
-  if (guard && v.trim()) purchaseText(v, `orders.${field}`, max);
+  if (!v.trim() || v.length > max || /[\x00-\x1f\x7f]/.test(v)) invalid(`orders.${field} must be bounded non-empty text`);
+  if (trimmed && v !== v.trim()) invalid(`orders.${field} must not have surrounding whitespace`);
+  if (guard) purchaseText(v, `orders.${field}`, max);
 }
 function enumOrNull(row, field, values) {
   if (row[field] === null || row[field] === undefined) { row[field] = null; return; }
@@ -73,7 +74,7 @@ export function validateOrderDocument(data, exportedAt) {
   data.orders ??= []; data.order_notifications ??= []; data.order_reminders ??= [];
   const itemIds = new Set((data.items ?? []).map((r) => r.id));
   const refIds = new Set((data.order_references ?? []).map((r) => r.id));
-  const refNow = canonicalTimestamp(exportedAt) ?? "1970-01-01T00:00:00.000Z";
+  const refNow = canonicalOrderTimestamp(exportedAt) ?? "1970-01-01T00:00:00.000Z";
   const orderIds = new Set(); const childIds = new Set();
   const providerKeys = new Set(); const trackingKeys = new Set(); const refOwners = new Set();
   for (const o of arr(data.orders, "orders")) {
@@ -90,7 +91,9 @@ export function validateOrderDocument(data, exportedAt) {
       refOwners.add(o.order_reference_id);
     } else o.order_reference_id = null;
     if (!ORDER_SOURCES.includes(o.source)) invalid("orders.source is not a valid value");
-    if (typeof o.provider !== "string" || !o.provider.trim()) invalid("orders.provider must be a non-empty string");
+    if (typeof o.provider !== "string" || !o.provider.trim() || o.provider !== o.provider.trim() || o.provider.length > 500 || /[\x00-\x1f\x7f]/.test(o.provider)) {
+      invalid("orders.provider must be bounded non-empty text");
+    }
     if (typeof o.retailer !== "string" || !o.retailer.trim()) invalid("orders.retailer must be a non-empty string");
     purchaseText(o.retailer, "orders.retailer", 500);
     if (!ORDER_STATUSES.includes(o.status)) invalid("orders.status is not a valid value");
@@ -99,19 +102,26 @@ export function validateOrderDocument(data, exportedAt) {
     enumOrNull(o, "last_check_outcome", ORDER_CHECK_OUTCOMES);
     enumOrNull(o, "poll_stop_reason", ORDER_POLL_STOP_REASONS);
     for (const f of TS_FIELDS) ts(o, f, f === "created_at" || f === "updated_at");
+    if (o.status !== "delivered" && o.delivered_at !== null) invalid("orders.delivered_at is only valid when status is delivered");
+    if (o.status !== "cancelled" && o.cancelled_at !== null) invalid("orders.cancelled_at is only valid when status is cancelled");
+    if (o.disposition === null && o.disposition_at !== null) invalid("orders.disposition_at requires disposition");
+    if (o.last_check_outcome !== null && o.last_checked_at === null) invalid("orders.last_check_outcome requires last_checked_at");
     for (const f of ["delivery_estimate", "return_deadline"]) {
       if (o[f] === null || o[f] === undefined) o[f] = null;
-      else if (!isValidDate(o[f])) invalid(`orders.${f} must be a YYYY-MM-DD date`);
+      else validateOrderDateExact(o[f], `orders.${f}`);
     }
-    optText(o, "order_ref"); optText(o, "tracking_number");
+    if (o.return_deadline === null && o.return_deadline_source !== null) invalid("orders.return_deadline_source requires return_deadline");
+    optText(o, "order_ref", { max: 500 }); optText(o, "tracking_number", { max: 500, trimmed: true });
     optText(o, "carrier", { guard: true, max: 500 });
     optText(o, "items_text", { guard: true });
     optText(o, "delivery_estimate_text", { guard: true, max: 500 });
     optText(o, "estimate_source", { guard: true, max: 200 }); optText(o, "last_check_source", { guard: true, max: 200 }); optText(o, "notification_destination", { guard: true, max: 500 });
-    if (o.tracking_link !== null && o.tracking_link !== undefined) validateHttpUrl(o.tracking_link, "orders.tracking_link"); else o.tracking_link = null;
+    if (o.tracking_link !== null && o.tracking_link !== undefined) validateOrderUrl(o.tracking_link, "orders.tracking_link"); else o.tracking_link = null;
     if (o.amount_paid !== null && o.amount_paid !== undefined) {
       if (!plain(o.amount_paid)) invalid("orders.amount_paid must be an object or null");
       for (const k of Object.keys(o.amount_paid)) if (!["amount", "currency"].includes(k)) invalid(`orders.amount_paid has unknown field ${k}`);
+      if (typeof o.amount_paid.amount !== "string" || o.amount_paid.amount.trim().length > 64) invalid("orders.amount_paid.amount must be a bounded string");
+      if (typeof o.amount_paid.currency !== "string") invalid("orders.amount_paid.currency must be a string");
       const amountCurrency = validateCurrency(o.amount_paid.currency, "amount_paid currency");
       o.amount_paid = { amount: validateExponentMoney(o.amount_paid.amount, amountCurrency, "amount_paid amount"), currency: amountCurrency };
     } else o.amount_paid = null;
@@ -137,7 +147,7 @@ export function validateOrderDocument(data, exportedAt) {
       if (!isUlid(l.id) || childIds.has(l.id)) invalid("order_links.id must be a unique ULID"); childIds.add(l.id);
       if (!ORDER_LINK_KINDS.includes(l.kind)) invalid("order_links.kind is not a valid value");
       if (!ORDER_LINK_SOURCES.includes(l.source)) invalid("order_links.source is not a valid value");
-      validateHttpUrl(l.url, "order_links.url");
+      validateOrderUrl(l.url, "order_links.url");
       const key = JSON.stringify([l.kind, l.url]);
       if (linkKeys.has(key)) invalid("duplicate order link"); linkKeys.add(key);
       if (!Number.isInteger(l.position) || l.position < 0) invalid("order_links.position must be a non-negative integer");
@@ -160,11 +170,15 @@ export function validateOrderDocument(data, exportedAt) {
     if (!orderIds.has(n.order_id)) invalid("order_notifications.order_id references an order absent from the document");
     if (!ORDER_NOTIFICATION_KINDS.includes(n.kind)) invalid("order_notifications.kind is not a valid value");
     if (!ORDER_NOTIFICATION_STATUSES.includes(n.status)) invalid("order_notifications.status is not a valid value");
-    if (typeof n.dedupe_key !== "string" || !n.dedupe_key) invalid("order_notifications.dedupe_key must be a non-empty string");
+    if (typeof n.dedupe_key !== "string" || !n.dedupe_key.trim() || n.dedupe_key.length > 1000 || /[\x00-\x1f\x7f]/.test(n.dedupe_key)) {
+      invalid("order_notifications.dedupe_key must be bounded non-empty text");
+    }
     let payloadOk = false;
     try { const p = typeof n.payload === "string" ? JSON.parse(n.payload) : null; payloadOk = plain(p); } catch { payloadOk = false; }
     if (!payloadOk) invalid("order_notifications.payload must be a JSON object string");
     ts(n, "created_at", true); ts(n, "delivered_at");
+    if (n.status === "delivered" && n.delivered_at === null) invalid("delivered order_notifications row requires delivered_at");
+    if (n.status !== "delivered" && n.delivered_at !== null) invalid("non-delivered order_notifications row must not have delivered_at");
   }
   const reminderIds = new Set(); const pendingByOrder = new Set();
   for (const r of arr(data.order_reminders, "order_reminders")) {
@@ -173,7 +187,9 @@ export function validateOrderDocument(data, exportedAt) {
     if (!isUlid(r.id) || reminderIds.has(r.id)) invalid("order_reminders.id must be a unique ULID"); reminderIds.add(r.id);
     if (!orderIds.has(r.order_id)) invalid("order_reminders.order_id references an order absent from the document");
     if (!REMINDER_MODES.includes(r.mode)) invalid("order_reminders.mode is not a valid value");
-    if (r.mode === "offset" && (!Number.isInteger(r.offset_days) || r.offset_days < 0)) invalid("offset reminders require a non-negative offset_days");
+    if (r.mode === "offset" && (!Number.isInteger(r.offset_days) || r.offset_days < 0 || r.offset_days > MAX_REMINDER_OFFSET_DAYS)) {
+      invalid(`offset reminders require an offset_days integer between 0 and ${MAX_REMINDER_OFFSET_DAYS}`);
+    }
     if (r.mode === "explicit" && r.offset_days !== null && r.offset_days !== undefined) invalid("explicit reminders must not carry offset_days");
     if (typeof r.destination !== "string" || !r.destination.trim()) invalid("order_reminders.destination is required");
     purchaseText(r.destination, "order_reminders.destination", 500);
@@ -183,6 +199,9 @@ export function validateOrderDocument(data, exportedAt) {
       pendingByOrder.add(r.order_id);
     }
     ts(r, "fire_at", true); ts(r, "claimed_at"); ts(r, "sent_at"); ts(r, "created_at", true); ts(r, "updated_at", true);
+    if (r.status === "claimed" && r.claimed_at === null) invalid("claimed order_reminders row requires claimed_at");
+    if (r.status === "sent" && r.sent_at === null) invalid("sent order_reminders row requires sent_at");
+    if (r.status === "pending" && (r.claimed_at !== null || r.sent_at !== null)) invalid("pending order_reminders row must not have claimed_at or sent_at");
   }
 }
 export function importOrders(db, data) {
@@ -218,32 +237,36 @@ export function importOrders(db, data) {
 export function backfillOrdersFromReferences(refs, itemIds, idgen) {
   // Mirrors the v5 migration grouping for pre-v5 export documents.
   const sorted = [...refs].sort((a, b) => {
-    const ca = String(a.created_at ?? ""); const cb = String(b.created_at ?? "");
+    const ca = canonicalOrderTimestamp(a.created_at) ?? String(a.created_at ?? "");
+    const cb = canonicalOrderTimestamp(b.created_at) ?? String(b.created_at ?? "");
     if (ca !== cb) return ca < cb ? -1 : 1;
-    return String(a.id) < String(b.id) ? -1 : 1;
+    const ia = String(a.id); const ib = String(b.id);
+    return ia < ib ? -1 : ia > ib ? 1 : 0;
   });
+  const normRef = (v) => (v === null || v === undefined || !String(v).trim() ? null : String(v));
+  const normProvider = (v) => (v === null || v === undefined || !String(v).trim() ? "unknown" : String(v).trim());
   const groups = []; const byKey = new Map();
   for (const r of sorted) {
-    const ref = r.order_ref === null || r.order_ref === undefined || String(r.order_ref) === "" ? null : String(r.order_ref);
+    const ref = normRef(r.order_ref);
     if (ref === null) { groups.push(r); continue; }
-    const provider = r.provider === null || r.provider === undefined || String(r.provider) === "" ? "unknown" : String(r.provider);
+    const provider = normProvider(r.provider);
     const key = JSON.stringify([provider, ref]);
     if (!byKey.has(key)) { byKey.set(key, r); groups.push(r); }
   }
   return groups.map((r) => {
-    const provider = r.provider === null || r.provider === undefined || String(r.provider) === "" ? "unknown" : String(r.provider);
-    const retailer = r.shop ? String(r.shop) : provider;
+    const provider = normProvider(r.provider);
+    const retailer = r.shop && String(r.shop).trim() ? String(r.shop).trim() : provider;
     const status = ORDER_STATUSES.includes(r.status) ? r.status : "placed";
-    const orderedAt = canonicalTimestamp(r.placed_at) ?? canonicalTimestamp(r.created_at);
+    const orderedAt = canonicalOrderTimestamp(r.placed_at) ?? canonicalOrderTimestamp(r.created_at);
     let amount = null;
     if (r.paid_total_minor !== null && r.paid_total_minor !== undefined && r.currency) {
       try { amount = { amount: exponentMinorText(r.paid_total_minor, r.currency), currency: r.currency }; } catch { amount = null; }
     }
-    const tsValue = canonicalTimestamp(r.created_at) ?? orderedAt ?? "1970-01-01T00:00:00.000Z";
+    const tsValue = canonicalOrderTimestamp(r.created_at) ?? orderedAt ?? "1970-01-01T00:00:00.000Z";
     return {
       id: idgen(), item_id: r.item_id && itemIds.has(r.item_id) ? r.item_id : null,
       order_reference_id: r.id, source: "provider", provider, retailer,
-      order_ref: r.order_ref === null || r.order_ref === undefined || String(r.order_ref) === "" ? null : String(r.order_ref),
+      order_ref: normRef(r.order_ref),
       carrier: null, tracking_number: null, tracking_link: null, items_text: null,
       ordered_at: orderedAt, status, disposition: null, disposition_at: null,
       delivery_estimate: null, delivery_estimate_text: null, estimate_source: null, estimate_checked_at: null,

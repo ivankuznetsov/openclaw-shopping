@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
-import { makeTempDir, runCli, REPO } from "./helpers.mjs";
+import { BIN, makeTempDir, runCli, REPO } from "./helpers.mjs";
 
 const T0 = "2026-11-01T10:00:00.000Z";
 function db() { return path.join(makeTempDir(), "s.sqlite3"); }
@@ -110,4 +111,65 @@ test("atomic claim: single winner, ack rules, stale reclaim, due sweep", () => {
   assert.equal(ok(["order", "reminder-cancel", r3.id], d).changed, false);
   assert.equal(ok(["order", "reminder-claim", r3.id], d, dueAt).claimed, false);
   assert.equal(run(["order", "reminder-sent", r3.id], d, dueAt).json.error.code, "invalid_input");
+});
+
+test("offset-days bounds, due_immediately after clamped reschedule, and active-claim invariants", () => {
+  const d = db();
+  const o = addOrder(d, "2026-12-10");
+  // Huge offset-days and year-overflow --at return clean invalid_input, never internal RangeError.
+  const huge = run(["order", "reminder-add", o.id, "--offset-days", "999999999", "--destination", "chat-1"], d);
+  assert.equal(huge.status, 2);
+  assert.equal(huge.json.error.code, "invalid_input");
+  const overflowAt = run(["order", "reminder-add", o.id, "--at", "9999-12-31T23:59:59-05:00", "--destination", "chat-1"], d);
+  assert.equal(overflowAt.json.error.code, "invalid_input");
+  // Clamped reschedule sets due_immediately: true.
+  const r = ok(["order", "reminder-add", o.id, "--destination", "chat-1"], d).reminder;
+  assert.equal(r.due_immediately, false);
+  ok(["order", "edit", o.id, "--return-deadline", "2026-11-16"], d, "2026-11-15T10:00:00.000Z");
+  const afterClamp = ok(["order", "reminder-show", r.id], d, "2026-11-15T10:00:00.000Z").reminder;
+  assert.equal(afterClamp.fire_at, "2026-11-15T10:00:00.000Z");
+  assert.equal(afterClamp.due_immediately, true);
+  // Claimed reminder blocks duplicate reminder-add and refuses reminder-cancel; moving deadline updates fire_at on reclaim.
+  const dueAt = "2026-11-15T10:00:00.000Z";
+  assert.equal(ok(["order", "reminder-claim", r.id], d, dueAt).claimed, true);
+  const dupWhileClaimed = run(["order", "reminder-add", o.id, "--destination", "chat-1"], d, dueAt);
+  assert.equal(dupWhileClaimed.json.error.code, "invalid_input");
+  assert.equal(dupWhileClaimed.json.error.details.reminder_id, r.id);
+  assert.equal(run(["order", "reminder-cancel", r.id], d, dueAt).json.error.code, "invalid_input");
+  ok(["order", "edit", o.id, "--return-deadline", "2026-12-20"], d, "2026-11-15T12:00:00.000Z");
+  const reclaimed = ok(["order", "reminder-reclaim", r.id], d, "2026-11-15T16:00:01.000Z").reminder;
+  assert.equal(reclaimed.status, "pending");
+  assert.equal(reclaimed.fire_at, "2026-12-17T09:00:00.000Z");
+  // Reclaim refused when order is cancelled or return deadline was cleared; cancel refused once sent.
+  const o2 = ok(["order", "add", "--retailer", "S", "--order-ref", "R-CANC", "--return-deadline", "2026-11-05"], d).order;
+  const r2 = ok(["order", "reminder-add", o2.id, "--destination", "chat-1"], d).reminder;
+  assert.equal(ok(["order", "reminder-claim", r2.id], d, "2026-11-02T09:00:00.000Z").claimed, true);
+  ok(["order", "edit", o2.id, "--status", "cancelled"], d, "2026-11-02T10:00:00.000Z");
+  assert.equal(run(["order", "reminder-reclaim", r2.id], d, "2026-11-02T16:00:00.000Z").json.error.code, "invalid_input");
+  const o3 = ok(["order", "add", "--retailer", "S", "--order-ref", "R-CLR", "--return-deadline", "2026-11-05"], d).order;
+  const r3 = ok(["order", "reminder-add", o3.id, "--destination", "chat-1"], d).reminder;
+  assert.equal(ok(["order", "reminder-claim", r3.id], d, "2026-11-02T09:00:00.000Z").claimed, true);
+  ok(["order", "edit", o3.id, "--clear-return-deadline"], d, "2026-11-02T10:00:00.000Z");
+  assert.equal(run(["order", "reminder-reclaim", r3.id], d, "2026-11-02T16:00:00.000Z").json.error.code, "invalid_input");
+  assert.equal(ok(["order", "reminder-sent", r3.id], d, "2026-11-02T16:00:00.000Z").changed, true);
+  assert.equal(run(["order", "reminder-cancel", r3.id], d, "2026-11-02T16:00:00.000Z").json.error.code, "invalid_input");
+});
+
+test("20 parallel processes racing reminder-claim claim at most once", async () => {
+  const d = db();
+  const o = addOrder(d, "2026-11-05");
+  const r = ok(["order", "reminder-add", o.id, "--destination", "chat-1"], d).reminder;
+  const dueAt = "2026-11-02T09:00:00.000Z";
+  const claimOnce = () => new Promise((resolve) => {
+    const child = spawn(process.execPath, [BIN, "--db", d, "order", "reminder-claim", r.id], {
+      env: { ...process.env, OPENCLAW_SHOPPING_NOW: dueAt },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    let stdout = "";
+    child.stdout.on("data", (chunk) => { stdout += chunk; });
+    child.on("close", () => { resolve(JSON.parse(stdout)); });
+  });
+  const results = await Promise.all(Array.from({ length: 20 }, claimOnce));
+  assert.equal(results.filter((x) => x.ok && x.data.claimed === true).length, 1);
+  assert.equal(results.filter((x) => x.ok && x.data.claimed === false).length, 19);
 });

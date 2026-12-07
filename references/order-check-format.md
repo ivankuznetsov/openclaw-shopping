@@ -49,7 +49,7 @@ Rules:
   range record its latest day here and the verbatim range in
   `delivery_estimate_text`), `delivery_estimate_text`,
   `return_deadline` (`YYYY-MM-DD`), `amount_amount` +
-  `amount_currency` (together), `retailer`, `items` (array of
+  `amount_currency` (both strings, together), `retailer`, `items` (array of
   `{text, status?}`; replaces stored item lines wholesale), `links`
   (array of `{kind, url}` with kind in `product`, `retailer_order`,
   `returns`, `manufacturer`, `warranty_registration`).
@@ -58,7 +58,8 @@ Rules:
   for tracking-only records. A mismatch, or a missing echo when a
   stored identifier exists, refuses the check and writes nothing.
   Copy identifiers and links exactly as the source returned them.
-- URLs must be absolute `http`/`https` with no embedded credentials.
+- URLs must be absolute `http`/`https` with no embedded credentials,
+  control characters, or surrounding whitespace.
 - Free text (item text, estimate text, retailer/carrier) passes the
   shared payment-card/credential guard; typed references, tracking
   numbers, and validated URLs are exempt. There are no address,

@@ -58,6 +58,35 @@ test("manual tracking updates preserve the identity of a confirmed Shop order", 
   assert.equal(merged.order.order_reference_id, order.order_reference_id);
   assert.equal(s.ok(byReference).order.id, order.id);
   assert.equal(s.ok(["order", "list", "--status", "all"]).orders.length, 1);
+
+  // Confirmed order item binding cannot be cleared or reassigned to an unrelated item.
+  const unrelated = s.ok(["item", "add", "Unrelated Hat"]).item;
+  for (const args of [
+    ["order", "edit", order.id, "--item-ref", unrelated.id],
+    ["order", "edit", order.id, "--clear-item"],
+    [...byReference, "--item-ref", unrelated.id],
+    [...byTracking, "--item-ref", unrelated.id],
+  ]) {
+    const res = s.call(args);
+    assert.equal(res.json?.error?.code, "invalid_input", JSON.stringify(args));
+    assert.equal(s.ok(["order", "show", order.id]).order.item_id, order.item_id);
+  }
+  assert.equal(s.ok(["order", "show", "Coat"]).order.id, order.id);
+});
+
+test("purchase confirm rebinds a pre-existing manual order linked to a different item", () => {
+  const s = session();
+  const wrongItem = s.ok(["item", "add", "Wrong Item"]).item;
+  let a = ready(s);
+  a = approve(s, a);
+  assert.equal(begin(s, a).status, 0);
+  const manual = s.ok(["order", "add", "--retailer", "fixture.example", "--provider", "shop", "--order-ref", "REBIND-1", "--item-ref", wrongItem.id]).order;
+  assert.equal(manual.item_id, wrongItem.id);
+  s.ok(["purchase", "confirm", a.id, "--checkout-id", a.checkout_id, "--provider-status", "completed", "--order-id", "REBIND-1", "--source", "complete", "--paid-total-minor", "2000", "--currency", "GBP"]);
+  const shown = s.ok(["order", "show", "Coat"]).order;
+  assert.equal(shown.id, manual.id);
+  assert.equal(shown.source, "provider");
+  assert.notEqual(shown.item_id, wrongItem.id);
 });
 
 test("acceptance 1: confirmed Shop purchase auto-records an order, recallable after restart", () => {
