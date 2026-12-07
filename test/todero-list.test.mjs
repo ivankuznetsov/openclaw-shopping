@@ -267,15 +267,23 @@ async function syncFixture(t) {
             list.items.push(item);
             result = okTool({ created: true, list_id: list.list_id, item: { ...item } });
           } else {
-            if (Object.hasOwn(args, "title")) item.title = args.title;
-            if (Object.hasOwn(args, "link")) item.link = args.link;
-            if (list.list_type === "wishlist" && Object.hasOwn(args, "variant")) item.variant = args.variant;
-            if (Object.hasOwn(args, "notes")) item.notes = args.notes;
-            if (Object.hasOwn(args, "status")) item.status = args.status;
-            if (Object.hasOwn(args, "archived")) item.archived = Boolean(args.archived);
-            if (args.external_id) item.external_id = args.external_id;
-            item.updated_at = nowIso();
-            result = okTool({ created: false, list_id: list.list_id, item: { ...item } });
+            if (args.external_id) {
+              if (item.external_id && item.external_id !== args.external_id) {
+                result = errTool("conflict", "Item is already bound to a different external_id.");
+              } else {
+                item.external_id = args.external_id;
+              }
+            }
+            if (!result) {
+              if (Object.hasOwn(args, "title")) item.title = args.title;
+              if (Object.hasOwn(args, "link")) item.link = args.link;
+              if (list.list_type === "wishlist" && Object.hasOwn(args, "variant")) item.variant = args.variant;
+              if (Object.hasOwn(args, "notes")) item.notes = args.notes;
+              if (Object.hasOwn(args, "status")) item.status = args.status;
+              if (Object.hasOwn(args, "archived")) item.archived = Boolean(args.archived);
+              item.updated_at = nowIso();
+              result = okTool({ created: false, list_id: list.list_id, item: { ...item } });
+            }
           }
         }
       } else if (name === "delete_list_item") {
@@ -1389,4 +1397,209 @@ test("O-13, O-15, O-16, O-19 & O-20: sync lock prevents concurrent pull duplicat
   const remaining = readdirSync(stateDir);
   assert.equal(remaining.some(n => n.startsWith(prefix)), false, `expected all store sidecars deleted, remaining: ${remaining}`);
   assert.ok(remaining.includes("aaaaaaaaaaaaaaaaaaaaaaaa-otherstore.sync.json"));
+});
+
+test("QA03-S09-02 & QA03-S09-04: multi-store external_id never conflicts on sync/pull/edit/adopt, and read-write OAuth without share scope syncs shared wishlists cleanly", async t => {
+  const f = await syncFixture(t);
+  f.addOauthAccount("oauth-ms", 201);
+  const baseEnv = { OPENCLAW_SHOPPING_TODERO_ACCESS_TOKEN: "oauth-ms" };
+
+  // Store A creates an item bound to Store A's external_id:
+  f.wants("list", "create", "Wishlist");
+  f.wants("item", "add", "MultiStore Watch", "--list", "Wishlist", "--link", "https://shop.example.com/watch");
+  const syncA = JSON.parse((await f.invoke(["sync", "wishlist"], baseEnv)).stdout);
+  assert.equal(syncA.ok, true);
+  const remoteList = f.listsById.get(syncA.list_id);
+  const storeAExtId = remoteList.items[0].external_id;
+  assert.ok(storeAExtId);
+
+  // Store B (separate DB + state) runs fresh sync -> pulls Store A's item without rebinding external_id!
+  const dirB = mkdtempSync(join(tmpdir(), "todero-ms-b-"));
+  const dirC = mkdtempSync(join(tmpdir(), "todero-ms-c-"));
+  const dirD = mkdtempSync(join(tmpdir(), "todero-ms-d-"));
+  t.after(() => {
+    rmSync(dirB, { recursive: true, force: true });
+    rmSync(dirC, { recursive: true, force: true });
+    rmSync(dirD, { recursive: true, force: true });
+  });
+  const envB = { ...baseEnv, OPENCLAW_SHOPPING_DB: join(dirB, "shop.sqlite"), XDG_STATE_HOME: join(dirB, "state") };
+  const syncB = JSON.parse((await f.invoke(["sync", "wishlist"], envB)).stdout);
+  assert.equal(syncB.ok, true);
+  assert.equal(syncB.summary.pulled, 1);
+  assert.equal(remoteList.items[0].external_id, storeAExtId);
+
+  // Store C pulls and edits Store A's item without sending conflicting external_id!
+  const envC = { ...baseEnv, OPENCLAW_SHOPPING_DB: join(dirC, "shop.sqlite"), XDG_STATE_HOME: join(dirC, "state") };
+  assert.equal(JSON.parse((await f.invoke(["pull", "wishlist"], envC)).stdout).ok, true);
+  const editC = JSON.parse((await f.invoke(["edit", "wishlist", "MultiStore Watch", "--notes", "Edited from C"], envC)).stdout);
+  assert.equal(editC.ok, true);
+  assert.equal(remoteList.items[0].notes, "Edited from C");
+  assert.equal(remoteList.items[0].external_id, storeAExtId);
+
+  // Store D has matching local item and adopts Store A's remote item without conflict!
+  const dbD = join(dirD, "shop.sqlite");
+  const envD = { ...baseEnv, OPENCLAW_SHOPPING_DB: dbD, XDG_STATE_HOME: join(dirD, "state") };
+  assert.equal(runCli(["list", "create", "Wishlist"], { db: dbD }).status, 0);
+  assert.equal(runCli(["item", "add", "Watch Copy", "--list", "Wishlist", "--link", "https://www.shop.example.com/watch/?utm_source=x"], { db: dbD }).status, 0);
+  const syncD = JSON.parse((await f.invoke(["sync", "wishlist"], envD)).stdout);
+  assert.equal(syncD.ok, true);
+  assert.equal(syncD.summary.pushed, 0);
+  assert.equal(remoteList.items.length, 1);
+
+  // QA03-S09-04: OAuth read+write token (without share scope) gets shared:true, share_url:null from Todero.
+  // Plain `sync wishlist` succeeds with owner_url; `--share` fails closed without leaking owner_url!
+  remoteList.shared = true;
+  remoteList.share_token = "hidden-tok";
+  f.onToolCall = ({ name, args, okTool }) => {
+    if (name === "get_list" && args.list_id === remoteList.list_id) {
+      return okTool({
+        list_id: remoteList.list_id,
+        name: remoteList.name,
+        list_type: "wishlist",
+        shared: true,
+        share_url: null,
+        item_count: remoteList.items.length,
+        updated_at: remoteList.updated_at,
+        items: remoteList.items.map(i => ({ ...i })),
+      });
+    }
+  };
+  const noShareSync = JSON.parse((await f.invoke(["sync", "wishlist"], baseEnv)).stdout);
+  assert.equal(noShareSync.ok, true);
+  assert.equal(noShareSync.shared, true);
+  assert.equal(noShareSync.share_url, undefined);
+  assert.match(noShareSync.owner_url, /\/tasks\?list_id=/);
+  await assert.rejects(
+    f.invoke(["sync", "wishlist", "--share"], baseEnv),
+    err => !err.stdout && !err.stderr.includes("/tasks") && /Could not publish/i.test(err.stderr),
+  );
+  f.onToolCall = null;
+});
+
+test("QA03-S09-06: places/to_do type errors, empty --list-id rejection, private title URL rejection, remote-first edit, unmapped adoption on edit/remove, remove not_found & open-purchase guard, conflict multi-list, legacy --list-id, and 10-way parallel sync", async t => {
+  const f = await syncFixture(t);
+  f.addOauthAccount("oauth-s09-6", 202);
+  const env = { OPENCLAW_SHOPPING_TODERO_ACCESS_TOKEN: "oauth-s09-6" };
+  const wish = f.seedRemoteList({ userId: 202, name: "Wishlist", list_type: "wishlist", shared: true, items: [{ title: "Remote Lamp" }] });
+  const places = f.seedRemoteList({ userId: 202, name: "Places", list_type: "places", shared: false, items: [] });
+  const todo = f.seedRemoteList({ userId: 202, name: "To-Do", list_type: "to_do", shared: false, items: [] });
+
+  // `lists` ignores places and to_do cleanly without throwing:
+  const listed = JSON.parse((await f.invoke(["lists"], env)).stdout);
+  assert.deepEqual(listed.lists.map(l => l.list_type), ["wishlist"]);
+
+  // `--list-id` pointing to places / to_do returns clear type-mismatch ShopperError:
+  await assert.rejects(f.invoke(["sync", "wishlist", "--list-id", String(places.list_id)], env), err => /places list, not a wishlist list/.test(err.stderr));
+  await assert.rejects(f.invoke(["sync", "wishlist", "--list-id", String(todo.list_id)], env), err => /to_do list, not a wishlist list/.test(err.stderr));
+  await assert.rejects(f.invoke(["open", String(places.list_id)], env), err => /places list\. Only wishlists and shopping lists/.test(err.stderr));
+
+  // Empty `--list-id ""` is rejected instead of silently ignored:
+  await assert.rejects(f.invoke(["sync", "wishlist", "--list-id", ""], env), err => /positive integer list ID/i.test(err.stderr));
+  await assert.rejects(f.invoke(["pull", "wishlist", "--list-id", ""], env), err => /positive integer list ID/i.test(err.stderr));
+  await assert.rejects(f.invoke(["add", "wishlist", "Cup", "--list-id", ""], env), err => /positive integer list ID/i.test(err.stderr));
+
+  // Direct add/edit reject private URLs in title (consistent with link/variant/notes):
+  await assert.rejects(f.invoke(["add", "wishlist", "Gift https://shop.example.com/checkout/secret"], env), err => /private URLs/i.test(err.stderr));
+  await assert.rejects(f.invoke(["edit", "wishlist", "Remote Lamp", "--title", "Gift https://127.0.0.1/admin"], env), err => /private URLs/i.test(err.stderr));
+
+  // Pull first, then test remote-first handleEdit: if Todero upsert fails, local SQLite stays UNTOUCHED!
+  assert.equal(JSON.parse((await f.invoke(["pull", "wishlist"], env)).stdout).ok, true);
+  f.onToolCall = ({ name, errTool }) => {
+    if (name === "upsert_list_item") return errTool("internal", "Temporary outage");
+  };
+  await assert.rejects(f.invoke(["edit", "wishlist", "Remote Lamp", "--notes", "Should Not Persist"], env));
+  assert.equal(f.wants("item", "list", "--list", "Wishlist").items[0].notes, null);
+  f.onToolCall = null;
+
+  // Editing an unlinked local item that matches a newly added remote Todero item edits IN PLACE (no duplicate!):
+  wish.items.push({
+    item_id: 9876,
+    external_id: null,
+    title: "Desk Mat",
+    link: null,
+    variant: null,
+    notes: null,
+    status: "todo",
+    archived: false,
+    position: 2,
+    updated_at: new Date().toISOString(),
+  });
+  f.wants("item", "add", "Desk Mat", "--list", "Wishlist");
+  const editedAdopted = JSON.parse((await f.invoke(["edit", "wishlist", "Desk Mat", "--notes", "Wool felt"], env)).stdout);
+  assert.equal(editedAdopted.ok, true);
+  assert.equal(editedAdopted.remote_item.item_id, 9876);
+  assert.equal(wish.items.filter(i => i.title === "Desk Mat").length, 1);
+
+  // Removing when remote delete returns not_found drops dead mapping & reports already removed from Todero:
+  wish.items = wish.items.filter(i => i.item_id !== 9876);
+  const removedGone = JSON.parse((await f.invoke(["remove", "wishlist", "Desk Mat"], env)).stdout);
+  assert.equal(removedGone.ok, true);
+  assert.equal(removedGone.todero_item_id, null);
+  assert.match(removedGone.message, /already removed from Todero/);
+
+  // Permanent `--delete` on an item with an open purchase attempt fails BEFORE calling remote delete_list_item!
+  const lampLocal = f.wants("item", "list", "--list", "Wishlist").items.find(i => i.title === "Remote Lamp");
+  f.wants("item", "edit", lampLocal.id, "--kind", "specific", "--model", "Lamp-1");
+  const cand = f.wants(
+    "candidate", "add", lampLocal.id,
+    "--seller", "Shop", "--link", "https://shop.example.com/lamp",
+    "--checked-at", "2026-01-01T00:00:00.000Z", "--evidence", "web",
+    "--price-amount", "40.00", "--price-currency", "GBP", "--model", "Lamp-1",
+    "--availability", "in_stock",
+  ).candidate;
+  f.wants("decision", "add", lampLocal.id, "--decision", "accepted", "--candidate", cand.id);
+  f.wants(
+    "purchase", "prepare", lampLocal.id,
+    "--candidate", cand.id, "--shop", "shop.example.com",
+    "--product-id", "p1", "--variant-id", "v1",
+    "--price-minor", "4000", "--currency", "GBP", "--country", "GB",
+    "--checked-at", "2026-01-01T00:00:00.000Z",
+    "--checkout-id", "chk_1", "--continue-url", "https://shop.example.com/checkouts/chk_1",
+  );
+  const beforeDelCalls = f.calls.length;
+  await assert.rejects(f.invoke(["remove", "wishlist", "Remote Lamp", "--delete"], env), err => /Open purchase history/i.test(err.stderr));
+  assert.equal(f.calls.slice(beforeDelCalls).some(c => c.rpc.params?.name === "delete_list_item"), false);
+  assert.equal(wish.items.length, 1);
+
+  // create_list conflict retry returns multiple_lists when >1 non-canonical lists appear instead of creating a 3rd list:
+  const fConf = await syncFixture(t);
+  fConf.addOauthAccount("oauth-conf", 203);
+  const envConf = { OPENCLAW_SHOPPING_TODERO_ACCESS_TOKEN: "oauth-conf" };
+  fConf.wants("list", "create", "Wishlist");
+  fConf.wants("item", "add", "Conflict Item", "--list", "Wishlist");
+  let listListsCount = 0;
+  fConf.onToolCall = ({ name, okTool, errTool }) => {
+    if (name === "list_lists") {
+      listListsCount += 1;
+      if (listListsCount === 1) return okTool({ lists: [] });
+      return okTool({
+        lists: [
+          { list_id: 501, name: "Home Wishes", list_type: "wishlist", shared: false, share_url: null, item_count: 1, updated_at: "2026-12-07T09:00:00.000Z" },
+          { list_id: 502, name: "Tech Wishes", list_type: "wishlist", shared: false, share_url: null, item_count: 1, updated_at: "2026-12-07T09:00:00.000Z" },
+        ],
+      });
+    }
+    if (name === "create_list") return errTool("conflict", "A list with that name already exists.");
+  };
+  const confRes = JSON.parse((await fConf.invoke(["sync", "wishlist"], envConf)).stdout);
+  assert.equal(confRes.ok, false);
+  assert.equal(confRes.code, "multiple_lists");
+  assert.equal(fConf.calls.filter(c => c.rpc.params?.name === "create_list").length, 1);
+
+  // Legacy snapshot server rejects `--list-id` loudly instead of ignoring it:
+  const fLeg = await legacyFixture(t);
+  fLeg.seed("list", "create", "Wishlist");
+  fLeg.seed("item", "add", "Legacy Item", "--list", "Wishlist");
+  await assert.rejects(fLeg.invoke(["wishlist", "--list-id", "37"]), err => /--list-id requires a sync-capable/i.test(err.stderr));
+
+  // 10 parallel `sync wishlist` processes converge on 1 remote wishlist with 0 duplicate items:
+  const fRace = await syncFixture(t);
+  fRace.wants("list", "create", "Wishlist");
+  fRace.wants("item", "add", "Parallel 1", "--list", "Wishlist", "--link", "https://shop.example.com/p1");
+  fRace.wants("item", "add", "Parallel 2", "--list", "Wishlist", "--link", "https://shop.example.com/p2");
+  const ten = (await Promise.all(Array.from({ length: 10 }, () => fRace.invoke(["sync", "wishlist"])))).map(r => JSON.parse(r.stdout));
+  assert.equal(new Set(ten.map(r => r.list_id)).size, 1);
+  assert.equal(ten.reduce((s, r) => s + r.summary.pushed, 0), 2);
+  assert.equal(fRace.listsById.size, 1);
+  assert.equal([...fRace.listsById.values()][0].items.length, 2);
 });

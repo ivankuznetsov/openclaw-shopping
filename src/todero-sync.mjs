@@ -1,11 +1,14 @@
 // Pure additive, deduplicated two-way sync planner and wishlist-safe field
 // sanitizer for Todero. Offline module: performs no network or process calls.
 const PRIVATE_URL_PATH = /(?:^|\/)(?:checkouts?|cart|orders?|mcp\/open|account|auth|login|signin|sign-in|session|oauth|payment|billing)(?:\/|$)/i;
-const PRIVATE_QUERY_PARAM = /^(?:token|access_token|id_token|refresh_token|auth|sig|signature|session|secret|key|password|passwd|checkout|checkout_token|order_token|api_key)$/i;
-const PRIVATE_HASH_PARAM = /(?:^|[&#?;,/])(?:access_token|id_token|refresh_token|token|auth|sig|signature|secret|key|api_key|session|password|passwd|order_token|checkout_token)=/i;
-const TRACKING_QUERY_PARAM = /^(?:utm_[a-z0-9_]+|_gsid|fbclid|gclid|gbraid|wbraid|msclkid|dclid|ttclid|yclid|igshid|srsltid|mc_cid|mc_eid|_hsenc|_hsmi|mkt_tok|ref|ref_src)$/i;
-const SECRET_PATTERN = /\b(?:Bearer\s+[A-Za-z0-9._~-]{12,}|(?:sk|pk|rk)_(?:live|test)_[A-Za-z0-9]{12,}|gh[pousr]_[A-Za-z0-9]{20,})\b/i;
-const EMBEDDED_ANY_URL = /(?:\b[a-z][a-z0-9+.-]*:\/\/|\bwww\.|\b(?:[\p{L}\p{N}-]+\.)+[\p{L}]{2,}(?=[/?#]))\S+/giu;
+const PRIVATE_QUERY_PARAM = /^(?:token|access_token|id_token|refresh_token|auth|auth_token|sig|signature|session|session_id|sessionid|sid|secret|client_secret|key|api_key|apikey|api-key|private_key|password|passwd|checkout|checkout_token|checkout_id|cart_token|order_token|order_id|csrf_token|xsrf_token|reset_token|verify_token|invite_token|magic_token|download_token|receipt_token|payment_intent|payment_intent_client_secret|setup_intent_client_secret|x-amz-signature|x-amz-credential|x-amz-security-token|x-goog-signature|x-goog-credential|email|user_email|.+_(?:token|secret|signature|api_key|private_key|password|passwd))$/i;
+const PRIVATE_HASH_PARAM = /(?:^|[&#?;,/])(?:access_token|id_token|refresh_token|auth_token|token|auth|sig|signature|secret|client_secret|key|api_key|apikey|api-key|private_key|session|session_id|sessionid|password|passwd|order_token|checkout_token|cart_token|x-amz-signature|x-amz-credential|x-amz-security-token|email|user_email)=/i;
+const TRACKING_QUERY_PARAM = /^(?:utm_[a-z0-9_]+|_gsid|_gl|fbclid|gclid|gbraid|wbraid|msclkid|dclid|ttclid|yclid|igshid|srsltid|mc_cid|mc_eid|_hsenc|_hsmi|mkt_tok|gad_source|gad_campaignid|epik|vero_id|irclickid|s_kwcid|oly_enc_id|oly_anon_id|ref|ref_src)$/i;
+const SECRET_PATTERN = /(?:\bBearer\s+[A-Za-z0-9._~+/=-]{8,}|\bBasic\s+[A-Za-z0-9+/=]{8,}|\b(?:sk|pk|rk)_(?:live|test)_[A-Za-z0-9]{12,}|\bsk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{16,}|\bgh[pousr]_[A-Za-z0-9]{20,}|\bgithub_pat_[A-Za-z0-9_]{20,}|\bA(?:KIA|SIA)[0-9A-Z]{16}\b|\bAIza[0-9A-Za-z_-]{35}\b|\bxox[baprs]-[A-Za-z0-9-]{10,}\b|\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{16,}\b|-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|\b(?:cvv2?|cvc2?|cid|security[_ -]?code)\s*(?:[:=#-]|\bis\b)?\s*\d{3,4}\b|\b(?:password|passwd|passcode|secret|api[_ -]?key|access[_ -]?token|refresh[_ -]?token|auth[_ -]?token|client[_ -]?secret|private[_ -]?key|session[_ -]?id|credential|pan)\s*[:=]\s*\S+|\btoken\s*[:=]\s*[A-Za-z0-9._~+/-]{4,})/i;
+const EMAIL_PATTERN = /\b[A-Za-z0-9._%+-]+@(?:[A-Za-z0-9-]+\.)+[A-Za-z]{2,}\b/;
+const STREET_ADDRESS_PATTERN = /(?:\b\d{1,5}[A-Za-z]?(?:\s*-\s*\d{1,5}[A-Za-z]?)?\s+(?:(?:N|S|E|W|NE|NW|SE|SW)\.?\s+)?(?:[A-Za-z0-9.'-]+\s+){1,4}(?:Street|St|Avenue|Ave|Road|Rd|Boulevard|Blvd|Lane|Ln|Drive|Dr|Court|Ct|Terrace|Ter|Parkway|Pkwy|Crescent|Cres|Close|Mews|Way|Place|Pl|Circle|Cir)\.?(?=\s*(?:[,;#]|$|\b(?:Apt|Apartment|Suite|Ste|Unit|Flat|Floor|Fl|Room|Rm|Bldg|Building|NE|NW|SE|SW|N|S|E|W)\b|\d{5}\b|[A-Z]{1,2}\d[A-Z\d]?\s*\d[A-Z]{2}\b))|\bP\.?\s*O\.?\s*Box\s+\d+\b)/i;
+const UK_POSTCODE_PATTERN = /\b(?:GIR\s*0AA|[A-PR-UWYZ][A-HK-Y]?\d[A-Z\d]?\s+\d[ABD-HJLNP-UW-Z]{2})\b/;
+const EMBEDDED_ANY_URL = /(?:\b[a-z][a-z0-9+.-]*:\/\/|\b(?:javascript|data|vbscript|file|mailto):|\bwww\.|\blocalhost(?=[/?#]|:\d)|(?<!\d)(?:\d{1,3}\.){3}\d{1,3}(?=[/?#]|:\d)|\[[0-9a-f:.]+\](?=[/?#]|:\d)|\b(?:[\p{L}\p{N}-]+\.)+[\p{L}]{2,}(?=[/?#]|:\d))\S*/giu;
 
 function isPrivateIpv4Octets(a, b, c, d) {
   if ([a, b, c, d].some(n => !Number.isInteger(n) || n < 0 || n > 255)) return true;
@@ -13,7 +16,12 @@ function isPrivateIpv4Octets(a, b, c, d) {
   if (a === 100 && b >= 64 && b <= 127) return true; // RFC 6598 CGNAT 100.64.0.0/10
   if (a === 169 && b === 254) return true; // Link-local 169.254.0.0/16
   if (a === 172 && b >= 16 && b <= 31) return true; // RFC 1918 172.16.0.0/12
+  if (a === 192 && b === 0 && (c === 0 || c === 2)) return true; // 192.0.0.0/24 & TEST-NET-1 192.0.2.0/24
+  if (a === 192 && b === 88 && c === 99) return true; // 6to4 relay 192.88.99.0/24
   if (a === 192 && b === 168) return true; // RFC 1918 192.168.0.0/16
+  if (a === 198 && (b === 18 || b === 19)) return true; // Benchmarking 198.18.0.0/15
+  if (a === 198 && b === 51 && c === 100) return true; // TEST-NET-2 198.51.100.0/24
+  if (a === 203 && b === 0 && c === 113) return true; // TEST-NET-3 203.0.113.0/24
   if (a >= 224) return true; // Multicast 224.0.0.0/4 & reserved 240.0.0.0/4+
   return false;
 }
@@ -66,10 +74,22 @@ function isPrivateIpv6(addr) {
   if (allZeroPrefix5 && h[5] === 0) return true;
   // IPv4-mapped ::ffff:0:0/96 (both dotted and hex forms)
   if (allZeroPrefix5 && h[5] === 0xffff) return true;
+  // IPv4-translated ::ffff:0:0:0/96
+  if (h[0] === 0 && h[1] === 0 && h[2] === 0 && h[3] === 0 && h[4] === 0xffff && h[5] === 0) return true;
+  // NAT64 well-known prefix 64:ff9b::/96 & local-use 64:ff9b:1::/48
+  if (h[0] === 0x0064 && h[1] === 0xff9b && (h[2] === 0x0001 || (h[2] === 0 && h[3] === 0 && h[4] === 0 && h[5] === 0))) return true;
+  // Discard-only 100::/64
+  if (h[0] === 0x0100 && h[1] === 0 && h[2] === 0 && h[3] === 0) return true;
+  // Teredo 2001::/32, ORCHID 2001:10::/28, ORCHIDv2 2001:20::/28, documentation 2001:db8::/32
+  if (h[0] === 0x2001 && (h[1] === 0 || (h[1] & 0xfff0) === 0x0010 || (h[1] & 0xfff0) === 0x0020 || h[1] === 0x0db8)) return true;
+  // 6to4 2002::/16
+  if (h[0] === 0x2002) return true;
   // ULA fc00::/7 (fc00..fdff)
   if ((h[0] & 0xfe00) === 0xfc00) return true;
   // Link-local fe80::/10 (fe80..febf)
   if ((h[0] & 0xffc0) === 0xfe80) return true;
+  // Deprecated site-local fec0::/10 (fec0..feff)
+  if ((h[0] & 0xffc0) === 0xfec0) return true;
   // Multicast ff00::/8
   if ((h[0] & 0xff00) === 0xff00) return true;
   return false;
@@ -77,13 +97,15 @@ function isPrivateIpv6(addr) {
 
 function isPrivateHost(hostname) {
   const unwrapped = hostname.toLowerCase().replace(/^\[|\]$/g, "");
-  const host = unwrapped.replace(/\.+$/, "");
+  if (!unwrapped || unwrapped.includes("..")) return true;
+  const host = unwrapped.endsWith(".") ? unwrapped.slice(0, -1) : unwrapped;
   if (!host) return true;
   if (host.includes(":")) return isPrivateIpv6(host);
   if (
     host === "localhost" ||
     host.endsWith(".local") ||
     host.endsWith(".localhost") ||
+    host.endsWith(".localdomain") ||
     host.endsWith(".lan") ||
     host.endsWith(".internal") ||
     host.endsWith(".home.arpa")
@@ -95,8 +117,10 @@ function isPrivateHost(hostname) {
     const [a, b, c, d] = ipv4.slice(1).map(Number);
     return isPrivateIpv4Octets(a, b, c, d);
   }
-  // Reject single-label hostnames (e.g. intranet, router, printer).
-  if (!host.includes(".")) return true;
+  const labels = host.split(".");
+  // Reject single-label hostnames, empty labels, and numeric/hex/octal IP shorthands.
+  if (labels.length < 2 || labels.some(l => l.length === 0)) return true;
+  if (labels.every(l => /^(?:0x[0-9a-f]+|\d+)$/i.test(l))) return true;
   return false;
 }
 
@@ -115,12 +139,75 @@ function luhnValid(digits) {
   return sum % 10 === 0;
 }
 
+function isCardNetworkPan(s) {
+  const n = s.length;
+  const p = k => Number(s.slice(0, k));
+  return (
+    (s[0] === "4" && [13, 16, 19].includes(n)) ||
+    (n === 16 && ((p(2) >= 51 && p(2) <= 55) || (p(4) >= 2221 && p(4) <= 2720))) ||
+    (n === 15 && (p(2) === 34 || p(2) === 37)) ||
+    ([16, 19].includes(n) && (p(4) === 6011 || p(2) === 65 || (p(3) >= 644 && p(3) <= 649) || (p(6) >= 622126 && p(6) <= 622925))) ||
+    ([16, 17, 18, 19].includes(n) && p(4) >= 3528 && p(4) <= 3589) ||
+    (n === 14 && ((p(3) >= 300 && p(3) <= 305) || p(2) === 36 || p(2) === 38 || p(2) === 39)) ||
+    ([16, 17, 18, 19].includes(n) && p(2) === 62) ||
+    (n >= 12 && n <= 19 && [5018, 5020, 5038, 5893, 6304, 6759, 6761, 6762, 6763].includes(p(4)))
+  );
+}
+
+function isValidIban(raw) {
+  const s = raw.replace(/[ -]/g, "").toUpperCase();
+  if (s.length < 15 || s.length > 34 || !/^[A-Z]{2}\d{2}[A-Z0-9]+$/.test(s)) return false;
+  const digitCount = (s.match(/\d/g) ?? []).length;
+  if (digitCount < 8) return false;
+  const rearranged = s.slice(4) + s.slice(0, 4);
+  let rem = 0;
+  for (let i = 0; i < rearranged.length; i += 1) {
+    const code = rearranged.charCodeAt(i);
+    if (code >= 48 && code <= 57) {
+      rem = (rem * 10 + (code - 48)) % 97;
+    } else {
+      const val = code - 55; // A=10..Z=35
+      rem = (rem * 100 + val) % 97;
+    }
+  }
+  return rem === 1;
+}
+
+function hasCardPan(text) {
+  // Check contiguous digit runs (including PAN glued to expiry/CVV digits).
+  for (const match of text.matchAll(/(?<!\d)\d{13,}(?!\d)/g)) {
+    const run = match[0];
+    const maxLen = Math.min(19, run.length);
+    for (let len = 13; len <= maxLen; len += 1) {
+      const prefix = run.slice(0, len);
+      if (isCardNetworkPan(prefix) && luhnValid(prefix)) return true;
+    }
+  }
+  // Check grouped PANs (4-4-4-4, Amex 4-6-5, Diners 4-6-4, dotted/spaced/hyphenated/NBSP, and glued expiry/CVV).
+  for (const match of text.matchAll(/(?<!\d)\d{4,6}(?:[ ._\u00a0-]\d{1,6})+(?!\d)/g)) {
+    let prefix = "";
+    for (const group of match[0].split(/[ ._\u00a0-]/)) {
+      prefix += group;
+      if (prefix.length > 19) break;
+      if (prefix.length >= 12 && isCardNetworkPan(prefix) && luhnValid(prefix)) return true;
+    }
+  }
+  return false;
+}
+
+function hasIban(text) {
+  for (const match of text.matchAll(/\b[A-Z]{2}\d{2}(?:[ -]?[A-Z0-9]){11,30}\b/gi)) {
+    if (isValidIban(match[0])) return true;
+  }
+  return false;
+}
+
 function looksLikePaymentOrSecret(text) {
   if (SECRET_PATTERN.test(text)) return true;
-  for (const match of text.matchAll(/(?<!\d)(?:\d[ -]?){13,19}(?!\d)/g)) {
-    const digits = match[0].replace(/[ -]/g, "");
-    if (digits.length >= 13 && digits.length <= 19 && luhnValid(digits)) return true;
-  }
+  if (EMAIL_PATTERN.test(text)) return true;
+  if (STREET_ADDRESS_PATTERN.test(text) || UK_POSTCODE_PATTERN.test(text)) return true;
+  if (hasCardPan(text)) return true;
+  if (hasIban(text)) return true;
   return false;
 }
 
@@ -151,7 +238,7 @@ function truncateUtf16(str, max) {
 
 function cleanRawTitle(raw) {
   if (typeof raw !== "string") return "";
-  return raw.replace(/[\x00-\x1f\x7f]/g, " ").replace(/\s+/gu, " ").trim();
+  return raw.replace(/[\x00-\x1f\x7f-\x9f]/g, " ").replace(/\s+/gu, " ").trim();
 }
 
 function hasNonBlankText(raw) {
@@ -164,11 +251,18 @@ function sanitizeTitleUrls(raw) {
   const text = String(raw ?? "").replace(EMBEDDED_ANY_URL, match => {
     let candidate = match;
     let trailing = "";
-    while (candidate.length > 0 && /[.,;:!?)]$/.test(candidate)) {
-      if (candidate.endsWith(")") && (candidate.match(/\(/g)?.length ?? 0) >= (candidate.match(/\)/g)?.length ?? 0)) {
+    while (candidate.length > 0 && /[.,;:!?)\]}>"']$/.test(candidate)) {
+      const last = candidate.slice(-1);
+      if (last === ")" && (candidate.match(/\(/g)?.length ?? 0) >= (candidate.match(/\)/g)?.length ?? 0)) {
         break;
       }
-      trailing = candidate.slice(-1) + trailing;
+      if (last === "]" && (candidate.match(/\[/g)?.length ?? 0) >= (candidate.match(/\]/g)?.length ?? 0)) {
+        break;
+      }
+      if (last === "}" && (candidate.match(/\{/g)?.length ?? 0) >= (candidate.match(/\}/g)?.length ?? 0)) {
+        break;
+      }
+      trailing = last + trailing;
       candidate = candidate.slice(0, -1);
     }
     const checked = syncableLink(candidate);
@@ -191,12 +285,18 @@ export function syncableTitle(raw) {
   return cleaned;
 }
 
+function encodeRfc3986Unsafe(part) {
+  return part.replace(/[\[\]|{}^`\\]/g, ch => "%" + ch.charCodeAt(0).toString(16).toUpperCase());
+}
+
 export function syncableLink(raw) {
   if (raw === null || raw === undefined) return { value: null, omitted: false };
   if (typeof raw !== "string") return { value: null, omitted: true };
   const trimmed = raw.trim();
   if (!trimmed) return { value: null, omitted: false };
-  if (trimmed.length > 2048 || /[\x00-\x1f\x7f]/.test(trimmed)) return { value: null, omitted: true };
+  if (trimmed.length > 2048 || /[\x00-\x1f\x7f-\x9f]/.test(trimmed)) return { value: null, omitted: true };
+  const authority = trimmed.split("://", 2)[1]?.split(/[/?#]/, 1)[0] ?? "";
+  if (authority.includes("%") || authority.includes("\\")) return { value: null, omitted: true };
   let url;
   try {
     url = new URL(trimmed);
@@ -206,12 +306,33 @@ export function syncableLink(raw) {
   if (url.protocol !== "https:" || !url.hostname || url.username || url.password) {
     return { value: null, omitted: true };
   }
+  if (url.port && url.port !== "443") {
+    return { value: null, omitted: true };
+  }
   if (isPrivateHost(url.hostname)) return { value: null, omitted: true };
-  if (PRIVATE_URL_PATH.test(url.pathname)) return { value: null, omitted: true };
+  const decodedPath1 = safeDecode(url.pathname);
+  const decodedPath2 = safeDecode(decodedPath1);
+  if (
+    PRIVATE_URL_PATH.test(url.pathname) ||
+    PRIVATE_URL_PATH.test(decodedPath1) ||
+    PRIVATE_URL_PATH.test(decodedPath2) ||
+    looksLikePaymentOrSecret(url.pathname) ||
+    looksLikePaymentOrSecret(decodedPath1)
+  ) {
+    return { value: null, omitted: true };
+  }
   if (hasPrivateHash(url.hash)) return { value: null, omitted: true };
   for (const [key, value] of url.searchParams) {
-    if (PRIVATE_QUERY_PARAM.test(key)) return { value: null, omitted: true };
-    if (looksLikePaymentOrSecret(value) || looksLikePaymentOrSecret(safeDecode(value))) {
+    const decodedKey = safeDecode(key);
+    if (PRIVATE_QUERY_PARAM.test(key) || PRIVATE_QUERY_PARAM.test(decodedKey)) {
+      return { value: null, omitted: true };
+    }
+    if (
+      looksLikePaymentOrSecret(key) ||
+      looksLikePaymentOrSecret(decodedKey) ||
+      looksLikePaymentOrSecret(value) ||
+      looksLikePaymentOrSecret(safeDecode(value))
+    ) {
       return { value: null, omitted: true };
     }
   }
@@ -219,7 +340,21 @@ export function syncableLink(raw) {
   for (const key of [...url.searchParams.keys()]) {
     if (TRACKING_QUERY_PARAM.test(key)) url.searchParams.delete(key);
   }
-  return { value: url.href, omitted: false };
+  const safePath = encodeRfc3986Unsafe(url.pathname);
+  const safeHash = url.hash ? "#" + encodeRfc3986Unsafe(url.hash.slice(1)) : "";
+  const finalHref = `${url.origin}${safePath}${url.search}${safeHash}`;
+  if (finalHref.length > 2048) return { value: null, omitted: true };
+  return { value: finalHref, omitted: false };
+}
+
+function normalizePathnameEncoding(pathname) {
+  return pathname.replace(/%([0-9a-f]{2})/gi, (_, hex) => {
+    const code = parseInt(hex, 16);
+    const ch = String.fromCharCode(code);
+    // Decode RFC 3986 unreserved characters; uppercase hex escapes for everything else.
+    if (/^[A-Za-z0-9\-._~]$/.test(ch)) return ch;
+    return "%" + hex.toUpperCase();
+  });
 }
 
 export function canonicalMatchUrl(raw) {
@@ -229,7 +364,7 @@ export function canonicalMatchUrl(raw) {
   let host = url.hostname.toLowerCase().replace(/\.+$/, "");
   if (host.startsWith("www.") && host.slice(4).includes(".")) host = host.slice(4);
   const port = url.port ? `:${url.port}` : "";
-  const pathname = url.pathname.replace(/\/+$/, "") || "/";
+  const pathname = normalizePathnameEncoding(url.pathname).replace(/\/+$/, "") || "/";
   const kept = [];
   for (const [key, value] of url.searchParams.entries()) {
     if (TRACKING_QUERY_PARAM.test(key)) continue;
@@ -254,14 +389,17 @@ export function normalizeMatchTitle(title) {
 export function syncableVariant(raw, kind) {
   if (kind !== "wishlist") return { value: null, unsupported: raw != null && String(raw).trim() !== "", omitted: false };
   if (raw === null || raw === undefined) return { value: null, unsupported: false, omitted: false };
-  const cleaned = String(raw).replace(/[\x00-\x1f\x7f]/g, " ").replace(/\s+/gu, " ").trim();
+  const cleaned = String(raw).replace(/[\x00-\x1f\x7f-\x9f]/g, " ").replace(/\s+/gu, " ").trim();
   if (!cleaned) return { value: null, unsupported: false, omitted: false };
   if (looksLikePaymentOrSecret(cleaned)) return { value: null, unsupported: false, omitted: true };
   const urlInfo = sanitizeTitleUrls(cleaned);
   const sanitized = cleanRawTitle(urlInfo.text);
   if (!sanitized) return { value: null, unsupported: false, omitted: urlInfo.omittedLink };
+  if (looksLikePaymentOrSecret(sanitized)) return { value: null, unsupported: false, omitted: true };
+  const truncated = truncateUtf16(sanitized, 500).trim();
+  if (!truncated) return { value: null, unsupported: false, omitted: urlInfo.omittedLink };
   return {
-    value: truncateUtf16(sanitized, 500),
+    value: truncated,
     unsupported: false,
     omitted: urlInfo.omittedLink,
   };
@@ -269,14 +407,17 @@ export function syncableVariant(raw, kind) {
 
 export function syncableNotes(raw) {
   if (raw === null || raw === undefined) return { value: null, omitted: false };
-  const cleaned = String(raw).replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, "").trim();
+  const cleaned = String(raw).replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]/g, "").trim();
   if (!cleaned) return { value: null, omitted: false };
   if (looksLikePaymentOrSecret(cleaned)) return { value: null, omitted: true };
   const urlInfo = sanitizeTitleUrls(cleaned);
   const sanitized = urlInfo.text.trim();
   if (!sanitized) return { value: null, omitted: urlInfo.omittedLink };
+  if (looksLikePaymentOrSecret(sanitized)) return { value: null, omitted: true };
+  const truncated = truncateUtf16(sanitized, 2000).trim();
+  if (!truncated) return { value: null, omitted: urlInfo.omittedLink };
   return {
-    value: truncateUtf16(sanitized, 2000),
+    value: truncated,
     omitted: urlInfo.omittedLink,
   };
 }
@@ -315,6 +456,8 @@ export function localToSyncFields(item, kind) {
       bucket: localBucket(item.status),
     },
     omittedTitle,
+    omittedTitleUrl: titleUrlInfo.omittedLink,
+    omittedExplicitLink: explicitLink.omitted,
     omittedLink,
     omittedVariant: variantRes.omitted,
     omittedNotes: notesRes.omitted,
@@ -468,6 +611,7 @@ export function planSync({ kind, localItems, remoteItems, syncState, mode = "syn
     if (local && remote) continue;
 
     if (local && !remote) {
+      if (matchedLocal.has(local.id)) continue;
       matchedLocal.add(local.id);
       const lInfo = localInfoById.get(local.id);
       if (local.status === "active") {
@@ -623,6 +767,7 @@ export function planSync({ kind, localItems, remoteItems, syncState, mode = "syn
   for (const { local, remote, baseline, hadBaseline, matchedByExternalId } of pairs) {
     const lInfo = localInfoById.get(local.id);
     if (lInfo.omittedTitle) warnings.push({ code: "private_title_omitted", local_id: local.id });
+    else if (!lInfo.fields.title) warnings.push({ code: "invalid_title_skipped", local_id: local.id });
     if (lInfo.omittedLink) warnings.push({ code: "private_link_omitted", ...warningRef(local, lInfo) });
     if (lInfo.omittedVariant) warnings.push({ code: "private_variant_omitted", ...warningRef(local, lInfo) });
     if (lInfo.omittedNotes) warnings.push({ code: "private_notes_omitted", ...warningRef(local, lInfo) });
@@ -648,8 +793,8 @@ export function planSync({ kind, localItems, remoteItems, syncState, mode = "syn
         (field === "variant" && rInfo.hasRawVariant) ||
         (field === "notes" && rInfo.hasRawNotes);
       const localOmitted =
-        (field === "title" && lInfo.omittedTitle) ||
-        (field === "link" && lInfo.omittedLink) ||
+        (field === "title" && (lInfo.omittedTitle || lFields.title === null)) ||
+        (field === "link" && lInfo.omittedExplicitLink) ||
         (field === "variant" && lInfo.omittedVariant) ||
         (field === "notes" && lInfo.omittedNotes);
 
@@ -786,7 +931,7 @@ export function planSync({ kind, localItems, remoteItems, syncState, mode = "syn
     // when Todero holds a screened raw field.
     const storedLocalLink = syncableLink(local.link);
     const localPatch = {};
-    if (!lInfo.omittedTitle && !eq(merged.title, lFields.title) && !eq(merged.title, cleanRawTitle(local.title)) && merged.title) {
+    if (!lInfo.omittedTitle && !lInfo.omittedTitleUrl && !eq(merged.title, lFields.title) && !eq(merged.title, cleanRawTitle(local.title)) && merged.title) {
       localPatch.title = merged.title;
     }
     if (!storedLocalLink.omitted && !(rInfo.hasRawLink && rFields.link === null && merged.link === null) && !eq(merged.link, storedLocalLink.value)) {
@@ -800,9 +945,11 @@ export function planSync({ kind, localItems, remoteItems, syncState, mode = "syn
     }
 
     let bucketAction = null;
+    let blockedPurchaseReopen = false;
     if (!eq(merged.bucket, effectiveLocalBucket)) {
       if (merged.bucket === "active" && (local.status === "archived" || local.status === "purchased")) {
         if (Boolean(local.purchase) || local.status === "purchased") {
+          blockedPurchaseReopen = true;
           conflicts.push({
             local_id: local.id,
             todero_id: remote.item_id,
@@ -818,17 +965,23 @@ export function planSync({ kind, localItems, remoteItems, syncState, mode = "syn
       }
     }
 
-    // Avoid ping-ponging external_id across two stores sharing one Todero list:
-    // only trigger a bind upsert when newly linking (!hadBaseline) or remote
-    // has no external_id yet.
-    const needsBind = (!hadBaseline || !remote.external_id) && remote.external_id !== local.id;
-    const includeExternalId = (!hadBaseline || !remote.external_id || remote.external_id === local.id)
+    // Never attempt to rebind an item already bound to a different store's external_id
+    // (Todero rejects conflicting external_id rebinds with Conflict). Only bind when
+    // remote has no external_id yet.
+    const needsBind = !remote.external_id;
+    const includeExternalId = (!remote.external_id || remote.external_id === local.id)
       ? local.id
       : undefined;
     const needsLocal = Object.keys(localPatch).length > 0 || bucketAction !== null;
     const needsRemote = !pullOnly && (!sameFields(merged, rFields) || needsBind);
 
-    const savedBaseline = pullOnly ? rFields : merged;
+    const baseSaved = pullOnly ? rFields : merged;
+    // If local purchase history blocked reopening, keep baseline.bucket aligned with
+    // effectiveLocalBucket so the next sync does not misclassify local as changed and
+    // silently overwrite Todero back to done.
+    const savedBaseline = blockedPurchaseReopen
+      ? { ...baseSaved, bucket: effectiveLocalBucket }
+      : baseSaved;
     if (needsLocal) {
       localUpdates.push({
         local_id: local.id,
@@ -843,12 +996,12 @@ export function planSync({ kind, localItems, remoteItems, syncState, mode = "syn
       remoteUpserts.push({
         local_id: local.id,
         item_id: remote.item_id,
-        external_id: local.id,
+        external_id: includeExternalId ?? null,
         payload: fieldsToRemoteUpdatePayload(merged, rFields, remote, kind, {
           itemId: remote.item_id,
           includeExternalId,
         }),
-        baseline: merged,
+        baseline: savedBaseline,
         reason: sameFields(merged, rFields) ? "bind" : "update",
       });
     }
@@ -974,6 +1127,7 @@ export function planSync({ kind, localItems, remoteItems, syncState, mode = "syn
 
     localCreates.push({
       todero_id: remote.item_id,
+      remote_external_id: remote.external_id ?? null,
       fields: rFields,
       remote_updated_at: remote.updated_at,
     });
