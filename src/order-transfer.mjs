@@ -71,6 +71,7 @@ function enumOrNull(row, field, values) {
   if (!values.includes(row[field])) invalid(`orders.${field} is not a valid value`);
 }
 export function validateOrderDocument(data, exportedAt) {
+  for (const t of ["order_items", "order_links"]) if (data[t] !== undefined) invalid("order children must be nested in their order");
   data.orders ??= []; data.order_notifications ??= []; data.order_reminders ??= [];
   const itemIds = new Set((data.items ?? []).map((r) => r.id));
   const refIds = new Set((data.order_references ?? []).map((r) => r.id));
@@ -136,7 +137,7 @@ export function validateOrderDocument(data, exportedAt) {
       purchaseText(it.text, "order_items.text", 5000);
       if (it.status !== null && it.status !== undefined && !ORDER_STATUSES.includes(it.status)) invalid("order_items.status is not a valid value");
       it.status ??= null;
-      if (!Number.isInteger(it.position) || it.position < 0 || positions.has(it.position)) invalid("order_items.position must be unique per order");
+      if (!Number.isSafeInteger(it.position) || it.position < 0 || positions.has(it.position)) invalid("order_items.position must be unique per order");
       positions.add(it.position);
       ts(it, "created_at", true); ts(it, "updated_at", true);
     }
@@ -150,7 +151,7 @@ export function validateOrderDocument(data, exportedAt) {
       validateOrderUrl(l.url, "order_links.url");
       const key = JSON.stringify([l.kind, l.url]);
       if (linkKeys.has(key)) invalid("duplicate order link"); linkKeys.add(key);
-      if (!Number.isInteger(l.position) || l.position < 0) invalid("order_links.position must be a non-negative integer");
+      if (!Number.isSafeInteger(l.position) || l.position < 0) invalid("order_links.position must be a non-negative integer");
       ts(l, "created_at", true); ts(l, "updated_at", true);
     }
     if (o.provider !== "manual" && o.order_ref) {
@@ -234,17 +235,20 @@ export function importOrders(db, data) {
       .run(r.id, r.order_id, r.mode, r.offset_days ?? null, r.fire_at, r.destination, r.status, r.claimed_at ?? null, r.sent_at ?? null, r.created_at, r.updated_at);
   }
 }
+function scalarText(v) {
+  return typeof v === "string" || typeof v === "number" || typeof v === "boolean" ? String(v) : "";
+}
 export function backfillOrdersFromReferences(refs, itemIds, idgen) {
   // Mirrors the v5 migration grouping for pre-v5 export documents.
   const sorted = [...refs].sort((a, b) => {
-    const ca = canonicalOrderTimestamp(a.created_at) ?? String(a.created_at ?? "");
-    const cb = canonicalOrderTimestamp(b.created_at) ?? String(b.created_at ?? "");
+    const ca = canonicalOrderTimestamp(a.created_at) ?? scalarText(a.created_at);
+    const cb = canonicalOrderTimestamp(b.created_at) ?? scalarText(b.created_at);
     if (ca !== cb) return ca < cb ? -1 : 1;
-    const ia = String(a.id); const ib = String(b.id);
+    const ia = scalarText(a.id); const ib = scalarText(b.id);
     return ia < ib ? -1 : ia > ib ? 1 : 0;
   });
-  const normRef = (v) => (v === null || v === undefined || !String(v).trim() ? null : String(v));
-  const normProvider = (v) => (v === null || v === undefined || !String(v).trim() ? "unknown" : String(v).trim());
+  const normRef = (v) => { const s = scalarText(v); return !s.trim() ? null : s; };
+  const normProvider = (v) => { const s = scalarText(v).trim(); return !s ? "unknown" : s; };
   const groups = []; const byKey = new Map();
   for (const r of sorted) {
     const ref = normRef(r.order_ref);
@@ -255,11 +259,12 @@ export function backfillOrdersFromReferences(refs, itemIds, idgen) {
   }
   return groups.map((r) => {
     const provider = normProvider(r.provider);
-    const retailer = r.shop && String(r.shop).trim() ? String(r.shop).trim() : provider;
+    const rawShop = scalarText(r.shop).trim();
+    const retailer = rawShop ? rawShop : provider;
     const status = ORDER_STATUSES.includes(r.status) ? r.status : "placed";
     const orderedAt = canonicalOrderTimestamp(r.placed_at) ?? canonicalOrderTimestamp(r.created_at);
     let amount = null;
-    if (r.paid_total_minor !== null && r.paid_total_minor !== undefined && r.currency) {
+    if (r.paid_total_minor !== null && r.paid_total_minor !== undefined && typeof r.currency === "string" && r.currency) {
       try { amount = { amount: exponentMinorText(r.paid_total_minor, r.currency), currency: r.currency }; } catch { amount = null; }
     }
     const tsValue = canonicalOrderTimestamp(r.created_at) ?? orderedAt ?? "1970-01-01T00:00:00.000Z";
