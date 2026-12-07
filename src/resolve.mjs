@@ -14,6 +14,13 @@ export function compareItems(a, b) {
   return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
 }
 
+function lookupById(db, sql, s) {
+  const upper = s.toUpperCase();
+  const row = db.prepare(sql).get(upper);
+  if (row) return row;
+  return upper !== s ? db.prepare(sql).get(s) : undefined;
+}
+
 export function resolveListRef(db, ref) {
   if (ref === undefined || ref === null) {
     throw new CliError("not_found", `list not found: ${ref}`);
@@ -23,7 +30,7 @@ export function resolveListRef(db, ref) {
     throw new CliError("not_found", `list not found: ${ref}`);
   }
   if (isUlid(s)) {
-    const row = db.prepare("SELECT * FROM lists WHERE id = ?").get(s.toUpperCase()) || db.prepare("SELECT * FROM lists WHERE id = ?").get(s);
+    const row = lookupById(db, "SELECT * FROM lists WHERE id = ?", s);
     if (row) return row;
   }
   const row = db.prepare("SELECT * FROM lists WHERE name_ci = ?").get(nameCi(s));
@@ -55,9 +62,7 @@ export function resolveItemRef(db, ref) {
     throw new CliError("invalid_input", "item reference must not be empty");
   }
   if (isUlid(s)) {
-    const row =
-      db.prepare("SELECT * FROM items WHERE id = ?").get(s.toUpperCase()) ||
-      db.prepare("SELECT * FROM items WHERE id = ?").get(s);
+    const row = lookupById(db, "SELECT * FROM items WHERE id = ?", s);
     if (row) return row;
     throw new CliError("not_found", `item not found: ${ref}`, { details: { candidates: [] } });
   }
@@ -98,9 +103,7 @@ export function findItems(db, text, { status, listId } = {}) {
 export function resolveCandidateRef(db, ref) {
   const s = String(ref ?? "").trim();
   if (isUlid(s)) {
-    const row =
-      db.prepare("SELECT * FROM candidate_offers WHERE id = ?").get(s.toUpperCase()) ||
-      db.prepare("SELECT * FROM candidate_offers WHERE id = ?").get(s);
+    const row = lookupById(db, "SELECT * FROM candidate_offers WHERE id = ?", s);
     if (row) return row;
   }
   throw new CliError("not_found", `candidate not found: ${ref}`);
