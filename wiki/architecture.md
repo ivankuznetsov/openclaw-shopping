@@ -42,14 +42,19 @@ Key modules:
   purchase_attempt_events; candidate preflight/current-observation identity and
   manual item order references are additive. A partial unique open-member index
   protects every item in a grouped checkout.
-- `src/resolve.mjs` — item reference resolution: ULID, exact title,
-  one combined substring tier; `ambiguous` changes nothing.
-- `src/validate.mjs` — single validation point (enums, money as
-  2dp decimal text + currency, dates, quantity), shared by
-  add/edit/purchase/import.
-- `src/money.mjs` — preserves research's canonical 2dp text arithmetic and
-  adds exact currency-exponent-aware purchase conversion/comparison using the
-  checked-in SIX ISO List One metadata in `src/currency-exponents.json`.
+- `src/resolve.mjs` — item reference resolution: trimmed ULID, exact title,
+  one combined substring tier (`ambiguous` changes nothing); list refs trim
+  and fall back from ULID misses to exact `name_ci` so ULID-shaped list names
+  stay addressable; null-prototype `PRIORITY_ORDER`.
+- `src/validate.mjs` — single validation point (enums, safe-integer-bounded
+  2dp money/quantities, strict calendar dates and round-trip-idempotent
+  `0001`–`9999` UTC ISO-8601 instants, control-char/credential-free HTTP(S)
+  URLs, control-char/zero-width-safe names and NUL-free optional text), shared
+  by add/edit/purchase/import.
+- `src/money.mjs` — preserves research's canonical 2dp BigInt text arithmetic
+  with strict input guards and adds exact currency-exponent-aware purchase
+  conversion/comparison (`validateExponentMoney`, `validateCurrencyMoney2dp`)
+  using the checked-in SIX ISO List One metadata in `src/currency-exponents.json`.
   Unknown exponents/unrepresentable values fail; no rounding or FX. Order
   `amount_paid` uses exponent-aware text (2dp minimum, widened to the currency
   exponent) on write, check, confirm, migration, backfill, and import.
