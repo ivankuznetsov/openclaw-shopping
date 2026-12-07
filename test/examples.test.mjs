@@ -119,13 +119,23 @@ test("every documented wants invocation runs verbatim with its expected exit", (
   assert.ok(total >= 31, `expected >=31 documented invocations, exercised ${total}`);
 });
 
-test("cli.md documents every help command and every error code", () => {
+test("cli.md documents every help command, every command flag, info counts, and every error code", () => {
   const help = runCli(["help"]);
   assert.equal(help.status, 0);
   const doc = fs.readFileSync(path.join(REPO, "references/cli.md"), "utf8");
   for (const cmd of help.json.data.commands) {
     assert.ok(doc.includes(cmd.name), `references/cli.md missing command ${cmd.name}`);
+    for (const flag of cmd.flags) {
+      assert.ok(doc.includes(`--${flag}`), `references/cli.md missing flag --${flag} (from ${cmd.name})`);
+    }
   }
+  const dir = makeTempDir("wants-info-doc-");
+  const info = runCli(["info"], { db: path.join(dir, "info.sqlite3") });
+  assert.equal(info.status, 0);
+  for (const key of Object.keys(info.json.data.counts)) {
+    assert.ok(doc.includes(key), `references/cli.md missing info count key ${key}`);
+  }
+  assert.ok(!/account\/Todero sync remain\s+deferred/i.test(doc), "references/cli.md must not claim Todero sync is deferred");
   const errorsSrc = fs.readFileSync(path.join(REPO, "src/errors.mjs"), "utf8");
   const codes = [...errorsSrc.matchAll(/^\s{2}(\w+): \d+,/gm)].map((m) => m[1]);
   assert.ok(codes.length >= 15);

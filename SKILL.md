@@ -55,8 +55,8 @@ Generate each card with `node "{baseDir}/scripts/recommendation-card.mjs"`, then
 send the result as a native message with its presentation intact. On a private Telegram thread use the helper’s `--telegram-private <current-chat-id> --account <current-account>` option for one native send. After successful delivery return `NO_REPLY`. A photo with
 inline prose links omits the controls. When a private shopper taps a button,
 the inbound text begins with `callback_data: shopping` or `shopping`. Decode
-the value with the helper's `tap` command and follow the list or cart procedure
-in that same reference. After an **Add to wishlist** or **Add to shopping list** tap, pipe the successful `wants card save`
+the value with `node "{baseDir}/bin/shopping-card.mjs" tap "<value>"` and follow
+the list or cart procedure in that same reference. After an **Add to wishlist** or **Add to shopping list** tap, pipe the successful `wants card save`
 result directly into `node "{baseDir}/scripts/shopping-list.mjs" saved` with the
 current private Telegram route flags. This sends the short confirmation and
 **View wishlist** or **View shopping list** button. Finish with `NO_REPLY`.
@@ -76,9 +76,9 @@ does not need product research.
 **Todero is optional.** A nonempty list view offers one additional button. In
 the store owner's private chat, **Share to Todero** (`shopping todero wish`) or
 “Make a Todero link for my wishlist” runs
-`node "{baseDir}/scripts/todero-list.mjs" wishlist`. **Save to Todero**
+`node "{baseDir}/scripts/todero-list.mjs" wishlist [--email <email>|--anonymous]`. **Save to Todero**
 (`shopping todero list`) or “Save my shopping list to Todero” runs the same
-script with `shopping`. On a sync-capable Todero server both connect to an
+script with `shopping [--email <email>|--anonymous]`. On a sync-capable Todero server both connect to an
 existing wishlist or shopping list if one exists (preferring a unique canonical
 `Wishlist` or `Shopping list` when multiple lists of that type exist, or
 creating one only when none exist) and perform an additive, deduplicated merge
@@ -128,6 +128,8 @@ owner chat only):
   in an interactive terminal to wait for approval directly).
 - “List my Todero wishlists / shopping lists”: run
   `node "{baseDir}/scripts/todero-list.mjs" lists [wishlist|shopping] [--email <email>]`.
+  This returns only wishlists and shopping lists, ignoring non-shopping list
+  types (such as `places` or general to-do lists).
 - “Get / import my existing wishlist from Todero”: run
   `node "{baseDir}/scripts/todero-list.mjs" pull wishlist [--list-id <id>] [--email <email>]`
   (or `shopping`). If multiple lists of that type exist in Todero, ask the user
@@ -156,7 +158,8 @@ owner chat only):
   stops sync locally without deleting local items or deleting/unsharing the
   Todero list.
 - “Open my wishlist in Todero so I can manage it”: run the helper with
-  `open wishlist` (or `open shopping` for the shopping list). A private owner
+  `open wishlist` (or `open shopping`, or `open <list-id>`, with optional
+  `--email <email>`). A private owner
   link can sign the shopper into their account. Show it only in their direct
   conversation. Use the public wishlist link for forwarding. Ordinary saves,
   views, and **Share** continue to work locally. Keep Todero actions out of

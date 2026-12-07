@@ -141,8 +141,7 @@ references resolve as described under "Reference resolution".
 | `export [--out <path>]` | Export the whole store as versioned JSON. |
 | `import <path>` / `import -` | Import an export into an empty store. |
 | `delete-all --confirm-delete-all` | Delete the whole store permanently. |
-| `info` | Canonical `db_path`, `schema_version`, `default_list_id`, and counts (`lists`, `items`, `active_items`, `candidates`, `decisions`, `purchase_attempts`, `purchase_approvals`,
-`purchase_attempt_events`, `order_references`), plus `purchase_states`. |
+| `info` | Canonical `db_path`, `schema_version`, `default_list_id`, and counts (`lists`, `items`, `active_items`, `candidates`, `decisions`, `purchase_attempts`, `purchase_approvals`, `purchase_attempt_events`, `order_references`, `orders`, `open_orders`), plus `purchase_states`. |
 | `help [command]` | Command catalogue, or one command's flags. |
 | `--version` | `{version, schema_version}`. |
 
@@ -318,16 +317,20 @@ addressed by item title fails with `watch_not_active`, not
 `--target-currency` or the item's budget currency, else
 `invalid_input`. The item must be active and a specific product
 (`kind: need` is refused), with a model and variant from `--model` /
-`--variant` or the item. Defaults: conditions `["new"]`, frequency
-`daily`, item price only unless `--include-shipping`, sources
-snapshotted from the item comparison's checked sources (its
-candidate evidence labels) unless `--source` is given. The watch is
-created `active` and due immediately. Several watches per item are
-allowed and never merged; `item add` never creates a watch.
+`--variant` or the item. Optional flags: `--include-shipping`,
+repeatable `--condition`, repeatable `--source`, `--exclude-source`,
+`--exclude-seller`, `--frequency`, `--expires-at`, and `--destination`.
+Defaults: conditions `["new"]`, frequency `daily`, item price only
+unless `--include-shipping`, sources snapshotted from the item
+comparison's checked sources (its candidate evidence labels) unless
+`--source` is given. The watch is created `active` and due immediately.
+Several watches per item are allowed and never merged; `item add` never
+creates a watch.
 
 `watch edit` (active/paused only, else `watch_not_active`, exit 5)
 merges `--target-amount`/`--target-currency` as a pair, replaces the
-condition set and each source list wholesale when given, and accepts
+condition set (`--condition`) and each source list (`--source`,
+`--exclude-source`, `--exclude-seller`) wholesale when given, and accepts
 `--include-shipping`/`--exclude-shipping`, `--clear-sources`,
 `--frequency`, `--expires-at`/`--clear-expires-at`, and
 `--destination`/`--clear-destination`. Omitting a flag never clears.
@@ -420,7 +423,7 @@ passes the shared card/credential guard.
 | order add | Manual record: `--retailer` (required) plus at least one of `--order-ref`, `--tracking-number`, `--item` (repeatable), `--items-text`. Optional `--provider` (a newly created record stays `source: manual`), `--carrier`, `--tracking-link`, `--ordered-at` (date or instant; dates stored at `T00:00:00.000Z`), `--status`, `--amount`+`--currency`, `--return-deadline`, `--delivery-estimate`, `--item-ref`, repeatable `--link kind=url` with `--link-source`. Same non-`manual` provider+order-ref, or same retailer+tracking-number on an open order, merges in place (`created:false`); a second-key collision with a different order is `invalid_input` naming it. A tracking match must agree with the provider and order reference already recorded by purchase confirmation. The result reports `reminder_rescheduled` and `reminder_cancelled` as booleans. |
 | order list | `--status open` (default), `history`, `all`, or a lifecycle status; `--item <ref>` filters. Open first, then newest. |
 | order show | One order by ULID, exact order reference, exact tracking number, or linked item (open orders first; ambiguity returns candidate summaries). |
-| order edit | Patch semantics with `--clear-*` partners (contradictory pairs refused). `--status` is the user-correction path out of delivered/cancelled (clears the matching stamp, never restarts polling). A confirmed order keeps its existing provider order reference. Deadline changes report `reminder_rescheduled`; clearing a deadline cancels an offset reminder and reports `reminder_cancelled`. Any order update (edit, add-merge, record-check, disposition) that would reopen a history order while an open order holds the same retailer+tracking-number is `invalid_input` naming that order. |
+| order edit | Patch semantics with `--clear-carrier`, `--clear-tracking-number`, `--clear-tracking-link`, `--clear-amount`, `--clear-return-deadline`, `--clear-delivery-estimate`, `--clear-items`, repeatable `--clear-links <kind>`, and `--clear-item` (paired with `--item-ref`; contradictory set/clear pairs refused). `--status` is the user-correction path out of delivered/cancelled (clears the matching stamp, never restarts polling). A confirmed order keeps its existing provider order reference. Deadline changes report `reminder_rescheduled`; clearing a deadline cancels an offset reminder and reports `reminder_cancelled`. Any order update (edit, add-merge, record-check, disposition) that would reopen a history order while an open order holds the same retailer+tracking-number is `invalid_input` naming that order. |
 | order mark-returned | Sets the `returned` disposition marker (record-keeping only), stops polling, cancels any pending reminder; idempotent. |
 | order mark-kept | Sets the `kept` disposition marker (record-keeping only), stops polling, cancels any pending reminder; idempotent. |
 | order remove | Deletes the order and its children; the linked item and purchase `order_references` row are untouched. Removing the item instead retains the order with nulled links. |
@@ -570,7 +573,9 @@ corrupt or newer-schema store. Without `--confirm-delete-all` it
 returns `confirmation_required` (exit 8) before any filesystem access.
 With the flag, under the exclusive lifecycle lease, it deletes the
 canonical database file, its `-wal`, `-shm`, and `-journal` sidecars,
-and tool-created backup files next to it. Export files written
+tool-created backup files next to it, and store-scoped local Todero
+sidecar state under `XDG_STATE_HOME` (without touching remote Todero
+lists). Export files written
 elsewhere and unrelated sibling files are not deleted; the success
 payload lists what was removed. If another session is using the
 store, it returns bounded `busy` and deletes nothing. Missing files
@@ -620,9 +625,13 @@ real watch needs are simply never due.
 ## Not in this version
 
 Receipt-email import, return/refund execution, warranty expiry
-tracking, confirmed-purchase reversal and account/Todero sync remain
-deferred (order details are excluded from Todero sync; returned/kept
-are record-keeping markers only). Purchase commands record local procedure only; live
+tracking, and confirmed-purchase reversal remain deferred (returned/kept
+are record-keeping markers only). Optional two-way wishlist and
+shopping-list sync with Todero (plus OAuth login and email checks) lives
+in the separate `scripts/todero-list.mjs` helper while `wants` itself
+stays local and network-free; order details are excluded from Todero
+sync and SQLite `todero_mappings` remains reserved while sidecar sync
+state lives in `XDG_STATE_HOME`. Purchase commands record local procedure only; live
 Shop calls belong to the agent workflow in `references/purchase.md`. Price-watch checks and
 product research happen in the agent workflow (see `SKILL.md` and
 `references/research.md`) — the CLI itself makes no network calls
@@ -637,15 +646,15 @@ Purchase recording commands (all local, no Shop invocation):
 
 | Command | Purpose |
 | --- | --- |
-| purchase prepare | Reserve accepted/chosen active items, refreshed catalog baseline and create UUID before checkout create. Requires candidate/shop/product-id/variant-id/price-minor/currency/country/checked-at; optional observation-id, options, quantity, money, checkout-id/continue-url and repeatable allowlisted line JSON. |
+| purchase prepare | Reserve accepted/chosen active items, refreshed catalog baseline and create UUID before checkout create. Requires `--candidate`, `--shop`, `--product-id`, `--variant-id`, `--price-minor`, `--currency`, `--country`, `--checked-at`; optional `--observation-id`, repeatable `--option`, `--quantity`, `--delivery-minor`, `--total-minor`, `--idempotency-key`, `--checkout-id`, `--continue-url`, `--mode`, and repeatable allowlisted `--line` JSON. |
 | purchase show | Attempt, lines, approval history, events and exact provider references. |
-| purchase list | Item history; optional state filter. |
-| purchase update | Attach immutable checkout ID, patch supplied safe terms or line-update members; explicit clear-delivery/clear-address. Always voids approval, even identical values. Persist update idempotency-key before an external update. |
-| purchase preflight | Candidate status supported/unsupported, reason and canonical checked-at; no attempt needed. |
-| purchase note | Append note or checked-at recheck/provider-status/error-category; user-requested records read intent. |
-| purchase abandon | Close prepared/approved locally with required reason. |
-| purchase expire | Record expiry with required reason. |
-| purchase fail | Record refusal with required reason. |
+| purchase list | Item history; optional `--state` filter. |
+| purchase update | Attach immutable `--checkout-id`, patch supplied safe terms (`--continue-url`, `--provider-status`, `--mode`, `--price-minor`, `--delivery-minor`, `--total-minor`, `--currency`, `--address-id`, `--address-label`, `--delivery-option-id`, `--delivery-option-label`, `--delivery-date`, `--private-terms-digest`) or repeatable `--line-update` members; explicit `--clear-delivery`/`--clear-address`. Always voids approval, even identical values. Persist update `--idempotency-key` before an external update. |
+| purchase preflight | Candidate `--status` supported/unsupported, optional `--reason`, and canonical `--checked-at` for `--candidate`; no attempt needed. |
+| purchase note | Append `--note` or `--checked-at` recheck / `--provider-status` / `--error-category`; `--user-requested` records read intent. |
+| purchase abandon | Close prepared/approved locally with required `--reason`. |
+| purchase expire | Record expiry with required `--reason` (plus `--evidence-category` and `--provider-error-code` after `completion_attempted`). |
+| purchase fail | Record refusal with required `--reason` (plus `--evidence-category` and `--provider-error-code` after `completion_attempted`). |
 
 Purchase timestamps are canonical ISO instants such as `2026-11-14T12:00:00.000Z`.
 Money is nonnegative safe integer minor units plus explicit uppercase currency.
@@ -653,12 +662,12 @@ Unknown delivery is null. Typed opaque provider IDs and complete URLs remain exa
 
 | Approval/outcome command | Gate and result |
 | --- | --- |
-| purchase approve | Ready agent checkout, complete terms, explicit utterance and safe instrument-description or instrument-brand + instrument-last-digits (2–4). Optional acknowledge-currency-mismatch. Records one whole-checkout approval, valid for 15 minutes. |
-| purchase void-approval | Required reason; approved → prepared. |
-| purchase begin-completion | Fresh checkout-id, provider-status ready_for_complete and independently recomputed terms-digest must match the current approval. Generates/persists a distinct completion UUID (optional idempotency-key) and records attempted state before one external send; persisted state never authorises another send. |
-| purchase confirm | Exact checkout-id, provider-status completed, returned order-id, source complete/get; optional returned paid-total-minor/currency/permalink-url. A get needs user-requested plus a recorded completed recheck. Atomically marks all members purchased and stops watches. |
-| purchase mark-unresolved | Required reason; completion_attempted → unresolved. Outcome unknown, never a safe failure. |
-| purchase close-unresolved | Required reason, utterance and accept-duplicate-risk; warned decision → abandoned, preserving history. |
+| purchase approve | Ready agent checkout, complete terms, explicit `--utterance` and safe `--instrument-description` or `--instrument-brand` + `--instrument-last-digits` (2–4). Optional `--acknowledge-currency-mismatch`. Records one whole-checkout approval, valid for 15 minutes. |
+| purchase void-approval | Required `--reason`; approved → prepared. |
+| purchase begin-completion | Fresh `--checkout-id`, `--provider-status` ready_for_complete and independently recomputed `--terms-digest` must match the current approval. Generates/persists a distinct completion UUID (optional `--idempotency-key`) and records attempted state before one external send; persisted state never authorises another send. |
+| purchase confirm | Exact `--checkout-id`, `--provider-status` completed, returned `--order-id`, `--source` complete/get; optional returned `--paid-total-minor`/`--currency`/`--permalink-url`. A get needs `--user-requested` plus a recorded completed recheck. Atomically marks all members purchased and stops watches. |
+| purchase mark-unresolved | Required `--reason`; completion_attempted → unresolved. Outcome unknown, never a safe failure. |
+| purchase close-unresolved | Required `--reason`, `--utterance` and `--accept-duplicate-risk`; warned decision → abandoned, preserving history. |
 
 After completion_attempted, fail requires evidence-category complete_declined or
 complete_validation_refused; expire requires complete_expired. Both require the
