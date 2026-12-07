@@ -136,7 +136,10 @@ acknowledgement is ambiguous (crash after send, lost ack), the
 reminder stays visibly `claimed` in `wants order reminder-list`:
 re-acknowledge with `reminder-sent` when the send is known to have
 landed, or `wants order reminder-reclaim <id>` returns a claim older
-than one tick cadence (6 hours) to `pending` when no send landed.
+than one tick cadence (6 hours) to `pending` when no send landed (if the
+order is still eligible, recomputing `fire_at` for moved offset
+deadlines). Only one active (`pending` or `claimed`) reminder is
+permitted per order.
 This gives at-most-once-as-acknowledged, at-least-once-after-reclaim
 behaviour — never a claimed exactly-once guarantee. If the host has
 no one-off schedules, rely on the shared tick and tell the user the
